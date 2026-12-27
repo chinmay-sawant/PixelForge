@@ -1,0 +1,59 @@
+name: dependencies
+
+# Dependency vulnerability scanning with OSV-Scanner. See
+# docs/DEPENDENCIES.md for the full inventory, the scan policy, and
+# the pinning caveats below.
+#
+# Runs weekly, on manual dispatch, and on pull requests that touch a
+# dependency manifest or a workflow file. The C core has no lockfile
+# and no third-party dependencies, and both binding manifests are
+# currently empty of external packages, so a clean result is the
+# expected pass. A red job means a real finding or a tool/network
+# failure; both should be visible, so the scan step keeps
+# continue-on-error: false.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Mondays 04:23 UTC. The odd minute avoids the top-of-hour rush
+    # when many scheduled workflows fire at once.
+    - cron: "23 4 * * 1"
+  pull_request:
+    paths:
+      - "CMakeLists.txt"
+      - "bindings/rust/Cargo.toml"
+      - "bindings/rust/Cargo.lock"
+      - "bindings/go/go.mod"
+      - "bindings/go/go.sum"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+jobs:
+  osv-scan:
+    name: osv-scanner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      # Same mutable-tag pattern as ci.yml and fuzz.yml; SHA-pinning
+      # every action is a tracked follow-up (docs/DEPENDENCIES.md).
+      - uses: actions/checkout@v4
+
+      # ubuntu-latest runners ship a Go toolchain, and ci.yml relies
+      # on preinstalled tools the same way, so there is no setup-go
+      # step here.
+      - name: Show Go version
+        run: go version
+
+      # TODO(pin): osv-scanner is fetched unpinned (@latest) because
+      # this workflow was authored offline, with no way to verify a
+      # specific release tag. Pin to a tested version after the
+      # first green run; automation over pinning until then.
+      # --recursive scans every lockfile in the tree (today:
+      # bindings/rust/Cargo.lock and bindings/go/go.mod, both with
+      # zero external packages, so an empty result is a pass).
+      - name: Scan dependencies (OSV-Scanner)
+        continue-on-error: false
+        run: go run github.com/google/osv-scanner/cmd/osv-scanner@latest --recursive .

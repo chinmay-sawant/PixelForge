@@ -1,0 +1,1683 @@
+#include "framecore/fc_jpeg.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "framecore/fc_alloc.h"
+#include "framecore/fc_buffer.h"
+#include "framecore/fc_checked.h"
+#include "framecore/fc_error.h"
+#include "framecore/fc_image.h"
+#include "framecore/fc_thread.h"
+
+#include "../simd/fc_k_dct.h"
+
+/* Skip the thread pool for tiny images: below this many MCU rows the
+   FDCT/IDCT phase runs serially (still through the SIMD kernels). */
+#define JPEG_PARALLEL_MIN_MCU_ROWS 4u
+
+/* Baseline JPEG (ITU T.81): SOF0 only, Huffman, 8-bit samples.
+   Decode: 1 or 3 components, sampling factors 1..2 per axis,
+   restart markers. Encode: 4:4:4 (or grayscale), standard
+   Annex K tables, quality 1..100. */
+
+/* Handbook tables are laid out one row per line; do not reflow. */
+/* clang-format off */
+static const uint8_t kZigzag[64] = {
+    0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,  7,  14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+};
+
+/* Standard quantization tables, natural (raster) order. */
+static const uint8_t kQuantLum[64] = {
+    16, 11, 10, 16, 24,  40,  51,  61,
+    12, 12, 14, 19, 26,  58,  60,  55,
+    14, 13, 16, 24, 40,  57,  69,  56,
+    14, 17, 22, 29, 51,  87,  80,  62,
+    18, 22, 37, 56, 68, 109, 103,  77,
+    24, 35, 55, 64, 81, 104, 113,  92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103,  99
+};
+static const uint8_t kQuantChrom[64] = {
+    17, 18, 24, 47, 99, 99, 99, 99,
+    18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99
+};
+
+/* Annex K Huffman specs: code counts per length (1..16) and symbols. */
+static const uint8_t kBitsDcLum[16] = {0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+static const uint8_t kValsDcLum[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+static const uint8_t kBitsDcChrom[16] = {0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0};
+static const uint8_t kValsDcChrom[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+static const uint8_t kBitsAcLum[16] = {0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125};
+static const uint8_t kValsAcLum[162] = {
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+    0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+    0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa
+};
+static const uint8_t kBitsAcChrom[16] = {0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119};
+static const uint8_t kValsAcChrom[162] = {
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+    0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
+    0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+    0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa
+};
+
+typedef struct {
+    const uint8_t *bits;
+    const uint8_t *vals;
+    int nvals;
+} huff_spec_t;
+
+/* Order: 0 lum DC, 1 lum AC, 2 chrom DC, 3 chrom AC. */
+static const huff_spec_t kHuffSpecs[4] = {
+    {kBitsDcLum, kValsDcLum, 12},
+    {kBitsAcLum, kValsAcLum, 162},
+    {kBitsDcChrom, kValsDcChrom, 12},
+    {kBitsAcChrom, kValsAcChrom, 162}
+};
+/* clang-format on */
+
+static uint8_t clamp_round_255(double v)
+{
+    double r = floor(v + 0.5);
+    if (r < 0.0) {
+        return 0;
+    }
+    if (r > 255.0) {
+        return 255;
+    }
+    return (uint8_t)r;
+}
+
+/* Quantize an unscaled FDCT result (fc_k_fdct8x8 output, natural
+   order) in place of the original double fdct_quantize tail: the
+   0.25*C(u)*C(v) factor now lives in the kernel, so this is just
+   round-to-nearest of fdct/qt, truncation toward zero as before. */
+static void quantize_fdct(const float fdct[64], const uint8_t qt[64], int32_t coeff[64])
+{
+    int i;
+    for (i = 0; i < 64; ++i) {
+        float q = fdct[i] / (float)qt[i];
+        if (q >= 0.0f) {
+            coeff[i] = (int32_t)(q + 0.5f);
+        } else {
+            coeff[i] = (int32_t)(q - 0.5f);
+        }
+    }
+}
+
+/* ------------------------------- decoder ------------------------------- */
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+    uint32_t bitbuf; /* low bitcnt bits valid */
+    int bitcnt;
+} bit_reader_t;
+
+typedef struct {
+    uint8_t symbols[256];
+    uint16_t codes[256];
+    uint8_t lens[256];
+    int nsyms;
+    int defined;
+} huff_table_t;
+
+typedef struct {
+    uint8_t id;
+    uint8_t h;
+    uint8_t v;
+    uint8_t qid;
+    uint8_t dc_id;
+    uint8_t ac_id;
+    uint8_t *plane;
+    size_t plane_stride; /* samples per row (= blocks_x*8) */
+    size_t plane_h;      /* samples per column (= blocks_y*8) */
+    int64_t dc_pred;
+} jpeg_comp_t;
+
+/* Parallel IDCT phase (decode): entropy coding fills coeff[] in
+   sequential MCU order; this recovers each block's plane position
+   from its MCU row (the fc_parallel_for range) and dequantizes +
+   IDCTs it. comp_offset[ci] is block ci's offset within one MCU. */
+typedef struct {
+    jpeg_comp_t *comps;
+    int ncomp;
+    const int32_t *coeffs; /* sequential MCU order, 64/block */
+    const uint32_t *quant; /* [4][64] flattened */
+    uint32_t mcus_x;
+    uint32_t per_mcu;
+    uint32_t comp_offset[3];
+} jpeg_idct_ctx_t;
+
+static void jpeg_idct_range(void *vctx, size_t begin, size_t end)
+{
+    jpeg_idct_ctx_t *ctx = (jpeg_idct_ctx_t *)vctx;
+    size_t my_sz;
+    for (my_sz = begin; my_sz < end; ++my_sz) {
+        uint32_t my = (uint32_t)my_sz;
+        uint32_t mx;
+        int ci;
+        for (mx = 0; mx < ctx->mcus_x; ++mx) {
+            for (ci = 0; ci < ctx->ncomp; ++ci) {
+                jpeg_comp_t *comp = &ctx->comps[ci];
+                uint32_t vv;
+                uint32_t hh;
+                for (vv = 0; vv < (uint32_t)comp->v; ++vv) {
+                    for (hh = 0; hh < (uint32_t)comp->h; ++hh) {
+                        uint32_t bx = mx * (uint32_t)comp->h + hh;
+                        uint32_t by = my * (uint32_t)comp->v + vv;
+                        size_t seq = (size_t)(my * ctx->mcus_x + mx) * (size_t)ctx->per_mcu +
+                                     (size_t)ctx->comp_offset[ci] +
+                                     (size_t)(vv * (uint32_t)comp->h + hh);
+                        const int32_t *coeff = &ctx->coeffs[seq * 64u];
+                        const uint32_t *qt = &ctx->quant[(size_t)comp->qid * 64u];
+                        float freq[64];
+                        float spatial[64];
+                        size_t base;
+                        int k;
+                        int yy;
+                        int xx;
+                        for (k = 0; k < 64; ++k) {
+                            freq[k] = (float)coeff[k] * (float)qt[k];
+                        }
+                        fc_k_idct8x8(freq, spatial);
+                        base = (size_t)by * 8u * comp->plane_stride + (size_t)bx * 8u;
+                        for (yy = 0; yy < 8; ++yy) {
+                            size_t row = base + (size_t)yy * comp->plane_stride;
+                            for (xx = 0; xx < 8; ++xx) {
+                                comp->plane[row + (size_t)xx] =
+                                    clamp_round_255((double)spatial[yy * 8 + xx] + 128.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static fc_status_t br_fill_byte(bit_reader_t *br, uint8_t *out)
+{
+    for (;;) {
+        uint8_t b;
+        size_t p;
+        uint8_t nb;
+        if (br->pos >= br->len) {
+            return FC_ERR_TRUNCATED;
+        }
+        b = br->data[br->pos];
+        if (b != 0xFF) {
+            br->pos += 1u;
+            *out = b;
+            return FC_OK;
+        }
+        p = br->pos + 1u;
+        while (p < br->len && br->data[p] == 0xFF) {
+            p += 1u;
+        }
+        if (p >= br->len) {
+            return FC_ERR_TRUNCATED;
+        }
+        nb = br->data[p];
+        if (nb == 0x00) {
+            br->pos = p + 1u;
+            *out = 0xFF;
+            return FC_OK;
+        }
+        /* Restart marker or other marker inside entropy data: at this
+           point restart markers are handled at MCU boundaries and any
+           other marker means the scan ended early. */
+        return FC_ERR_INVALID_FORMAT;
+    }
+}
+
+static fc_status_t br_get_bits(bit_reader_t *br, int n, uint32_t *out)
+{
+    while (br->bitcnt < n) {
+        uint8_t b = 0;
+        fc_status_t st = br_fill_byte(br, &b);
+        if (st != FC_OK) {
+            return st;
+        }
+        br->bitbuf = (br->bitbuf << 8) | (uint32_t)b;
+        br->bitcnt += 8;
+    }
+    if (n == 0) {
+        *out = 0;
+        return FC_OK;
+    }
+    {
+        int shift = br->bitcnt - n;
+        uint32_t mask = (n >= 32) ? 0xFFFFFFFFu : (((uint32_t)1u << (unsigned)n) - 1u);
+        *out = (br->bitbuf >> (unsigned)shift) & mask;
+        br->bitcnt -= n;
+        if (br->bitcnt == 0) {
+            br->bitbuf = 0;
+        } else {
+            br->bitbuf &= (((uint32_t)1u << (unsigned)br->bitcnt) - 1u);
+        }
+    }
+    return FC_OK;
+}
+
+static fc_status_t br_expect_restart(bit_reader_t *br)
+{
+    size_t p;
+    uint8_t m;
+    br->bitcnt = 0;
+    br->bitbuf = 0;
+    if (br->pos >= br->len) {
+        return FC_ERR_TRUNCATED;
+    }
+    if (br->data[br->pos] != 0xFF) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    p = br->pos;
+    while (p < br->len && br->data[p] == 0xFF) {
+        p += 1u;
+    }
+    if (p >= br->len) {
+        return FC_ERR_TRUNCATED;
+    }
+    m = br->data[p];
+    if (m < 0xD0 || m > 0xD7) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    br->pos = p + 1u;
+    return FC_OK;
+}
+
+static fc_status_t huff_decode(bit_reader_t *br, const huff_table_t *tab, uint8_t *sym)
+{
+    uint32_t code = 0;
+    int len;
+    int i;
+    for (len = 1; len <= 16; ++len) {
+        uint32_t bit = 0;
+        fc_status_t st = br_get_bits(br, 1, &bit);
+        if (st != FC_OK) {
+            return st;
+        }
+        code = (code << 1) | bit;
+        for (i = 0; i < tab->nsyms; ++i) {
+            if ((int)tab->lens[i] == len && (uint32_t)tab->codes[i] == code) {
+                *sym = tab->symbols[i];
+                return FC_OK;
+            }
+        }
+    }
+    return FC_ERR_INVALID_FORMAT;
+}
+
+static fc_status_t receive_extend(bit_reader_t *br, int t, int32_t *out)
+{
+    uint32_t v = 0;
+    fc_status_t st;
+    if (t == 0) {
+        *out = 0;
+        return FC_OK;
+    }
+    /* Callers pass a validated magnitude category (DC sym <= 11, AC
+     * size <= 10); bound t here so the shifts below stay in range. */
+    if (t < 0 || t > 15) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    st = br_get_bits(br, t, &v);
+    if (st != FC_OK) {
+        return st;
+    }
+    if (v < ((uint32_t)1u << (unsigned)(t - 1))) {
+        *out = (int32_t)v - (int32_t)(((uint32_t)1u << (unsigned)t) - 1u);
+    } else {
+        *out = (int32_t)v;
+    }
+    return FC_OK;
+}
+
+/* Entropy-decode one block into icoeff[] (natural order, DC stored
+   absolute via comp->dc_pred). Dequantize+IDCT moved to the parallel
+   jpeg_idct_range phase; all validation here is unchanged. */
+static fc_status_t decode_block_coeffs(bit_reader_t *br, jpeg_comp_t *comp,
+                                       const huff_table_t *dc_tab, const huff_table_t *ac_tab,
+                                       int32_t icoeff[64])
+{
+    uint8_t sym = 0;
+    int32_t diff = 0;
+    int k;
+    int i;
+    fc_status_t st;
+
+    for (i = 0; i < 64; ++i) {
+        icoeff[i] = 0;
+    }
+
+    st = huff_decode(br, dc_tab, &sym);
+    if (st != FC_OK) {
+        return st;
+    }
+    if (sym > 11) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    st = receive_extend(br, (int)sym, &diff);
+    if (st != FC_OK) {
+        return st;
+    }
+    comp->dc_pred += (int64_t)diff;
+    if (comp->dc_pred > 1000000 || comp->dc_pred < -1000000) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    icoeff[0] = (int32_t)comp->dc_pred; /* absolute DC, dequantized later */
+    k = 1;
+    while (k < 64) {
+        int run;
+        int size;
+        int32_t val = 0;
+        st = huff_decode(br, ac_tab, &sym);
+        if (st != FC_OK) {
+            return st;
+        }
+        if (sym == 0x00) {
+            break;
+        }
+        if (sym == 0xF0) {
+            k += 16;
+            if (k > 63) {
+                return FC_ERR_INVALID_FORMAT;
+            }
+            continue;
+        }
+        run = (int)(sym >> 4);
+        size = (int)(sym & 0x0Fu);
+        if (size == 0 || size > 10) {
+            return FC_ERR_INVALID_FORMAT;
+        }
+        k += run;
+        if (k > 63) {
+            return FC_ERR_INVALID_FORMAT;
+        }
+        st = receive_extend(br, size, &val);
+        if (st != FC_OK) {
+            return st;
+        }
+        icoeff[kZigzag[k]] = val;
+        k += 1;
+    }
+
+    return FC_OK;
+}
+
+static int is_sof_marker(uint8_t m)
+{
+    return (m == 0xC0 || m == 0xC1 || m == 0xC2 || m == 0xC3 || m == 0xC5 || m == 0xC6 ||
+            m == 0xC7 || m == 0xC9 || m == 0xCA || m == 0xCB || m == 0xCD || m == 0xCE ||
+            m == 0xCF);
+}
+
+fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
+{
+    uint32_t quant[4][64];
+    uint8_t quant_defined[4];
+    huff_table_t dc_tabs[4];
+    huff_table_t ac_tabs[4];
+    jpeg_comp_t comps[3];
+    int have_frame = 0;
+    int ncomp = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t hmax = 1;
+    uint32_t vmax = 1;
+    uint32_t restart_interval = 0;
+    size_t pos = 0;
+    fc_image_t *img = NULL;
+    int32_t *dec_coeffs = NULL; /* freed in done: */
+    fc_status_t status = FC_OK;
+    int i;
+
+    if (out == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    *out = NULL;
+    if (data == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    if (len < 2u) {
+        return FC_ERR_TRUNCATED;
+    }
+    if (data[0] != 0xFF || data[1] != 0xD8) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+
+    /* Length is sizeof() of the stack object it zeroes. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(quant, 0, sizeof(quant));
+    /* Length is sizeof() of the stack object it zeroes. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(quant_defined, 0, sizeof(quant_defined));
+    /* Length is sizeof() of the stack object it zeroes. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(dc_tabs, 0, sizeof(dc_tabs));
+    /* Length is sizeof() of the stack object it zeroes. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(ac_tabs, 0, sizeof(ac_tabs));
+    /* Length is sizeof() of the stack object it zeroes. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(comps, 0, sizeof(comps));
+    pos = 2u;
+
+    for (;;) {
+        uint8_t marker;
+        size_t p;
+        size_t seglen;
+        size_t seg_end;
+        const uint8_t *seg;
+        size_t seg_payload;
+
+        if (pos >= len) {
+            status = FC_ERR_TRUNCATED;
+            goto done;
+        }
+        if (data[pos] != 0xFF) {
+            status = FC_ERR_INVALID_FORMAT;
+            goto done;
+        }
+        p = pos + 1u;
+        while (p < len && data[p] == 0xFF) {
+            p += 1u;
+        }
+        if (p >= len) {
+            status = FC_ERR_TRUNCATED;
+            goto done;
+        }
+        marker = data[p];
+        pos = p + 1u;
+
+        if (marker == 0x00) {
+            status = FC_ERR_INVALID_FORMAT;
+            goto done;
+        }
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            continue; /* TEM / stray RST outside scan */
+        }
+        if (marker == 0xD8) {
+            status = FC_ERR_INVALID_FORMAT;
+            goto done;
+        }
+        if (marker == 0xD9) {
+            status = FC_ERR_INVALID_FORMAT;
+            goto done;
+        }
+
+        if (pos + 2u > len) {
+            status = FC_ERR_TRUNCATED;
+            goto done;
+        }
+        seglen = ((size_t)data[pos] << 8) | (size_t)data[pos + 1u];
+        if (seglen < 2u) {
+            status = FC_ERR_INVALID_FORMAT;
+            goto done;
+        }
+        if (pos + seglen > len) {
+            status = FC_ERR_TRUNCATED;
+            goto done;
+        }
+        seg_end = pos + seglen;
+        seg = data + pos + 2u;
+        seg_payload = seglen - 2u;
+
+        if (is_sof_marker(marker) && marker != 0xC0) {
+            status = FC_ERR_UNSUPPORTED;
+            goto done;
+        }
+        if (marker == 0xCC) { /* DAC arithmetic conditioning */
+            status = FC_ERR_UNSUPPORTED;
+            goto done;
+        }
+
+        if (marker == 0xDB) { /* DQT */
+            size_t off = 0;
+            while (off < seg_payload) {
+                uint8_t idbyte = seg[off];
+                uint8_t prec = (uint8_t)(idbyte >> 4);
+                uint8_t id = (uint8_t)(idbyte & 0x0Fu);
+                size_t need;
+                int k2;
+                if (id > 3) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                if (prec > 1) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                need = (prec == 0) ? (1u + 64u) : (1u + 128u);
+                if (off + need > seg_payload) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                off += 1u;
+                for (k2 = 0; k2 < 64; ++k2) {
+                    uint32_t v;
+                    if (prec == 0) {
+                        v = (uint32_t)seg[off];
+                        off += 1u;
+                    } else {
+                        v = ((uint32_t)seg[off] << 8) | (uint32_t)seg[off + 1u];
+                        off += 2u;
+                    }
+                    quant[id][kZigzag[k2]] = v;
+                }
+                quant_defined[id] = 1;
+            }
+        } else if (marker == 0xC4) { /* DHT */
+            size_t off = 0;
+            while (off < seg_payload) {
+                uint8_t tc;
+                uint8_t th;
+                uint8_t counts[16];
+                int total = 0;
+                int li;
+                huff_table_t *tab;
+                uint32_t code = 0;
+                int idx = 0;
+                if (seg_payload - off < 17u) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                tc = (uint8_t)(seg[off] >> 4);
+                th = (uint8_t)(seg[off] & 0x0Fu);
+                if (tc > 1 || th > 3) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                for (li = 0; li < 16; ++li) {
+                    counts[li] = seg[off + 1u + (size_t)li];
+                    total += (int)counts[li];
+                }
+                if (total == 0 || total > 256) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                if (off + 17u + (size_t)total > seg_payload) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                /* Reject overfull code spaces. */
+                {
+                    uint32_t c = 0;
+                    int l2;
+                    for (l2 = 1; l2 <= 16; ++l2) {
+                        c += (uint32_t)counts[l2 - 1];
+                        if (c > ((uint32_t)1u << (unsigned)l2)) {
+                            status = FC_ERR_INVALID_FORMAT;
+                            goto done;
+                        }
+                        c <<= 1;
+                    }
+                }
+                tab = (tc == 0) ? &dc_tabs[th] : &ac_tabs[th];
+                tab->nsyms = total;
+                tab->defined = 1;
+                for (li = 0; li < 16; ++li) {
+                    int j;
+                    for (j = 0; j < (int)counts[li]; ++j) {
+                        tab->symbols[idx] = seg[off + 17u + (size_t)idx];
+                        tab->codes[idx] = (uint16_t)code;
+                        tab->lens[idx] = (uint8_t)(li + 1);
+                        idx += 1;
+                        code += 1u;
+                    }
+                    code <<= 1;
+                }
+                off += 17u + (size_t)total;
+            }
+        } else if (marker == 0xDD) { /* DRI */
+            if (seg_payload < 2u) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            restart_interval = ((uint32_t)seg[0] << 8) | (uint32_t)seg[1];
+        } else if (marker == 0xC0) { /* SOF0 */
+            uint8_t precision;
+            uint32_t total_blocks = 0;
+            int ci;
+            if (have_frame) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            if (seg_payload < 6u) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            precision = seg[0];
+            height = ((uint32_t)seg[1] << 8) | (uint32_t)seg[2];
+            width = ((uint32_t)seg[3] << 8) | (uint32_t)seg[4];
+            ncomp = (int)seg[5];
+            if (precision != 8) {
+                status = FC_ERR_UNSUPPORTED;
+                goto done;
+            }
+            if (height == 0u || width == 0u) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            if (ncomp == 4) {
+                status = FC_ERR_UNSUPPORTED;
+                goto done;
+            }
+            if (ncomp != 1 && ncomp != 3) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            if (seg_payload < 6u + (size_t)ncomp * 3u) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            status = fc_image_validate_dimensions(width, height);
+            if (status != FC_OK) {
+                goto done;
+            }
+            hmax = 1;
+            vmax = 1;
+            for (ci = 0; ci < ncomp; ++ci) {
+                uint8_t samp = seg[6u + (size_t)ci * 3u + 1u];
+                uint8_t hh = (uint8_t)(samp >> 4);
+                uint8_t vv = (uint8_t)(samp & 0x0Fu);
+                if (hh < 1 || hh > 2 || vv < 1 || vv > 2) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                if (seg[6u + (size_t)ci * 3u + 2u] > 3) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                comps[ci].id = seg[6u + (size_t)ci * 3u];
+                comps[ci].h = hh;
+                comps[ci].v = vv;
+                comps[ci].qid = seg[6u + (size_t)ci * 3u + 2u];
+                comps[ci].dc_pred = 0;
+                total_blocks += (uint32_t)hh * (uint32_t)vv;
+                if ((uint32_t)hh > hmax) {
+                    hmax = hh;
+                }
+                if ((uint32_t)vv > vmax) {
+                    vmax = vv;
+                }
+            }
+            if (total_blocks > 10u) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            have_frame = 1;
+        } else if (marker == 0xDA) { /* SOS */
+            int ns;
+            int si;
+            bit_reader_t br;
+            uint32_t mcus_x;
+            uint32_t mcus_y;
+            uint32_t mcu_idx;
+            uint32_t mcu_total;
+            uint32_t per_mcu = 0;
+            uint32_t comp_offset[3] = {0, 0, 0};
+
+            if (!have_frame) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            if (seg_payload < 1u) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            ns = (int)seg[0];
+            if (ns == 0) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            if (ns != ncomp) {
+                status = FC_ERR_UNSUPPORTED;
+                goto done;
+            }
+            if (seg_payload < 1u + (size_t)ns * 2u + 3u) {
+                status = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            for (si = 0; si < ns; ++si) {
+                uint8_t sel = seg[1u + (size_t)si * 2u];
+                uint8_t tt = seg[1u + (size_t)si * 2u + 1u];
+                int found = -1;
+                int ci2;
+                for (ci2 = 0; ci2 < ncomp; ++ci2) {
+                    if (comps[ci2].id == sel) {
+                        found = ci2;
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                comps[found].dc_id = (uint8_t)(tt >> 4);
+                comps[found].ac_id = (uint8_t)(tt & 0x0Fu);
+                if (comps[found].dc_id > 3 || comps[found].ac_id > 3) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+            }
+            {
+                size_t tail = 1u + (size_t)ns * 2u;
+                if (seg[tail] != 0 || seg[tail + 1u] != 63 || seg[tail + 2u] != 0) {
+                    status = FC_ERR_UNSUPPORTED;
+                    goto done;
+                }
+            }
+            for (i = 0; i < ncomp; ++i) {
+                if (!quant_defined[comps[i].qid] || !dc_tabs[comps[i].dc_id].defined ||
+                    !ac_tabs[comps[i].ac_id].defined) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+            }
+
+            mcus_x =
+                (uint32_t)(((uint64_t)width + (uint64_t)(8u * hmax) - 1u) / (uint64_t)(8u * hmax));
+            mcus_y =
+                (uint32_t)(((uint64_t)height + (uint64_t)(8u * vmax) - 1u) / (uint64_t)(8u * vmax));
+
+            /* Allocate component planes sized to the MCU grid:
+               mcus_x * H_i blocks wide, mcus_y * V_i blocks tall. */
+            for (i = 0; i < ncomp; ++i) {
+                size_t pw = (size_t)mcus_x * (size_t)comps[i].h * 8u;
+                size_t ph = (size_t)mcus_y * (size_t)comps[i].v * 8u;
+                size_t sz = 0;
+                status = fc_checked_mul_size(pw, ph, &sz);
+                if (status != FC_OK) {
+                    goto done;
+                }
+                comps[i].plane = (uint8_t *)fc_mem_calloc(NULL, sz == 0 ? 1u : sz, 1u);
+                if (comps[i].plane == NULL) {
+                    status = FC_ERR_OOM;
+                    goto done;
+                }
+                comps[i].plane_stride = pw;
+                comps[i].plane_h = ph;
+                comps[i].dc_pred = 0;
+            }
+            {
+                uint64_t tot = (uint64_t)mcus_x * (uint64_t)mcus_y;
+                if (tot > 0xFFFFFFFFull) {
+                    status = FC_ERR_INVALID_FORMAT;
+                    goto done;
+                }
+                mcu_total = (uint32_t)tot;
+            }
+
+            /* Length is sizeof() of the stack object it zeroes. */
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memset(&br, 0, sizeof(br));
+            br.data = data;
+            br.len = len;
+            br.pos = seg_end;
+            br.bitbuf = 0;
+            br.bitcnt = 0;
+
+            /* Coefficient buffer in sequential MCU order, filled by
+               the serial entropy pass below and consumed by the
+               parallel IDCT pass after it. */
+            for (i = 0; i < ncomp; ++i) {
+                comp_offset[i] = per_mcu;
+                per_mcu += (uint32_t)comps[i].h * (uint32_t)comps[i].v;
+            }
+            {
+                size_t nblocks = 0;
+                size_t ncoeff = 0;
+                size_t nbytes = 0;
+                status = fc_checked_mul_size((size_t)mcu_total, (size_t)per_mcu, &nblocks);
+                if (status == FC_OK) {
+                    status = fc_checked_mul_size(nblocks, 64u, &ncoeff);
+                }
+                if (status == FC_OK) {
+                    status = fc_checked_mul_size(ncoeff, sizeof(int32_t), &nbytes);
+                }
+                if (status != FC_OK) {
+                    goto done;
+                }
+                dec_coeffs = (int32_t *)fc_mem_calloc(NULL, nbytes == 0 ? 1u : nbytes, 1u);
+                if (dec_coeffs == NULL) {
+                    status = FC_ERR_OOM;
+                    goto done;
+                }
+            }
+
+            {
+                size_t dec_seq = 0;
+                for (mcu_idx = 0; mcu_idx < mcu_total; ++mcu_idx) {
+                    if (restart_interval > 0u && mcu_idx > 0u &&
+                        (mcu_idx % restart_interval) == 0u) {
+                        status = br_expect_restart(&br);
+                        if (status != FC_OK) {
+                            goto done;
+                        }
+                        for (i = 0; i < ncomp; ++i) {
+                            comps[i].dc_pred = 0;
+                        }
+                    }
+                    for (i = 0; i < ncomp; ++i) {
+                        uint32_t vv;
+                        uint32_t hh;
+                        for (vv = 0; vv < (uint32_t)comps[i].v; ++vv) {
+                            for (hh = 0; hh < (uint32_t)comps[i].h; ++hh) {
+                                status = decode_block_coeffs(
+                                    &br, &comps[i], &dc_tabs[comps[i].dc_id],
+                                    &ac_tabs[comps[i].ac_id], &dec_coeffs[dec_seq * 64u]);
+                                dec_seq += 1u;
+                                if (status != FC_OK) {
+                                    goto done;
+                                }
+                            }
+                        }
+                    }
+                }
+            } /* dec_seq scope */
+
+            /* Parallel IDCT into the component planes (entropy above
+               stayed serial: DC prediction and restart markers are
+               inherently sequential). */
+            {
+                jpeg_idct_ctx_t idct_ctx;
+                int ci4;
+                /* Length is sizeof() of the stack object it zeroes. */
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+                memset(&idct_ctx, 0, sizeof(idct_ctx));
+                idct_ctx.comps = comps;
+                idct_ctx.ncomp = ncomp;
+                idct_ctx.coeffs = dec_coeffs;
+                idct_ctx.quant = &quant[0][0];
+                idct_ctx.mcus_x = mcus_x;
+                idct_ctx.per_mcu = per_mcu;
+                for (ci4 = 0; ci4 < ncomp; ++ci4) {
+                    idct_ctx.comp_offset[ci4] = comp_offset[ci4];
+                }
+                if (mcus_y >= JPEG_PARALLEL_MIN_MCU_ROWS) {
+                    status = fc_parallel_for(NULL, (size_t)mcus_y, 1u, jpeg_idct_range, &idct_ctx);
+                    if (status != FC_OK) {
+                        jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_y);
+                    }
+                } else {
+                    jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_y);
+                }
+                fc_mem_free(NULL, dec_coeffs);
+                dec_coeffs = NULL;
+            }
+
+            /* Build output image at exact frame dimensions. */
+            {
+                fc_pixel_format_t fmt = (ncomp == 1) ? FC_PIXFMT_GRAY8 : FC_PIXFMT_RGB24;
+                uint32_t y;
+                status = fc_image_create(width, height, fmt, &img);
+                if (status != FC_OK) {
+                    goto done;
+                }
+                for (y = 0; y < height; ++y) {
+                    uint32_t x;
+                    uint8_t *row = img->data + (size_t)y * img->stride;
+                    for (x = 0; x < width; ++x) {
+                        if (ncomp == 1) {
+                            uint32_t cx =
+                                (uint32_t)(((uint64_t)x * (uint64_t)comps[0].h) / (uint64_t)hmax);
+                            uint32_t cy =
+                                (uint32_t)(((uint64_t)y * (uint64_t)comps[0].v) / (uint64_t)vmax);
+                            row[x] =
+                                comps[0].plane[(size_t)cy * comps[0].plane_stride + (size_t)cx];
+                        } else {
+                            uint8_t cv[3];
+                            int ci3;
+                            double yy;
+                            double cb;
+                            double cr;
+                            for (ci3 = 0; ci3 < 3; ++ci3) {
+                                uint32_t cx = (uint32_t)(((uint64_t)x * (uint64_t)comps[ci3].h) /
+                                                         (uint64_t)hmax);
+                                uint32_t cy = (uint32_t)(((uint64_t)y * (uint64_t)comps[ci3].v) /
+                                                         (uint64_t)vmax);
+                                cv[ci3] =
+                                    comps[ci3]
+                                        .plane[(size_t)cy * comps[ci3].plane_stride + (size_t)cx];
+                            }
+                            yy = (double)cv[0];
+                            cb = (double)cv[1] - 128.0;
+                            cr = (double)cv[2] - 128.0;
+                            row[(size_t)x * 3u + 0u] = clamp_round_255(yy + 1.402 * cr);
+                            row[(size_t)x * 3u + 1u] =
+                                clamp_round_255(yy - 0.344136286 * cb - 0.714136286 * cr);
+                            row[(size_t)x * 3u + 2u] = clamp_round_255(yy + 1.772 * cb);
+                        }
+                    }
+                }
+            }
+            *out = img;
+            img = NULL;
+            status = FC_OK;
+            goto done;
+        }
+
+        /* APPn, COM, DNL, JPG, EXP and other length segments: skip. */
+        pos = seg_end;
+    }
+
+done:
+    if (dec_coeffs != NULL) {
+        fc_mem_free(NULL, dec_coeffs);
+        dec_coeffs = NULL;
+    }
+    for (i = 0; i < 3; ++i) {
+        if (comps[i].plane != NULL) {
+            fc_mem_free(NULL, comps[i].plane);
+            comps[i].plane = NULL;
+        }
+    }
+    if (img != NULL) {
+        fc_image_destroy(img);
+    }
+    return status;
+}
+
+fc_status_t fc_jpeg_decode_file(const char *path, fc_image_t **out)
+{
+    FILE *fp;
+    fc_buffer_t buf;
+    fc_status_t st;
+    uint8_t chunk[8192];
+
+    if (out == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    *out = NULL;
+    if (path == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return FC_ERR_IO;
+    }
+    fc_buffer_init(&buf);
+    st = FC_OK;
+    for (;;) {
+        size_t n = fread(chunk, 1u, sizeof(chunk), fp);
+        if (n > 0u) {
+            st = fc_buffer_append(&buf, chunk, n);
+            if (st != FC_OK) {
+                break;
+            }
+        }
+        if (n < sizeof(chunk)) {
+            if (ferror(fp)) {
+                st = FC_ERR_IO;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    if (st == FC_OK) {
+        st = fc_jpeg_decode(buf.data, buf.len, out);
+    }
+    fc_buffer_free(&buf);
+    return st;
+}
+
+/* ------------------------------- encoder ------------------------------- */
+
+typedef struct {
+    uint16_t code[256];
+    uint8_t len[256];
+} enc_huff_t;
+
+typedef struct {
+    fc_buffer_t *out;
+    uint32_t bitbuf; /* low bitcnt bits valid */
+    int bitcnt;
+} bit_writer_t;
+
+static void build_enc_table(const huff_spec_t *spec, enc_huff_t *tab)
+{
+    uint32_t code = 0;
+    int idx = 0;
+    int li;
+    int j;
+    for (j = 0; j < 256; ++j) {
+        tab->code[j] = 0;
+        tab->len[j] = 0;
+    }
+    for (li = 0; li < 16; ++li) {
+        for (j = 0; j < (int)spec->bits[li]; ++j) {
+            uint8_t sym = spec->vals[idx];
+            tab->code[sym] = (uint16_t)code;
+            tab->len[sym] = (uint8_t)(li + 1);
+            idx += 1;
+            code += 1u;
+        }
+        code <<= 1;
+    }
+}
+
+static fc_status_t bw_put(bit_writer_t *bw, uint32_t code, int nbits)
+{
+    uint32_t mask;
+    if (nbits == 0) {
+        return FC_OK;
+    }
+    mask = (((uint32_t)1u << (unsigned)nbits) - 1u);
+    bw->bitbuf = (bw->bitbuf << (unsigned)nbits) | (code & mask);
+    bw->bitcnt += nbits;
+    while (bw->bitcnt >= 8) {
+        int shift = bw->bitcnt - 8;
+        uint8_t b = (uint8_t)((bw->bitbuf >> (unsigned)shift) & 0xFFu);
+        fc_status_t st = fc_buffer_append_u8(bw->out, b);
+        if (st != FC_OK) {
+            return st;
+        }
+        if (b == 0xFF) {
+            st = fc_buffer_append_u8(bw->out, 0x00);
+            if (st != FC_OK) {
+                return st;
+            }
+        }
+        bw->bitcnt -= 8;
+        if (bw->bitcnt == 0) {
+            bw->bitbuf = 0;
+        } else {
+            bw->bitbuf &= (((uint32_t)1u << (unsigned)bw->bitcnt) - 1u);
+        }
+    }
+    return FC_OK;
+}
+
+static fc_status_t bw_flush(bit_writer_t *bw)
+{
+    if (bw->bitcnt == 0) {
+        return FC_OK;
+    }
+    {
+        int pad = 8 - bw->bitcnt;
+        uint32_t code = (((uint32_t)1u << (unsigned)pad) - 1u);
+        return bw_put(bw, code, pad);
+    }
+}
+
+static int coeff_size(int32_t v)
+{
+    uint32_t a;
+    int n = 0;
+    if (v < 0) {
+        a = (uint32_t)(-(int64_t)v);
+    } else {
+        a = (uint32_t)v;
+    }
+    while (a != 0u) {
+        ++n;
+        a >>= 1;
+    }
+    return n;
+}
+
+static uint32_t coeff_bits(int32_t v, int nbits)
+{
+    if (v >= 0) {
+        return (uint32_t)v;
+    }
+    return (uint32_t)(v + (((int32_t)1 << nbits) - 1));
+}
+
+static fc_status_t emit_symbol(bit_writer_t *bw, const enc_huff_t *tab, int sym)
+{
+    if (sym < 0 || sym > 255 || tab->len[sym] == 0) {
+        return FC_ERR_INTERNAL;
+    }
+    return bw_put(bw, (uint32_t)tab->code[sym], (int)tab->len[sym]);
+}
+
+static fc_status_t put_marker(fc_buffer_t *buf, uint8_t marker)
+{
+    fc_status_t st = fc_buffer_append_u8(buf, 0xFF);
+    if (st != FC_OK) {
+        return st;
+    }
+    return fc_buffer_append_u8(buf, marker);
+}
+
+static fc_status_t put_marker_len(fc_buffer_t *buf, uint8_t marker, uint32_t seglen)
+{
+    fc_status_t st = put_marker(buf, marker);
+    if (st != FC_OK) {
+        return st;
+    }
+    return fc_buffer_append_u16be(buf, (uint16_t)seglen);
+}
+
+static fc_status_t write_dht(fc_buffer_t *buf, uint8_t class_id, const huff_spec_t *spec)
+{
+    fc_status_t st = put_marker_len(buf, 0xC4, (uint32_t)(2 + 1 + 16 + spec->nvals));
+    if (st != FC_OK) {
+        return st;
+    }
+    st = fc_buffer_append_u8(buf, class_id);
+    if (st != FC_OK) {
+        return st;
+    }
+    st = fc_buffer_append(buf, spec->bits, 16u);
+    if (st != FC_OK) {
+        return st;
+    }
+    return fc_buffer_append(buf, spec->vals, (size_t)spec->nvals);
+}
+
+/* Parallel FDCT phase (encode): one MCU row band per range. Writes
+   quantized, zigzag-ordered coefficients in MCU order (the order the
+   serial Huffman pass below consumes them), so output bytes are
+   independent of how ranges are scheduled. */
+typedef struct {
+    uint8_t *const *planes;
+    int ncomp;
+    uint32_t pw;
+    uint32_t blocks_x;
+    const uint8_t *qt; /* [2][64] flattened */
+    int32_t *coeffs;   /* MCU order, 64/block, zigzag */
+} jpeg_fdct_ctx_t;
+
+static void jpeg_fdct_range(void *vctx, size_t begin, size_t end)
+{
+    jpeg_fdct_ctx_t *ctx = (jpeg_fdct_ctx_t *)vctx;
+    size_t row_sz;
+    for (row_sz = begin; row_sz < end; ++row_sz) {
+        uint32_t by = (uint32_t)row_sz * 8u;
+        uint32_t bxblock;
+        int ci;
+        for (bxblock = 0; bxblock < ctx->blocks_x; ++bxblock) {
+            uint32_t bx = bxblock * 8u;
+            for (ci = 0; ci < ctx->ncomp; ++ci) {
+                float in[64];
+                float fdct[64];
+                int32_t coeff[64];
+                const uint8_t *qtab = &ctx->qt[(size_t)(ci == 0 ? 0 : 1) * 64u];
+                int32_t *dst =
+                    &ctx->coeffs[(((size_t)row_sz * (size_t)ctx->blocks_x + (size_t)bxblock) *
+                                      (size_t)ctx->ncomp +
+                                  (size_t)ci) *
+                                 64u];
+                int yy;
+                int xx;
+                int k2;
+                for (yy = 0; yy < 8; ++yy) {
+                    for (xx = 0; xx < 8; ++xx) {
+                        size_t idx = (size_t)(by + (uint32_t)yy) * (size_t)ctx->pw +
+                                     (size_t)(bx + (uint32_t)xx);
+                        in[yy * 8 + xx] = (float)ctx->planes[ci][idx] - 128.0f;
+                    }
+                }
+                fc_k_fdct8x8(in, fdct);
+                quantize_fdct(fdct, qtab, coeff);
+                for (k2 = 0; k2 < 64; ++k2) {
+                    dst[k2] = coeff[kZigzag[k2]];
+                }
+            }
+        }
+    }
+}
+
+fc_status_t fc_jpeg_encode(const fc_image_t *image, fc_buffer_t *out, int quality)
+{
+    fc_image_t *rgb = NULL;
+    const fc_image_t *src = NULL;
+    int gray;
+    uint32_t pw;
+    uint32_t ph;
+    uint8_t *planes[3];
+    uint8_t qt[2][64];
+    enc_huff_t enc_tabs[4];
+    int32_t prev_dc[3];
+    int32_t *enc_coeffs = NULL; /* freed in cleanup */
+    bit_writer_t bw;
+    fc_status_t st = FC_OK;
+    int scale;
+    int ti;
+    int ci;
+    uint32_t y;
+    uint32_t x;
+
+    planes[0] = NULL;
+    planes[1] = NULL;
+    planes[2] = NULL;
+
+    if (image == NULL || out == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    if (quality < 1 || quality > 100) {
+        return FC_ERR_INVALID_ARG;
+    }
+    if (image->data == NULL || image->width == 0u || image->height == 0u) {
+        return FC_ERR_INVALID_ARG;
+    }
+    st = fc_image_validate_dimensions(image->width, image->height);
+    if (st != FC_OK) {
+        return st;
+    }
+    if (fc_image_num_channels(image->format) == 0) {
+        return FC_ERR_INVALID_ARG;
+    }
+
+    gray = (image->format == FC_PIXFMT_GRAY8);
+    if (gray) {
+        src = image;
+    } else {
+        st = fc_image_convert(image, FC_PIXFMT_RGB24, &rgb);
+        if (st != FC_OK) {
+            return st;
+        }
+        src = rgb;
+    }
+
+    /* Scaled quantization tables (natural order). */
+    scale = (quality < 50) ? (5000 / quality) : (200 - 2 * quality);
+    for (ti = 0; ti < 2; ++ti) {
+        const uint8_t *base = (ti == 0) ? kQuantLum : kQuantChrom;
+        int k2;
+        for (k2 = 0; k2 < 64; ++k2) {
+            int v = ((int)base[k2] * scale + 50) / 100;
+            if (v < 1) {
+                v = 1;
+            }
+            if (v > 255) {
+                v = 255;
+            }
+            qt[ti][k2] = (uint8_t)v;
+        }
+    }
+    for (ti = 0; ti < 4; ++ti) {
+        build_enc_table(&kHuffSpecs[ti], &enc_tabs[ti]);
+    }
+
+    /* Pad to the MCU grid: ceil(w/8)*8 (edge replication fills the
+       partial edge blocks; SOF carries the true dimensions). */
+    pw = ((src->width + 7u) / 8u) * 8u;
+    ph = ((src->height + 7u) / 8u) * 8u;
+
+    {
+        int nplanes = gray ? 1 : 3;
+        size_t psz = 0;
+        st = fc_checked_mul_size((size_t)pw, (size_t)ph, &psz);
+        if (st != FC_OK) {
+            goto cleanup;
+        }
+        for (ci = 0; ci < nplanes; ++ci) {
+            planes[ci] = (uint8_t *)fc_mem_calloc(NULL, psz == 0 ? 1u : psz, 1u);
+            if (planes[ci] == NULL) {
+                st = FC_ERR_OOM;
+                goto cleanup;
+            }
+        }
+    }
+
+    /* Fill padded planes by edge replication; RGB -> YCbCr (JFIF). */
+    for (y = 0; y < ph; ++y) {
+        uint32_t sy = (y < src->height) ? y : (src->height - 1u);
+        const uint8_t *srow = src->data + (size_t)sy * src->stride;
+        for (x = 0; x < pw; ++x) {
+            uint32_t sx = (x < src->width) ? x : (src->width - 1u);
+            size_t idx = (size_t)y * (size_t)pw + (size_t)x;
+            if (gray) {
+                planes[0][idx] = srow[sx];
+            } else {
+                const uint8_t *px = srow + (size_t)sx * 3u;
+                double r = (double)px[0];
+                double g = (double)px[1];
+                double b = (double)px[2];
+                planes[0][idx] = clamp_round_255(0.299 * r + 0.587 * g + 0.114 * b);
+                planes[1][idx] = clamp_round_255(128.0 - 0.16873589 * r - 0.33126411 * g + 0.5 * b);
+                planes[2][idx] = clamp_round_255(128.0 + 0.5 * r - 0.41868759 * g - 0.08131241 * b);
+            }
+        }
+    }
+
+    /* SOI */
+    st = put_marker(out, 0xD8);
+    if (st != FC_OK) {
+        goto cleanup;
+    }
+    /* APP0 JFIF 1.1, no thumbnail */
+    st = put_marker_len(out, 0xE0, 16u);
+    if (st == FC_OK) {
+        static const uint8_t jfif_hdr[14] = {'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0};
+        st = fc_buffer_append(out, jfif_hdr, sizeof(jfif_hdr));
+    }
+    if (st != FC_OK) {
+        goto cleanup;
+    }
+    /* DQT */
+    {
+        int nqt = gray ? 1 : 2;
+        int qi;
+        for (qi = 0; qi < nqt && st == FC_OK; ++qi) {
+            int k2;
+            st = put_marker_len(out, 0xDB, 67u);
+            if (st != FC_OK) {
+                break;
+            }
+            st = fc_buffer_append_u8(out, (uint8_t)qi);
+            if (st != FC_OK) {
+                break;
+            }
+            for (k2 = 0; k2 < 64; ++k2) {
+                st = fc_buffer_append_u8(out, qt[qi][kZigzag[k2]]);
+                if (st != FC_OK) {
+                    break;
+                }
+            }
+        }
+        if (st != FC_OK) {
+            goto cleanup;
+        }
+    }
+    /* SOF0 */
+    {
+        int ncomp = gray ? 1 : 3;
+        st = put_marker_len(out, 0xC0, (uint32_t)(8 + 3 * ncomp));
+        if (st == FC_OK) {
+            st = fc_buffer_append_u8(out, 8);
+        }
+        if (st == FC_OK) {
+            st = fc_buffer_append_u16be(out, (uint16_t)src->height);
+        }
+        if (st == FC_OK) {
+            st = fc_buffer_append_u16be(out, (uint16_t)src->width);
+        }
+        if (st == FC_OK) {
+            st = fc_buffer_append_u8(out, (uint8_t)ncomp);
+        }
+        if (st == FC_OK) {
+            if (gray) {
+                static const uint8_t comp1[3] = {1, 0x11, 0};
+                st = fc_buffer_append(out, comp1, sizeof(comp1));
+            } else {
+                static const uint8_t comp3[9] = {1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1};
+                st = fc_buffer_append(out, comp3, sizeof(comp3));
+            }
+        }
+        if (st != FC_OK) {
+            goto cleanup;
+        }
+    }
+    /* DHT */
+    st = write_dht(out, 0x00, &kHuffSpecs[0]);
+    if (st == FC_OK) {
+        st = write_dht(out, 0x10, &kHuffSpecs[1]);
+    }
+    if (st == FC_OK && !gray) {
+        st = write_dht(out, 0x01, &kHuffSpecs[2]);
+    }
+    if (st == FC_OK && !gray) {
+        st = write_dht(out, 0x11, &kHuffSpecs[3]);
+    }
+    if (st != FC_OK) {
+        goto cleanup;
+    }
+    /* SOS */
+    {
+        int ncomp = gray ? 1 : 3;
+        st = put_marker_len(out, 0xDA, (uint32_t)(6 + 2 * ncomp));
+        if (st == FC_OK) {
+            st = fc_buffer_append_u8(out, (uint8_t)ncomp);
+        }
+        if (st == FC_OK) {
+            if (gray) {
+                static const uint8_t scan1[2] = {1, 0x00};
+                st = fc_buffer_append(out, scan1, sizeof(scan1));
+            } else {
+                static const uint8_t scan3[6] = {1, 0x00, 2, 0x11, 3, 0x11};
+                st = fc_buffer_append(out, scan3, sizeof(scan3));
+            }
+        }
+        if (st == FC_OK) {
+            static const uint8_t tail3[3] = {0, 63, 0};
+            st = fc_buffer_append(out, tail3, sizeof(tail3));
+        }
+        if (st != FC_OK) {
+            goto cleanup;
+        }
+    }
+
+    /* FDCT+quantize+zigzag for every block first (parallel over MCU
+       rows on larger images), into enc_coeffs in MCU order. The
+       Huffman pass below then runs serially over that buffer, so the
+       emitted bytes do not depend on scheduling. */
+    {
+        int ncomp = gray ? 1 : 3;
+        uint32_t blocks_x = pw / 8u;
+        uint32_t blocks_y = ph / 8u;
+        size_t nblocks = 0;
+        size_t ncoeff = 0;
+        size_t nbytes = 0;
+        jpeg_fdct_ctx_t fdct_ctx;
+        st = fc_checked_mul_size((size_t)blocks_x, (size_t)blocks_y, &nblocks);
+        if (st == FC_OK) {
+            st = fc_checked_mul_size(nblocks, (size_t)ncomp, &nblocks);
+        }
+        if (st == FC_OK) {
+            st = fc_checked_mul_size(nblocks, 64u, &ncoeff);
+        }
+        if (st == FC_OK) {
+            st = fc_checked_mul_size(ncoeff, sizeof(int32_t), &nbytes);
+        }
+        if (st == FC_OK) {
+            enc_coeffs = (int32_t *)fc_mem_calloc(NULL, nbytes == 0 ? 1u : nbytes, 1u);
+            if (enc_coeffs == NULL) {
+                st = FC_ERR_OOM;
+            }
+        }
+        if (st != FC_OK) {
+            goto cleanup;
+        }
+        /* Length is sizeof() of the stack object it zeroes. */
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+        memset(&fdct_ctx, 0, sizeof(fdct_ctx));
+        fdct_ctx.planes = planes;
+        fdct_ctx.ncomp = ncomp;
+        fdct_ctx.pw = pw;
+        fdct_ctx.blocks_x = blocks_x;
+        fdct_ctx.qt = &qt[0][0];
+        fdct_ctx.coeffs = enc_coeffs;
+        if (blocks_y >= JPEG_PARALLEL_MIN_MCU_ROWS) {
+            st = fc_parallel_for(NULL, (size_t)blocks_y, 1u, jpeg_fdct_range, &fdct_ctx);
+            if (st != FC_OK) {
+                jpeg_fdct_range(&fdct_ctx, 0, (size_t)blocks_y);
+                st = FC_OK;
+            }
+        } else {
+            jpeg_fdct_range(&fdct_ctx, 0, (size_t)blocks_y);
+        }
+    }
+
+    /* Entropy-coded data: one block per component per 8x8 MCU tile. */
+    bw.out = out;
+    bw.bitbuf = 0;
+    bw.bitcnt = 0;
+    prev_dc[0] = 0;
+    prev_dc[1] = 0;
+    prev_dc[2] = 0;
+    {
+        int ncomp = gray ? 1 : 3;
+        const int32_t *enc_cp = enc_coeffs;
+        uint32_t by;
+        for (by = 0; by + 8u <= ph && st == FC_OK; by += 8u) {
+            uint32_t bx;
+            for (bx = 0; bx + 8u <= pw && st == FC_OK; bx += 8u) {
+                for (ci = 0; ci < ncomp && st == FC_OK; ++ci) {
+                    const int32_t *zz = enc_cp;
+                    const enc_huff_t *dc_tab = (ci == 0) ? &enc_tabs[0] : &enc_tabs[2];
+                    const enc_huff_t *ac_tab = (ci == 0) ? &enc_tabs[1] : &enc_tabs[3];
+                    int k2;
+                    int32_t diff;
+                    int dsize;
+                    int run;
+                    enc_cp += 64;
+                    diff = zz[0] - prev_dc[ci];
+                    prev_dc[ci] = zz[0];
+                    dsize = coeff_size(diff);
+                    if (dsize > 11) {
+                        st = FC_ERR_INTERNAL;
+                        break;
+                    }
+                    st = emit_symbol(&bw, dc_tab, dsize);
+                    if (st != FC_OK) {
+                        break;
+                    }
+                    if (dsize > 0) {
+                        st = bw_put(&bw, coeff_bits(diff, dsize), dsize);
+                        if (st != FC_OK) {
+                            break;
+                        }
+                    }
+                    run = 0;
+                    for (k2 = 1; k2 < 64; ++k2) {
+                        int32_t v = zz[k2];
+                        if (v == 0) {
+                            run += 1;
+                        } else {
+                            while (run > 15) {
+                                st = emit_symbol(&bw, ac_tab, 0xF0);
+                                if (st != FC_OK) {
+                                    break;
+                                }
+                                run -= 16;
+                            }
+                            if (st != FC_OK) {
+                                break;
+                            }
+                            {
+                                int sz = coeff_size(v);
+                                if (sz == 0 || sz > 10) {
+                                    st = FC_ERR_INTERNAL;
+                                    break;
+                                }
+                                st = emit_symbol(&bw, ac_tab, (run << 4) | sz);
+                                if (st == FC_OK) {
+                                    st = bw_put(&bw, coeff_bits(v, sz), sz);
+                                }
+                                if (st != FC_OK) {
+                                    break;
+                                }
+                            }
+                            run = 0;
+                        }
+                    }
+                    if (st != FC_OK) {
+                        break;
+                    }
+                    if (run > 0) {
+                        st = emit_symbol(&bw, ac_tab, 0x00);
+                    }
+                }
+            }
+        }
+    }
+    if (st == FC_OK) {
+        st = bw_flush(&bw);
+    }
+    if (st == FC_OK) {
+        st = put_marker(out, 0xD9);
+    }
+
+cleanup:
+    if (enc_coeffs != NULL) {
+        fc_mem_free(NULL, enc_coeffs);
+        enc_coeffs = NULL;
+    }
+    for (ci = 0; ci < 3; ++ci) {
+        if (planes[ci] != NULL) {
+            fc_mem_free(NULL, planes[ci]);
+        }
+    }
+    if (rgb != NULL) {
+        fc_image_destroy(rgb);
+    }
+    return st;
+}
+
+fc_status_t fc_jpeg_encode_file(const fc_image_t *image, const char *path, int quality)
+{
+    fc_buffer_t buf;
+    fc_status_t st;
+    FILE *fp;
+
+    if (path == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    fc_buffer_init(&buf);
+    st = fc_jpeg_encode(image, &buf, quality);
+    if (st != FC_OK) {
+        fc_buffer_free(&buf);
+        return st;
+    }
+    fp = fopen(path, "wb");
+    if (fp == NULL) {
+        fc_buffer_free(&buf);
+        return FC_ERR_IO;
+    }
+    if (buf.len > 0u && fwrite(buf.data, 1u, buf.len, fp) != buf.len) {
+        fclose(fp);
+        fc_buffer_free(&buf);
+        return FC_ERR_IO;
+    }
+    if (fclose(fp) != 0) {
+        fc_buffer_free(&buf);
+        return FC_ERR_IO;
+    }
+    fc_buffer_free(&buf);
+    return FC_OK;
+}

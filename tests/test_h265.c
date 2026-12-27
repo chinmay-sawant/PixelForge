@@ -1,0 +1,180 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "framecore/fc_alloc.h"
+#include "framecore/fc_error.h"
+#include "framecore/fc_h265.h"
+#include "framecore/fc_image.h"
+#include "framecore/fc_video.h"
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        g_checks++;                                                                                \
+        if (cond) {                                                                                \
+            printf("PASS: %s\n", (msg));                                                           \
+        } else {                                                                                   \
+            g_failures++;                                                                          \
+            printf("FAIL: %s (%s:%d)\n", (msg), __FILE__, __LINE__);                               \
+        }                                                                                          \
+    } while (0)
+
+/* Fixtures: ffmpeg libx265, 160x120, 25 fps, 0.4 s, yuv420p.
+ * - kAnnexB: first 84 bytes of the raw HEVC Annex B stream, covering
+ *   exactly the VPS, SPS and PPS NAL units (with start codes and
+ *   emulation-prevention bytes intact).
+ * - kHvcc: the hvcC box from the MP4 encode, trimmed to its
+ *   VPS/SPS/PPS arrays (the 2292-byte SEI array was dropped; the
+ *   header bytes, including lengthSizeMinusOne, are unchanged). */
+static const uint8_t kAnnexB[] = {
+    0x00,0x00,0x00,0x01,0x40,0x01,0x0c,0x01,0xff,0xff,0x01,0x60,0x00,0x00,0x03,0x00,
+    0x90,0x00,0x00,0x03,0x00,0x00,0x03,0x00,0x1e,0x95,0x98,0x09,0x00,0x00,0x00,0x01,
+    0x42,0x01,0x01,0x01,0x60,0x00,0x00,0x03,0x00,0x90,0x00,0x00,0x03,0x00,0x00,0x03,
+    0x00,0x1e,0xa0,0x14,0x20,0x79,0x65,0x95,0x9a,0x49,0x32,0xbc,0x05,0xa0,0x20,0x00,
+    0x00,0x03,0x00,0x20,0x00,0x00,0x03,0x03,0x21,0x00,0x00,0x00,0x01,0x44,0x01,0xc1,
+    0x72,0xb4,0x62,0x40,
+};
+static const uint8_t kHvcc[] = {
+    0x01,0x01,0x60,0x00,0x00,0x00,0x90,0x00,0x00,0x00,0x00,0x00,0x1e,0xf0,0x00,0xfc,
+    0xfd,0xf8,0xf8,0x00,0x00,0x0f,0x03,0x20,0x00,0x01,0x00,0x18,0x40,0x01,0x0c,0x01,
+    0xff,0xff,0x01,0x60,0x00,0x00,0x03,0x00,0x90,0x00,0x00,0x03,0x00,0x00,0x03,0x00,
+    0x1e,0x95,0x98,0x09,0x21,0x00,0x01,0x00,0x29,0x42,0x01,0x01,0x01,0x60,0x00,0x00,
+    0x03,0x00,0x90,0x00,0x00,0x03,0x00,0x00,0x03,0x00,0x1e,0xa0,0x14,0x20,0x79,0x65,
+    0x95,0x9a,0x49,0x32,0xbc,0x05,0xa0,0x20,0x00,0x00,0x03,0x00,0x20,0x00,0x00,0x03,
+    0x03,0x21,0x22,0x00,0x01,0x00,0x07,0x44,0x01,0xc1,0x72,0xb4,0x62,0x40,
+};
+
+static void check_probe(const char *label, const uint8_t *data, size_t len,
+                        const uint8_t *cp, size_t cp_len)
+{
+    fc_video_stream_info_t info;
+    fc_status_t st = fc_h265_probe(data, len, cp, cp_len, &info);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: probe succeeds", label);
+    CHECK(st == FC_OK, msg);
+    if (st != FC_OK) {
+        printf("       status=%d (%s)\n", (int)st, fc_status_str(st));
+        return;
+    }
+    snprintf(msg, sizeof(msg), "%s: codec H265, 160x120", label);
+    CHECK(info.codec == FC_VIDEO_CODEC_H265 && info.width == 160 && info.height == 120, msg);
+    if (!(info.width == 160 && info.height == 120)) {
+        printf("       got %ux%u codec=%d\n", info.width, info.height, (int)info.codec);
+    }
+    snprintf(msg, sizeof(msg), "%s: fps 25/1 from VUI timing", label);
+    CHECK(info.fps_num == 25 && info.fps_den == 1, msg);
+    if (!(info.fps_num == 25 && info.fps_den == 1)) {
+        printf("       got fps %u/%u\n", info.fps_num, info.fps_den);
+    }
+    snprintf(msg, sizeof(msg), "%s: duration -1, not audio", label);
+    CHECK(info.duration_us == -1 && info.is_audio == 0, msg);
+}
+
+int main(void)
+{
+    fc_video_stream_info_t info;
+    fc_image_t *image = NULL;
+    fc_status_t st;
+    size_t cut;
+    fc_mem_stats_t baseline;
+    fc_mem_stats_t after;
+    memset(&baseline, 0, sizeof(baseline));
+    fc_mem_get_stats(&baseline);
+
+    /* Annex B data, no codec_private. */
+    check_probe("annexb", kAnnexB, sizeof(kAnnexB), NULL, 0);
+
+    /* hvcc codec_private, no sample data. */
+    check_probe("hvcc-only", NULL, 0, kHvcc, sizeof(kHvcc));
+
+    /* hvcc codec_private plus length-prefixed-style sample bytes: the
+     * SPS comes from the hvcc, so the data content does not matter. */
+    check_probe("hvcc+annexb-data", kAnnexB, sizeof(kAnnexB), kHvcc, sizeof(kHvcc));
+
+    /* Decoding is not implemented, for either input form. */
+    image = (fc_image_t *)(uintptr_t)1;
+    st = fc_h265_decode_frame(kAnnexB, sizeof(kAnnexB), NULL, 0, &image);
+    CHECK(st == FC_ERR_UNSUPPORTED && image == NULL, "decode annexb: UNSUPPORTED, out NULL");
+    image = (fc_image_t *)(uintptr_t)1;
+    st = fc_h265_decode_frame(NULL, 0, kHvcc, sizeof(kHvcc), &image);
+    CHECK(st == FC_ERR_UNSUPPORTED && image == NULL, "decode hvcc: UNSUPPORTED, out NULL");
+    st = fc_h265_decode_frame(kAnnexB, sizeof(kAnnexB), NULL, 0, NULL);
+    CHECK(st == FC_ERR_INVALID_ARG, "decode NULL out: INVALID_ARG");
+
+    /* Bad arguments. */
+    CHECK(fc_h265_probe(kAnnexB, sizeof(kAnnexB), NULL, 0, NULL) == FC_ERR_INVALID_ARG,
+          "probe NULL out: INVALID_ARG");
+    CHECK(fc_h265_probe(NULL, 0, NULL, 0, &info) == FC_ERR_INVALID_ARG,
+          "probe empty inputs: INVALID_ARG");
+    CHECK(fc_h265_probe(NULL, 4, NULL, 0, &info) == FC_ERR_INVALID_ARG,
+          "probe NULL data with len: INVALID_ARG");
+
+    /* Garbage must error, not crash and not succeed. */
+    {
+        static const uint8_t garbage[] = {
+            'n','o','t',' ','h','e','v','c',' ','a','t',' ','a','l','l','.',
+        };
+        st = fc_h265_probe(garbage, sizeof(garbage), NULL, 0, &info);
+        CHECK(st != FC_OK, "garbage text: error");
+    }
+    {
+        static const uint8_t zeros[64] = {0};
+        st = fc_h265_probe(zeros, sizeof(zeros), NULL, 0, &info);
+        CHECK(st != FC_OK, "zero-filled buffer: error");
+        st = fc_h265_probe(zeros, sizeof(zeros), zeros, sizeof(zeros), &info);
+        CHECK(st != FC_OK, "zero-filled hvcc: error");
+    }
+
+    /* Fuzz-lite: every truncation of both fixtures must be handled
+     * without crashing. Truncations that keep a complete SPS are
+     * allowed to succeed; short cuts (no complete SPS possible) must
+     * error. */
+    for (cut = 0; cut <= sizeof(kAnnexB); cut++) {
+        st = fc_h265_probe(kAnnexB, cut, NULL, 0, &info);
+        if (cut < 40 && st == FC_OK) {
+            CHECK(0, "annexb short truncation: error");
+            printf("       cut=%zu unexpectedly OK\n", cut);
+            break;
+        }
+    }
+    CHECK(1, "annexb truncations: no crash");
+    for (cut = 0; cut <= sizeof(kHvcc); cut++) {
+        st = fc_h265_probe(NULL, 0, kHvcc, cut, &info);
+        if (cut < 40 && st == FC_OK) {
+            CHECK(0, "hvcc short truncation: error");
+            printf("       cut=%zu unexpectedly OK\n", cut);
+            break;
+        }
+    }
+    CHECK(1, "hvcc truncations: no crash");
+
+    /* Bit flips in the SPS region must also be handled without
+     * crashing (success is acceptable when the flipped bits still
+     * describe a structurally readable SPS). */
+    {
+        uint8_t mutated[sizeof(kAnnexB)];
+        uint32_t seed = 0x12345678u;
+        int trial;
+        for (trial = 0; trial < 200; trial++) {
+            size_t at;
+            memcpy(mutated, kAnnexB, sizeof(mutated));
+            seed = seed * 1664525u + 1013904223u;
+            at = (seed >> 16) % sizeof(mutated);
+            mutated[at] = (uint8_t)(mutated[at] ^ (1u << ((seed >> 8) & 7u)));
+            (void)fc_h265_probe(mutated, sizeof(mutated), NULL, 0, &info);
+        }
+        CHECK(1, "mutated annexb: no crash");
+    }
+
+    memset(&after, 0, sizeof(after));
+    fc_mem_get_stats(&after);
+    CHECK(after.live_allocations == baseline.live_allocations, "leak: live allocations");
+    CHECK(after.live_bytes == baseline.live_bytes, "leak: live bytes");
+    printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+}

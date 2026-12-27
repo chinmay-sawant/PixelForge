@@ -1,0 +1,47 @@
+---
+Language: Cpp
+# FrameCore style: matches the hand-written code (see .editorconfig).
+# LLVM base tuned down to: 4-space indent, 100 columns, function braces
+# on their own line, other braces attached, `type *name` pointers,
+# switch cases flush with `switch`.
+BasedOnStyle: LLVM
+IndentWidth: 4
+TabWidth: 4
+ContinuationIndentWidth: 4
+UseTab: Never
+ColumnLimit: 100
+
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterFunction: true
+  AfterStruct: false
+  AfterEnum: false
+  AfterNamespace: false
+  AfterClass: false
+  BeforeElse: false
+  BeforeCatch: false
+  IndentBraces: false
+  SplitEmptyFunction: true
+  SplitEmptyRecord: true
+  SplitEmptyNamespace: true
+
+# Right = `char *p` (star with the name), as in the existing code.
+PointerAlignment: Right
+DerivePointerAlignment: false
+IndentCaseLabels: false
+IndentCaseBlocks: false
+SpaceBeforeParens: ControlStatements
+
+# Keep the code as written apart from layout: do not reflow comments,
+# do not sort or merge include blocks, do not join short statements.
+ReflowComments: false
+SortIncludes: Never
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+KeepEmptyLinesAtTheStartOfBlocks: false
+MaxEmptyLinesToKeep: 1
+InsertBraces: false
+QualifierAlignment: Leave

@@ -1,0 +1,127 @@
+name: fuzz
+
+# Nightly libFuzzer runs over the decoder, audio, and video-probe targets
+# in fuzz/, plus manual runs from the Actions tab (workflow_dispatch).
+# See fuzz/corpus/README.md for the seed corpus and local run commands,
+# and the "Fuzzing" section of docs/SECURITY.md for background.
+#
+# Each target gets 600s of fuzzing (3 x 600s = 30 minutes of runs, plus
+# build time, well inside the 90-minute job budget). A crash, leak, or
+# sanitizer report makes libFuzzer exit nonzero, which fails the step
+# and therefore the job; the crash input and corpus are uploaded as
+# artifacts (see the upload steps below).
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily at 03:17 UTC. The odd minute avoids the top-of-hour rush
+    # when many scheduled workflows fire at once.
+    - cron: "17 3 * * *"
+
+# Never run two fuzz jobs at once, and do not cancel a run in progress
+# just because a newer scheduled/manual run was queued.
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CC: clang
+      # A leak in a decoder is a failure, exactly as in local finds.
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build-fuzz
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=clang
+          -DFC_BUILD_FUZZ=ON
+          -DFC_BUILD_TESTS=OFF
+
+      - name: Build fuzz targets
+        run: >-
+          cmake --build build-fuzz
+          --target fc_fuzz_decoders fc_fuzz_audio fc_fuzz_video
+          -j "$(nproc)"
+
+      # libFuzzer updates its corpus directory in place and writes crash
+      # inputs there too, so give each target a per-run copy of the
+      # checked-in seeds. The runner is ephemeral: nothing is committed
+      # back, and the seeds in fuzz/corpus/ stay untouched.
+      - name: Prepare per-run corpus directories
+        run: |
+          for target in decoders audio video; do
+            mkdir -p "fuzz-work/$target/corpus"
+            cp -r fuzz/corpus/. "fuzz-work/$target/corpus/"
+          done
+
+      # -max_total_time=600 bounds each run to 10 minutes (the step
+      # timeout leaves margin around it). On a crash libFuzzer exits
+      # nonzero (77 by default) and writes a crash-* artifact, so the
+      # step fails and the job fails with it: continue-on-error: false.
+      - name: Fuzz decoders (600s)
+        timeout-minutes: 15
+        continue-on-error: false
+        run: >-
+          ./build-fuzz/fc_fuzz_decoders fuzz-work/decoders/corpus
+          -max_total_time=600 -print_final_stats=1
+          -artifact_prefix=fuzz-work/decoders/
+
+      - name: Upload decoders crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-decoders
+          retention-days: 14
+          path: |
+            fuzz-work/decoders/crash-*
+            fuzz-work/decoders/corpus/
+            crash-*
+
+      - name: Fuzz audio (600s)
+        timeout-minutes: 15
+        continue-on-error: false
+        run: >-
+          ./build-fuzz/fc_fuzz_audio fuzz-work/audio/corpus
+          -max_total_time=600 -print_final_stats=1
+          -artifact_prefix=fuzz-work/audio/
+
+      - name: Upload audio crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-audio
+          retention-days: 14
+          path: |
+            fuzz-work/audio/crash-*
+            fuzz-work/audio/corpus/
+            crash-*
+
+      - name: Fuzz video (600s)
+        timeout-minutes: 15
+        continue-on-error: false
+        run: >-
+          ./build-fuzz/fc_fuzz_video fuzz-work/video/corpus
+          -max_total_time=600 -print_final_stats=1
+          -artifact_prefix=fuzz-work/video/
+
+      - name: Upload video crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-video
+          retention-days: 14
+          path: |
+            fuzz-work/video/crash-*
+            fuzz-work/video/corpus/
+            crash-*

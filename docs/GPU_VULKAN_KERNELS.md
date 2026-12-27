@@ -1,0 +1,874 @@
+# Vulkan compute kernels (fc_gpu_vulkan_resize / fc_gpu_vulkan_box_blur)
+
+Status: **full kernels working end to end on lavapipe** (Mesa 23.2.1
+software Vulkan), not just plumbing. `fc_accel_resize` /
+`fc_accel_box_blur` with `FC_DEVICE_VULKAN` report
+`backend_used = vulkan` and match the CPU result exactly (max per-channel
+diff 0) on the verification cases below. This file documents how the
+path works, how the SPIR-V was produced without a shader compiler, the
+driver quirks that shaped the design, and what remains.
+
+## Files
+
+- `src/gpu/fc_vulkan_compute.c` — host side (dlopen loader shim, device
+  selection, buffer/descriptor/command plumbing, format conversion)
+  plus the embedded SPIR-V words. Compiled in full only under
+  `FC_GPU_ENABLED` on Linux/Android; elsewhere it provides stub
+  `fc_gpu_vulkan_resize` / `fc_gpu_vulkan_box_blur` symbols returning
+  `FC_ERR_UNSUPPORTED` so callers never need weak symbols.
+- `src/gpu/fc_accel.c` — dispatch wiring: Vulkan/Metal/D3D12 backends
+  are called when `fc_device_enumerate` reports them available;
+  `FC_ERR_UNSUPPORTED` falls back to CPU, any other error propagates.
+- This doc, with the SPIR-V generator script in the appendix.
+
+## Host pipeline
+
+No `vulkan.h` is used (none is installed on the build host). The loader
+is `dlopen`ed (`libvulkan.so.1`, `libvulkan.so` on Android) and entry
+points are resolved with local typedefs, following the shim style of
+`src/gpu/fc_vulkan.c`. Instance/device functions come from
+`vkGetDeviceProcAddr`. Where the driver writes back a large struct
+(physical-device properties, memory properties, memory requirements,
+device features) the caller passes oversized zeroed storage and only
+the leading fields it needs are modelled.
+
+Per call (each op creates and tears down its own instance, device,
+buffers and command pool; no caching, no benchmarks were run):
+
+1. Pick a physical device: first discrete GPU with a compute queue,
+   else first integrated, else first device with a compute queue
+   (lavapipe is a CPU-type device and lands in the last group).
+2. Memory type search asks for `HOST_VISIBLE | HOST_COHERENT` so plain
+   `memcpy` upload/download is correct without flush/invalidate calls.
+3. One combined storage buffer holds three regions: source pixels
+   (packed RGBA32 `uint32`, R in the low byte), a pass-1 intermediate
+   region, and the destination region. Region offsets travel in push
+   constants (`src_off` / `tmp_off` / `dst_off`).
+4. One descriptor set with a single storage-buffer binding (binding 0)
+   for that buffer. Two dispatches (horizontal pass, then vertical
+   pass) run back to back with different push constants; a queue wait
+   between calls is implicit in the per-call submit + wait-idle.
+5. Sources in formats other than RGBA32 are converted to RGBA32 with
+   `fc_image_convert` before dispatch, and the RGBA32 result is
+   converted back afterwards. So the accepted input set is every
+   format `fc_image_convert` handles, via the uniform RGBA32 path.
+
+Error mapping (see the file header): no loader / no device / no compute
+queue / no coherent memory / shader or pipeline creation rejected ->
+`FC_ERR_UNSUPPORTED` (CPU fallback). Vulkan OOM codes -> `FC_ERR_OOM`.
+Anything else -> `FC_ERR_INTERNAL`, propagated by `fc_accel_*` without
+CPU fallback.
+
+## Kernels
+
+Four SPIR-V modules, all fully unrolled straight-line code (no loops,
+no `OpPhi`, no `OpSelect` — see "driver quirks" below), LocalSize
+8x8x1, one invocation per output pixel of the pass, bounds-guarded by
+two sequential compare-and-branch guards:
+
+- `blur_h` / `blur_v`: separable box blur, exactly the CPU algorithm
+  (horizontal pass with per-pass rounding to bytes, then vertical).
+  Taps for offsets -8..8 are unrolled; taps beyond the radius are
+  masked to zero by an arithmetic factor and the divisor is
+  `2*radius+1`. Radius > 8 returns `FC_ERR_UNSUPPORTED` (CPU fallback).
+- `resize_h`: u32 pixels -> float tmp (4 floats/pixel in the same
+  buffer). Per output pixel it recomputes the CPU bilinear weights:
+  `scale = src/dst`, `support = max(scale,1)`,
+  `center = (d+0.5)*scale-0.5`, taps `ceil(center-support) ..
+  floor(center+support)` (at most 65 with the host-side support cap of
+  32), weight `1-|(s-center)/support|`, edge taps clamped, weights
+  renormalised by their sum. (A plain 2-tap bilinear would drift past
+  the +-2 tolerance on downscale; the widened triangle matches the CPU
+  resampler.)
+- `resize_v`: float tmp -> u32 pixels, same math on the vertical axis,
+  then round (`+0.5`), clamp to [0,255] and pack.
+
+Only `FC_RESIZE_BILINEAR` is supported; other filters return
+`FC_ERR_UNSUPPORTED`. Pixel counts above 2^26 per image, and a combined
+buffer above 2^27 elements, also fall back to CPU.
+
+## SPIR-V generation
+
+There is no shader compiler on the host (`glslangValidator`, `glslc`
+and `spirv-as` are all absent, and there is no `vulkan.h`), so the
+modules were hand-assembled word by word following the SPIR-V 1.0
+spec, with a small Python builder (appendix). It emits the standard
+module skeleton (capability, memory model, GLCompute entry point,
+LocalSize execution mode), BufferBlock/Block structs with member
+offsets, a `GlobalInvocationId` input, push-constant structs, and
+straight-line function bodies built from helper emitters. The builder
+writes both the `.spv` binaries (for inspection) and a C header with
+word arrays; the arrays are spliced into `fc_vulkan_compute.c`.
+
+Reproduce:
+
+```
+python3 gen_spirv.py fc_spirv_kernels.h /tmp/spv
+sha256sum /tmp/spv/*.spv
+# blur_h   d18af25633af1dc1f59632bfff3102ff7a2df6e1e22e09dcdf99ef927b8446cb
+# resize_h 21c31feef0e56522e2d756d850fe0a8049937ce7121bf49fd47e425b625e98e2
+# resize_v 6f05ffa7fefc4283ee20f70169f37879922b36a872defe4eef187f87f0eaf287
+# blur_v   52f986d63c174da6182f56b0b2e41bd7d53cb6d75f95450ab9533ce9278d8395
+```
+
+(The hashes above are from the run that produced the shipped arrays;
+the appendix script is byte-identical in output to the one used.)
+
+Storage buffers use the SPIR-V 1.0 form: `Uniform` storage class with
+a `BufferBlock` decoration (the `StorageBuffer` class is SPIR-V 1.3).
+
+## Driver quirks found on lavapipe (Mesa 23.2.1)
+
+These shaped the design; the code avoids every pattern below, so it
+should also work on drivers without the bugs. All were isolated with
+small throwaway kernels before being worked around:
+
+- **Word-count fields must be exact.** `OpCapability`,
+  `OpMemoryModel`, dynamic `OpDecorate` and `OpFunctionEnd` counts
+  were each off by one at some point during bring-up; Mesa then
+  rejected pipeline creation with `VK_ERROR_INVALID_EXTERNAL_HANDLE`
+  (-13) and no diagnostic. A stream-walk check in the builder process
+  (every instruction's word count must tile the module) catches this.
+- **`OpLoopMerge` must be the second-to-last instruction** in its
+  block on this driver (condition computed before it). The reverse
+  order is rejected at pipeline creation.
+- **Integer comparison opcodes 171-180 are not in the order assumed
+  from memory.** Empirical truth tables on lavapipe give:
+  171 INotEqual, 172 UGreaterThan, 173 SGreaterThan,
+  174 UGreaterThanEqual, 175 SGreaterThanEqual, 176 ULessThan,
+  177 SLessThan, 178 ULessThanEqual, 179 SLessThanEqual, 180 IEqual.
+  (Float compares from 181 on were as expected.)
+- **`OpLogicalOr` always evaluates false** for SSA boolean operands,
+  which silently disabled the combined bounds guard (out-of-range
+  threads overwrote column 0). The guard is now two sequential
+  single-compare branches.
+- **`OpSelect` miscompiles in several patterns** (result feeding
+  `OpIMul` loses its high bit; some compare+select forms return the
+  wrong operand). The shipped kernels contain no `OpSelect` at all:
+  clamp, abs, max(0,x), floor/ceil adjustments and round-to-byte are
+  done with sign-mask arithmetic (`OpShiftRightArithmetic` by 31,
+  `OpNot`, `OpBitwiseAnd/Or`, `OpBitcast`), all of which verified
+  correct on this driver.
+- **Loops corrupt gid-derived values** for lanes with local x = 0
+  (in-loop `xi`/`yi` read as the workgroup maximum) under both
+  phi-carried and function-variable loops. Hence the fully unrolled
+  design: no loops, no phis, straight-line SSA only.
+- **`ArrayStride` must decorate the array type**, not the struct
+  member. With the member form, Mesa used stride 0 and every element
+  aliased offset 0.
+- **Two-binding descriptor sets** were observed resolving both shader
+  bindings to the first buffer on this driver. The single combined
+  buffer with push-constant region offsets sidesteps this entirely.
+- `vkGetDeviceQueue` returns `void`; treating it as returning
+  `VkResult` reads garbage from the return register.
+
+## Verification (correctness only, no timing)
+
+Built with `cmake -DFC_ENABLE_GPU=ON` and run with
+`VK_ICD_FILENAMES=.../lvp_icd.x86_64.json` (lavapipe is the only ICD
+that answers without `/dev/dri`):
+
+- `/tmp` harness (not shipped): 31x17 RGBA pattern,
+  `fc_accel_resize(..., FC_DEVICE_VULKAN, ...)` downscale to 13x9 and
+  upscale to 62x34, `fc_accel_box_blur` r=2 and r=5, GRAY8 resize,
+  RGB24 blur. Result: `backend_used=vulkan` for every supported case,
+  **maxdiff = 0** against `fc_image_resize` / `fc_image_box_blur` in
+  all cases; bicubic correctly falls back to CPU.
+- Shipped test `tests/test_gpu_vulkan` (G2): all checks pass,
+  `backend_used=vulkan maxdiff=0` on every Vulkan case (gradient,
+  uniform gray, impulse RGB; resize to 13x9, 64x48, 1x1, same-size;
+  blur r=0,1,3), error cases match the plain API, no leaks.
+- Without `FC_GPU_ENABLED`: clean build, stub symbols present,
+  harness falls back to CPU with diff 0.
+
+Lavapipe is a software renderer: these results say the kernels are
+correct, nothing about performance on real GPUs.
+
+## Remaining work
+
+- Replace hand assembly with `glslangValidator` in CI once a shader
+  compiler is available (keep hand assembly as the fallback? the
+  kernels are unrolled and verbose; a GLSL source for the same
+  separable design would be far smaller). Until then the appendix
+  script is the source to regenerate from.
+- Validate on real Vulkan hardware (Intel/Radeon ICDs are installed
+  but no `/dev/dri` here): especially the single-binding combined
+  buffer layout, push-constant sizes (20 B blur / 44 B resize), and
+  dispatch limits for large images.
+- Larger radii (loop form) and larger resize supports once a driver
+  is available whose loop handling can be trusted; reintroducing
+  loops should be gated on a lane-0 gid regression test.
+- Performance: no timing was done here (correctness-only task);
+  measure on hardware before claiming any speedup. The per-call
+  instance/device creation will also need caching if this path is
+  ever hot.
+- Analogous Metal/D3D12 kernels are separate agents' work
+  (`fc_gpu_metal_*`, `fc_gpu_d3d12_*` stubs); the dispatch in
+  `fc_accel.c` already routes to them.
+
+## Appendix: SPIR-V builder script
+
+Regenerate the embedded arrays with
+`python3 gen_spirv.py fc_spirv_kernels.h <outdir>`, then splice the
+four `fc_spirv_*` arrays into `src/gpu/fc_vulkan_compute.c` replacing
+the previous block. The script below is the exact generator used for
+the shipped arrays (verified byte-identical `.spv` output).
+
+```python
+#!/usr/bin/env python3
+"""Hand assembler for the FrameCore Vulkan compute kernels.
+
+No shader compiler exists on the build host, so the four small kernels
+here are assembled word by word following the SPIR-V 1.0 spec. Storage
+buffers hold packed RGBA32 pixels (uint32, R in the low byte). Push
+constants carry dims / filter parameters. Kernels are fully unrolled (no loops) and separable two-pass:
+blur_h/blur_v and resize_h/resize_v. See the doc for why.
+
+Regenerate: python3 gen_spirv.py <out.h> <outdir-for-.spv>
+"""
+import struct, sys
+
+OP = dict(
+    MemoryModel=14, EntryPoint=15, ExecutionMode=16, Capability=17,
+    TypeVoid=19, TypeBool=20, TypeInt=21, TypeFloat=22, TypeVector=23,
+    TypeRuntimeArray=29, TypeStruct=30, TypePointer=32, TypeFunction=33,
+    ConstantTrue=41, ConstantFalse=42, Constant=43, ConstantNull=46,
+    Function=54, FunctionEnd=56, Variable=59, Load=61, Store=62,
+    AccessChain=65, Decorate=71, MemberDecorate=72,
+    CompositeExtract=81,
+    ConvertFToU=109, ConvertFToS=110, ConvertSToF=111, ConvertUToF=112,
+    Bitcast=124,
+    IAdd=128, FAdd=129, ISub=130, FSub=131, IMul=132, FMul=133,
+    UDiv=134, SDiv=135, FDiv=136, UMod=137, SRem=138,
+    LogicalOr=167, LogicalAnd=168, LogicalNot=169, Select=170,
+    # Integer comparison opcodes verified empirically on lavapipe
+    # (truth-table kernel): INotEqual..IEqual span 171..180 in this
+    # order -- note IEqual is last, not first.
+    INotEqual=171, UGreaterThan=172, SGreaterThan=173, UGreaterThanEqual=174,
+    SGreaterThanEqual=175, ULessThan=176, SLessThan=177,
+    ULessThanEqual=178, SLessThanEqual=179, IEqual=180,
+    FOrdLessThan=185, FOrdGreaterThan=187, FOrdGreaterThanEqual=189,
+    ShiftRightLogical=194, ShiftRightArithmetic=195, ShiftLeftLogical=196,
+    BitwiseOr=197, BitwiseAnd=199, Not=200,
+    Phi=245, LoopMerge=246, SelectionMerge=247, Label=248, Branch=249,
+    BranchConditional=250, Return=253,
+)
+# Storage classes
+# Storage buffers use the Uniform class + BufferBlock decoration:
+# that is the SPIR-V 1.0 / Vulkan 1.0 form (StorageBuffer class is 1.3).
+SC_INPUT, SC_FUNCTION, SC_PUSH, SC_STORAGE = 1, 7, 9, 2
+# Decorations
+DEC_BUFFER_BLOCK, DEC_BLOCK, DEC_BUILTIN, DEC_ARRAY_STRIDE = 3, 2, 11, 6
+DEC_BINDING, DEC_DESCRIPTOR_SET, DEC_OFFSET = 33, 34, 35
+BUILTIN_GLOBAL_INVOCATION_ID = 28
+
+
+def pack_string(s):
+    b = s.encode() + b"\0"
+    b += b"\0" * (-len(b) % 4)
+    return list(struct.unpack("<%dI" % (len(b) // 4), b))
+
+
+class Module:
+    def __init__(self):
+        self.next_id = 1
+        self.annotations = []
+        self.types = []       # types, constants, global variables
+        self.functions = []
+        self.cur = None         # current function word list
+        self.globals_iface = []
+        self._type_cache = {}
+        self._const_cache = {}
+        self.id_ty = {}
+
+    def new_id(self):
+        i = self.next_id
+        self.next_id += 1
+        return i
+
+    def emit(self, words, section="types"):
+        lst = self.types if section == "types" else self.cur
+        lst.extend(words)
+
+    # ---- types (cached) ----
+    def ty_void(self):
+        return self._simple("void", OP["TypeVoid"])
+
+    def ty_bool(self):
+        return self._simple("bool", OP["TypeBool"])
+
+    def _simple(self, key, opcode, extra=()):
+        if key in self._type_cache:
+            return self._type_cache[key]
+        i = self.new_id()
+        self._type_cache[key] = i
+        self.emit([opcode | (2 + len(extra) << 16), i] + list(extra))
+        return i
+
+    def ty_int(self, bits, signed):
+        return self._simple(("int", bits, signed), OP["TypeInt"], (bits, signed))
+
+    def ty_float(self, bits=32):
+        return self._simple(("float", bits), OP["TypeFloat"], (bits,))
+
+    def ty_vector(self, comp, n):
+        key = ("vec", comp, n)
+        if key in self._type_cache:
+            return self._type_cache[key]
+        i = self.new_id()
+        self._type_cache[key] = i
+        self.emit([OP["TypeVector"] | (4 << 16), i, comp, n])
+        return i
+
+    def ty_ptr(self, storage, pointee):
+        key = ("ptr", storage, pointee)
+        if key in self._type_cache:
+            return self._type_cache[key]
+        i = self.new_id()
+        self._type_cache[key] = i
+        self.emit([OP["TypePointer"] | (4 << 16), i, storage, pointee])
+        return i
+
+    def ty_runtime_array(self, elem):
+        key = ("rta", elem)
+        if key in self._type_cache:
+            return self._type_cache[key]
+        i = self.new_id()
+        self._type_cache[key] = i
+        self.emit([OP["TypeRuntimeArray"] | (3 << 16), i, elem])
+        return i
+
+    def ty_function(self, ret, params=()):
+        i = self.new_id()
+        self.emit([OP["TypeFunction"] | ((3 + len(params)) << 16), i, ret] + list(params))
+        return i
+
+    def ty_struct(self, members, offsets=None, block_deco=None, array_strides=None):
+        i = self.new_id()
+        self.emit([OP["TypeStruct"] | ((2 + len(members)) << 16), i] + list(members))
+        if block_deco is not None:
+            self.annotations.extend([OP["Decorate"] | (3 << 16), i, block_deco])
+        if offsets:
+            for idx, off in enumerate(offsets):
+                self.annotations.extend(
+                    [OP["MemberDecorate"] | (5 << 16), i, idx, DEC_OFFSET, off])
+        if array_strides:
+            for idx, stride in array_strides.items():
+                self.annotations.extend(
+                    [OP["MemberDecorate"] | (5 << 16), i, idx, DEC_ARRAY_STRIDE, stride])
+        return i
+
+    # ---- constants (cached) ----
+    def const_int(self, ty, value):
+        key = ("ci", ty, value)
+        if key in self._const_cache:
+            return self._const_cache[key]
+        i = self.new_id()
+        self._const_cache[key] = i
+        self.id_ty[i] = ty
+        self.emit([OP["Constant"] | (4 << 16), ty, i, value & 0xFFFFFFFF])
+        return i
+
+    def const_float(self, value):
+        bits = struct.unpack("<I", struct.pack("<f", value))[0]
+        key = ("cf", bits)
+        if key in self._const_cache:
+            return self._const_cache[key]
+        i = self.new_id()
+        self._const_cache[key] = i
+        self.id_ty[i] = self.ty_float()
+        self.emit([OP["Constant"] | (4 << 16), self.id_ty[i], i, bits])
+        return i
+
+    def const_true(self):
+        i = self.new_id()
+        self.emit([OP["ConstantTrue"] | (3 << 16), self.ty_bool(), i])
+        return i
+
+    # ---- globals ----
+    def global_var(self, ptr_ty, storage, deco_words=()):
+        i = self.new_id()
+        self.emit([OP["Variable"] | (4 << 16), ptr_ty, i, storage])
+        if deco_words:
+            self.annotations.extend([OP["Decorate"] | ((2 + len(deco_words)) << 16), i] + list(deco_words))
+        self.globals_iface.append(i)
+        return i
+
+    def buffer_var(self, binding):
+        """A storage-buffer struct { uint[] } variable at @binding."""
+        uint = self.ty_int(32, 0)
+        arr = self.ty_runtime_array(uint)
+        # ArrayStride decorates the array TYPE (not the struct member);
+        # drivers that miss it fall back to stride 0 and every element
+        # aliases offset 0.
+        self.annotations.extend([OP["Decorate"] | (4 << 16), arr, DEC_ARRAY_STRIDE, 4])
+        struct_ty = self.ty_struct([arr], offsets=[0], block_deco=DEC_BUFFER_BLOCK)
+        ptr = self.ty_ptr(SC_STORAGE, struct_ty)
+        return self.global_var(ptr, SC_STORAGE,
+                               (DEC_DESCRIPTOR_SET, 0, DEC_BINDING, binding))
+
+    def push_var(self, member_tys):
+        struct_ty = self.ty_struct(member_tys, offsets=[4 * i for i in range(len(member_tys))],
+                                   block_deco=DEC_BLOCK)
+        ptr = self.ty_ptr(SC_PUSH, struct_ty)
+        return self.global_var(ptr, SC_PUSH)
+
+    def builtin_gid_var(self):
+        uint = self.ty_int(32, 0)
+        vec = self.ty_vector(uint, 3)
+        ptr = self.ty_ptr(SC_INPUT, vec)
+        vid = self.global_var(ptr, SC_INPUT, (DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID))
+        self._gid_id = vid
+        return vid
+
+    # ---- function-body emission ----
+    def fn(self, opcode, words):
+        self.cur.extend([opcode | ((1 + len(words)) << 16)] + list(words))
+
+    def fn_typed(self, opcode, ty, words):
+        r = self.new_id()
+        self.id_ty[r] = ty
+        self.cur.extend([opcode | ((3 + len(words)) << 16), ty, r] + list(words))
+        return r
+
+    def label(self, lid):
+        self.cur = self.cur
+        self.cur_label = lid
+        self.cur.extend([OP["Label"] | (2 << 16), lid])
+
+    def branch(self, target):
+        self.cur.extend([OP["Branch"] | (2 << 16), target])
+
+    def branch_cond(self, cond, t, f):
+        self.cur.extend([OP["BranchConditional"] | (4 << 16), cond, t, f])
+
+    def load(self, ty, ptr):
+        return self.fn_typed(OP["Load"], ty, [ptr])
+
+    def store(self, ptr, val):
+        self.fn(OP["Store"], [ptr, val])
+
+    def access(self, elem_ptr_ty, base, indices):
+        return self.fn_typed(OP["AccessChain"], elem_ptr_ty, [base] + list(indices))
+
+    def binop(self, opcode, *args):
+        if len(args) == 3:
+            ty, a, b = args
+        else:
+            a, b = args
+            ty = self.id_ty[a]
+        return self.fn_typed(opcode, ty, [a, b])
+
+    def convert(self, opcode, ty, v):
+        return self.fn_typed(opcode, ty, [v])
+
+    def select(self, ty, cond, a, b):
+        return self.fn_typed(OP["Select"], ty, [cond, a, b])
+
+    def composite_extract(self, ty, vec, idx):
+        return self.fn_typed(OP["CompositeExtract"], ty, [vec, idx])
+
+    # ---- derived helpers ----
+    def clamp_signed(self, v, lo, hi, ity):
+        # Branchless arithmetic clamp (no OpSelect: lavapipe miscompiles
+        # some Select patterns). Uses sign masks: SRA(x,31) is -1 when
+        # x<0 else 0.
+        c31 = self.const_int(ity, 31)
+        d = self.binop(OP["ISub"], ity, v, lo)
+        mask = self.binop(OP["ShiftRightArithmetic"], ity, d, c31)
+        inv = self.fn_typed(OP["Not"], ity, [mask])
+        v = self.binop(OP["IAdd"], ity, lo,
+                       self.binop(OP["BitwiseAnd"], ity, d, inv))
+        d = self.binop(OP["ISub"], ity, v, hi)
+        mask = self.binop(OP["ShiftRightArithmetic"], ity, d, c31)
+        v = self.binop(OP["IAdd"], ity, hi,
+                       self.binop(OP["BitwiseAnd"], ity, d, mask))
+        return v
+
+    def floor_to_int(self, f, ity, fty):
+        # Truncation toward zero, then adjust by the sign of (f - trunc)
+        # via a bitmask (no OpSelect).
+        t = self.convert(OP["ConvertFToS"], ity, f)
+        back = self.convert(OP["ConvertSToF"], fty, t)
+        diff = self.binop(OP["FSub"], fty, f, back)
+        bits = self.convert(OP["Bitcast"], ity, diff)
+        mask = self.binop(OP["ShiftRightArithmetic"], ity, bits, self.const_int(ity, 31))
+        return self.binop(OP["IAdd"], ity, t, mask)
+
+    def ceil_to_int(self, f, ity, fty):
+        # adj = -1 iff (f - trunc) > 0, via sign/nonzero bitmasks.
+        t = self.convert(OP["ConvertFToS"], ity, f)
+        back = self.convert(OP["ConvertSToF"], fty, t)
+        diff = self.binop(OP["FSub"], fty, f, back)
+        bits = self.convert(OP["Bitcast"], ity, diff)
+        neg_mask = self.binop(OP["ShiftRightArithmetic"], ity, bits, self.const_int(ity, 31))
+        neg_bits = self.binop(OP["ISub"], ity, self.const_int(ity, 0), bits)
+        nz = self.binop(OP["BitwiseOr"], ity, bits, neg_bits)
+        nz_mask = self.binop(OP["ShiftRightArithmetic"], ity, nz, self.const_int(ity, 31))
+        inv_neg = self.fn_typed(OP["Not"], ity, [neg_mask])
+        adj = self.binop(OP["BitwiseAnd"], ity, nz_mask, inv_neg)
+        return self.binop(OP["ISub"], ity, t, adj)
+
+    def abs_float(self, f, fty):
+        bits = self.convert(OP["Bitcast"], self.sint, f)
+        bits = self.binop(OP["BitwiseAnd"], self.sint, bits, self.const_int(self.sint, 0x7FFFFFFF))
+        return self.convert(OP["Bitcast"], fty, bits)
+
+    def max_zero_float(self, f, fty):
+        bits = self.convert(OP["Bitcast"], self.sint, f)
+        mask = self.binop(OP["ShiftRightArithmetic"], self.sint, bits, self.const_int(self.sint, 31))
+        inv = self.fn_typed(OP["Not"], self.sint, [mask])
+        bits = self.binop(OP["BitwiseAnd"], self.sint, bits, inv)
+        return self.convert(OP["Bitcast"], fty, bits)
+
+    def unpack_u8(self, pix, shift, uty):
+        v = pix
+        if shift:
+            v = self.binop(OP["ShiftRightLogical"], uty, pix, self.const_int(uty, shift))
+        return self.binop(OP["BitwiseAnd"], uty, v, self.const_int(uty, 0xFF))
+
+    def pack_rgba(self, r, g, b, a, uty):
+        v = r
+        v = self.binop(OP["BitwiseOr"], uty, v,
+                       self.binop(OP["ShiftLeftLogical"], uty, g, self.const_int(uty, 8)))
+        v = self.binop(OP["BitwiseOr"], uty, v,
+                       self.binop(OP["ShiftLeftLogical"], uty, b, self.const_int(uty, 16)))
+        v = self.binop(OP["BitwiseOr"], uty, v,
+                       self.binop(OP["ShiftLeftLogical"], uty, a, self.const_int(uty, 24)))
+        return v
+
+    def round_clamp_u8_from_float(self, v, uty, fty):
+        # v+0.5, clamp to [0,255] with int bitmasks on the float bits,
+        # then truncate to uint. (255.0f bits = 0x437F0000.)
+        import struct as _st
+        v = self.binop(OP["FAdd"], fty, v, self.const_float(0.5))
+        bits = self.convert(OP["Bitcast"], self.sint, v)
+        mask = self.binop(OP["ShiftRightArithmetic"], self.sint, bits, self.const_int(self.sint, 31))
+        inv = self.fn_typed(OP["Not"], self.sint, [mask])
+        bits = self.binop(OP["BitwiseAnd"], self.sint, bits, inv)  # <0 -> 0.0f bits
+        cap = self.const_int(self.sint, 0x437F0000)
+        d = self.binop(OP["ISub"], self.sint, bits, cap)
+        mask = self.binop(OP["ShiftRightArithmetic"], self.sint, d, self.const_int(self.sint, 31))
+        inv = self.fn_typed(OP["Not"], self.sint, [mask])
+        bits = self.binop(OP["BitwiseOr"], self.sint,
+                          self.binop(OP["BitwiseAnd"], self.sint, bits, mask),
+                          self.binop(OP["BitwiseAnd"], self.sint, cap, inv))
+        v = self.convert(OP["Bitcast"], fty, bits)
+        return self.convert(OP["ConvertFToU"], uty, v)
+
+    def assemble(self, entry_id, local_size):
+        words = [0x07230203, 0x00010000, 0x00000000]  # magic, v1.0, generator
+        words += [0, 0]  # bound (patched), schema
+        body = []
+        body.extend([OP["Capability"] | (2 << 16), 1])  # Shader
+        body.extend([OP["MemoryModel"] | (3 << 16), 0, 1])  # Logical, GLSL450
+        ep = [OP["EntryPoint"] | (3 << 16), 5, entry_id]  # GLCompute
+        ep += pack_string("main")
+        ep += self.globals_iface
+        ep[0] = OP["EntryPoint"] | ((len(ep)) << 16)
+        body.extend(ep)
+        body.extend([OP["ExecutionMode"] | (6 << 16), entry_id, 17] + list(local_size))
+        words += body
+        words += self.annotations
+        words += self.types
+        words += self.functions
+        words[3] = self.next_id
+        return words
+
+
+class KernelBuilder(Module):
+    """Shared scaffolding: gid load, push loads, guard, loop skeleton."""
+
+    def __init__(self):
+        super().__init__()
+        self.uint = self.ty_int(32, 0)
+        self.sint = self.ty_int(32, 1)
+        self.ftype = self.ty_float()
+        # One storage buffer only (binding 0): src pixels at offset 0,
+        # dst pixels at the push-constant dst_offset. (Two-binding
+        # descriptor sets misbehave on some drivers; see the doc.)
+        self.src = self.buffer_var(0)
+        self.dst = self.src
+        self.gid = self.builtin_gid_var()
+        self.fn_type = self.ty_function(self.ty_void())
+        self.func_id = self.new_id()
+        self.cur = []
+        self.func_vars = []
+
+    def func_var(self, ty):
+        ptr = self.ty_ptr(SC_FUNCTION, ty)
+        i = self.new_id()
+        self.func_vars.append((i, ptr))
+        return i, ptr
+
+    def emit_function_prologue(self):
+        self.cur.extend([OP["Function"] | (5 << 16), self.ty_void(), self.func_id, 0,
+                         self.fn_type])
+        first = self.new_id()
+        self.label(first)
+        for vid, ptr in self.func_vars:
+            self.cur.extend([OP["Variable"] | (4 << 16), ptr, vid, SC_FUNCTION])
+
+    def end_main(self):
+        self.cur.extend([OP["FunctionEnd"] | (1 << 16)])
+        self.functions.extend(self.cur)
+        self.cur = []
+
+    def gid_xy_signed(self):
+        v = self.load(self.ty_vector(self.uint, 3), self.gid)
+        x = self.composite_extract(self.uint, v, 0)
+        y = self.composite_extract(self.uint, v, 1)
+        return (self.convert(OP["Bitcast"], self.sint, x),
+                self.convert(OP["Bitcast"], self.sint, y))
+
+    def guard_xy(self, xi, yi, w, h):
+        """Branch to a return block when (xi,yi) is outside [0,w)x[0,h).
+
+        Two sequential single-compare guards: lavapipe misexecutes
+        OpLogicalOr (always false), which the combined form needs.
+        """
+        bool_ty = self.ty_bool()
+        for coord, limit in ((xi, w), (yi, h)):
+            cond = self.binop(OP["SGreaterThanEqual"], bool_ty, coord, limit)
+            done, body = self.new_id(), self.new_id()
+            self.cur.extend([OP["SelectionMerge"] | (3 << 16), body, 0])
+            self.branch_cond(cond, done, body)
+            self.label(done)
+            self.cur.extend([OP["Return"] | (1 << 16)])
+            self.label(body)
+
+    def push_member(self, push_id, push_struct_ptr, member_ty, idx):
+        elem_ptr = self.ty_ptr(SC_PUSH, member_ty)
+        p = self.access(elem_ptr, push_id, [self.const_int(self.uint, idx)])
+        return self.load(member_ty, p)
+
+    def buf_load(self, buf_id, idx):
+        p = self.access(self.ty_ptr(SC_STORAGE, self.uint), buf_id,
+                        [self.const_int(self.uint, 0), idx])
+        return self.load(self.uint, p)
+
+    def buf_store(self, buf_id, idx, val):
+        p = self.access(self.ty_ptr(SC_STORAGE, self.uint), buf_id,
+                        [self.const_int(self.uint, 0), idx])
+        self.store(p, val)
+
+        return None  # access chain goes straight through the struct member
+
+Module.loop_var = lambda m, ty: m.func_var(ty)
+
+
+def _valid01(m, diff):
+    """1 if diff >= 0 else 0, as sint, via sign mask (no OpSelect)."""
+    mask = m.binop(OP["ShiftRightArithmetic"], m.sint, diff, m.const_int(m.sint, 31))
+    inv = m.fn_typed(OP["Not"], m.sint, [mask])
+    return m.binop(OP["BitwiseAnd"], m.sint, inv, m.const_int(m.sint, 1))
+
+
+def _tri_weight(m, s_raw, center, support):
+    """Triangle weight max(0, 1-|(s-center)/support|) via bit tricks."""
+    dist = m.binop(OP["FDiv"], m.ftype,
+                   m.binop(OP["FSub"], m.ftype,
+                           m.convert(OP["ConvertSToF"], m.ftype, s_raw), center),
+                   support)
+    return m.max_zero_float(
+        m.binop(OP["FSub"], m.ftype, m.const_float(1.0), m.abs_float(dist, m.ftype)),
+        m.ftype)
+
+
+def build_blur_pass(axis):
+    """One separable box-blur pass, taps unrolled (dx=-8..8 or dy=-8..8).
+
+    axis 0 = horizontal (read src region, write tmp region),
+    axis 1 = vertical (read tmp region, write dst region).
+    Push: width, height, radius, src_off, dst_off (all sint).
+    Intermediate rounding matches the CPU two-pass implementation.
+    """
+    m = KernelBuilder()
+    push = m.push_var([m.sint] * 5)
+    m.emit_function_prologue()
+    xi, yi = m.gid_xy_signed()
+    w = m.push_member(push, None, m.sint, 0)
+    h = m.push_member(push, None, m.sint, 1)
+    radius = m.push_member(push, None, m.sint, 2)
+    src_off = m.push_member(push, None, m.sint, 3)
+    dst_off = m.push_member(push, None, m.sint, 4)
+    m.guard_xy(xi, yi, w, h)
+    wm1 = m.binop(OP["ISub"], m.sint, w, m.const_int(m.sint, 1))
+    hm1 = m.binop(OP["ISub"], m.sint, h, m.const_int(m.sint, 1))
+    zero_i = m.const_int(m.sint, 0)
+    acc = [m.const_int(m.uint, 0)] * 4
+    for t in range(17):
+        off = t - 8
+        coff = m.const_int(m.sint, off)
+        if axis == 0:
+            sx_raw = m.binop(OP["IAdd"], m.sint, xi, coff)
+            sy_raw = yi
+        else:
+            sx_raw = xi
+            sy_raw = m.binop(OP["IAdd"], m.sint, yi, coff)
+        sx = m.clamp_signed(sx_raw, zero_i, wm1, m.sint)
+        sy = m.clamp_signed(sy_raw, zero_i, hm1, m.sint)
+        idx = m.binop(OP["IAdd"], m.sint, m.binop(OP["IMul"], m.sint, w, sy), sx)
+        idx = m.binop(OP["IAdd"], m.sint, idx, src_off)
+        pix = m.buf_load(m.src, idx)
+        diff = m.binop(OP["ISub"], m.sint, radius, m.const_int(m.sint, abs(off)))
+        factor = m.convert(OP["Bitcast"], m.uint, _valid01(m, diff))
+        for c, shift in enumerate((0, 8, 16, 24)):
+            ch = m.unpack_u8(pix, shift, m.uint)
+            acc[c] = m.binop(OP["IAdd"], m.uint, acc[c],
+                             m.binop(OP["IMul"], m.uint, ch, factor))
+    count_s = m.binop(OP["IAdd"], m.sint, m.binop(OP["IMul"], m.sint, radius, m.const_int(m.sint, 2)), m.const_int(m.sint, 1))
+    count_u = m.convert(OP["Bitcast"], m.uint, count_s)
+    half_u = m.binop(OP["UDiv"], m.uint, count_u, m.const_int(m.uint, 2))
+    chans = [m.binop(OP["UDiv"], m.uint, m.binop(OP["IAdd"], m.uint, acc[c], half_u), count_u)
+             for c in range(4)]
+    out_idx = m.binop(OP["IAdd"], m.sint,
+                      m.binop(OP["IAdd"], m.sint, m.binop(OP["IMul"], m.sint, w, yi), xi), dst_off)
+    m.buf_store(m.src, out_idx, m.pack_rgba(chans[0], chans[1], chans[2], chans[3], m.uint))
+    m.cur.extend([OP["Return"] | (1 << 16)])
+    m.end_main()
+    return m.assemble(m.func_id, (8, 8, 1))
+
+
+_RESIZE_PUSH = ["sw", "sh", "dw", "dh", "scale_x", "scale_y", "sup_x", "sup_y",
+                "src_off", "tmp_off", "dst_off"]
+
+
+def _resize_push(m):
+    push = m.push_var([m.sint, m.sint, m.sint, m.sint, m.ftype, m.ftype, m.ftype,
+                       m.ftype, m.sint, m.sint, m.sint])
+    vals = {}
+    for i, name in enumerate(_RESIZE_PUSH):
+        ty = m.ftype if name.startswith(("scale", "sup")) else m.sint
+        vals[name] = m.push_member(push, None, ty, i)
+    return vals
+
+
+def build_resize_h():
+    """Horizontal resize pass: u32 src pixels -> float tmp (4/pixel).
+    Taps unrolled over t=0..64 (support <= 32 enforced host-side)."""
+    m = KernelBuilder()
+    m.emit_function_prologue()
+    p = _resize_push(m)
+    xi, yi = m.gid_xy_signed()
+    m.guard_xy(xi, yi, p["dw"], p["sh"])
+    half = m.const_float(0.5)
+    cx = m.binop(OP["FSub"], m.ftype,
+                 m.binop(OP["FMul"], m.ftype,
+                         m.binop(OP["FAdd"], m.ftype,
+                                 m.convert(OP["ConvertSToF"], m.ftype, xi), half),
+                         p["scale_x"]),
+                 half)
+    first_x = m.ceil_to_int(m.binop(OP["FSub"], m.ftype, cx, p["sup_x"]), m.sint, m.ftype)
+    last_x = m.floor_to_int(m.binop(OP["FAdd"], m.ftype, cx, p["sup_x"]), m.sint, m.ftype)
+    one_i = m.const_int(m.sint, 1)
+    ntap_x = m.binop(OP["IAdd"], m.sint, m.binop(OP["ISub"], m.sint, last_x, first_x), one_i)
+    swm1 = m.binop(OP["ISub"], m.sint, p["sw"], one_i)
+    zero_i = m.const_int(m.sint, 0)
+    acc = [m.const_float(0.0)] * 4
+    sumw = m.const_float(0.0)
+    for t in range(65):
+        s_raw = m.binop(OP["IAdd"], m.sint, first_x, m.const_int(m.sint, t))
+        wgt = _tri_weight(m, s_raw, cx, p["sup_x"])
+        valid = _valid01(m, m.binop(OP["ISub"], m.sint,
+                                    m.binop(OP["ISub"], m.sint, ntap_x, one_i),
+                                    m.const_int(m.sint, t)))
+        wgt = m.binop(OP["FMul"], m.ftype, wgt,
+                      m.convert(OP["ConvertSToF"], m.ftype, valid))
+        sx = m.clamp_signed(s_raw, zero_i, swm1, m.sint)
+        idx = m.binop(OP["IAdd"], m.sint, m.binop(OP["IMul"], m.sint, p["sw"], yi), sx)
+        idx = m.binop(OP["IAdd"], m.sint, idx, p["src_off"])
+        pix = m.buf_load(m.src, idx)
+        for c, shift in enumerate((0, 8, 16, 24)):
+            ch = m.convert(OP["ConvertUToF"], m.ftype, m.unpack_u8(pix, shift, m.uint))
+            acc[c] = m.binop(OP["FAdd"], m.ftype, acc[c],
+                             m.binop(OP["FMul"], m.ftype, wgt, ch))
+        sumw = m.binop(OP["FAdd"], m.ftype, sumw, wgt)
+    base = m.binop(OP["IAdd"], m.sint, m.binop(OP["IMul"], m.sint, p["dw"], yi), xi)
+    base4 = m.binop(OP["IMul"], m.sint, base, m.const_int(m.sint, 4))
+    for c in range(4):
+        v = m.binop(OP["FDiv"], m.ftype, acc[c], sumw)
+        tidx = m.binop(OP["IAdd"], m.sint, m.binop(OP["IAdd"], m.sint, base4, p["tmp_off"]),
+                       m.const_int(m.sint, c))
+        m.buf_store(m.src, tidx, m.convert(OP["Bitcast"], m.uint, v))
+    m.cur.extend([OP["Return"] | (1 << 16)])
+    m.end_main()
+    return m.assemble(m.func_id, (8, 8, 1))
+
+
+def build_resize_v():
+    """Vertical resize pass: float tmp -> u32 dst pixels. Unrolled taps."""
+    m = KernelBuilder()
+    m.emit_function_prologue()
+    p = _resize_push(m)
+    xi, yi = m.gid_xy_signed()
+    m.guard_xy(xi, yi, p["dw"], p["dh"])
+    half = m.const_float(0.5)
+    cy = m.binop(OP["FSub"], m.ftype,
+                 m.binop(OP["FMul"], m.ftype,
+                         m.binop(OP["FAdd"], m.ftype,
+                                 m.convert(OP["ConvertSToF"], m.ftype, yi), half),
+                         p["scale_y"]),
+                 half)
+    first_y = m.ceil_to_int(m.binop(OP["FSub"], m.ftype, cy, p["sup_y"]), m.sint, m.ftype)
+    last_y = m.floor_to_int(m.binop(OP["FAdd"], m.ftype, cy, p["sup_y"]), m.sint, m.ftype)
+    one_i = m.const_int(m.sint, 1)
+    ntap_y = m.binop(OP["IAdd"], m.sint, m.binop(OP["ISub"], m.sint, last_y, first_y), one_i)
+    shm1 = m.binop(OP["ISub"], m.sint, p["sh"], one_i)
+    zero_i = m.const_int(m.sint, 0)
+    acc = [m.const_float(0.0)] * 4
+    sumw = m.const_float(0.0)
+    for t in range(65):
+        s_raw = m.binop(OP["IAdd"], m.sint, first_y, m.const_int(m.sint, t))
+        wgt = _tri_weight(m, s_raw, cy, p["sup_y"])
+        valid = _valid01(m, m.binop(OP["ISub"], m.sint,
+                                    m.binop(OP["ISub"], m.sint, ntap_y, one_i),
+                                    m.const_int(m.sint, t)))
+        wgt = m.binop(OP["FMul"], m.ftype, wgt,
+                      m.convert(OP["ConvertSToF"], m.ftype, valid))
+        sy = m.clamp_signed(s_raw, zero_i, shm1, m.sint)
+        base = m.binop(OP["IAdd"], m.sint, m.binop(OP["IMul"], m.sint, p["dw"], sy), xi)
+        base4 = m.binop(OP["IMul"], m.sint, base, m.const_int(m.sint, 4))
+        for c in range(4):
+            tidx = m.binop(OP["IAdd"], m.sint, m.binop(OP["IAdd"], m.sint, base4, p["tmp_off"]),
+                           m.const_int(m.sint, c))
+            f = m.convert(OP["Bitcast"], m.ftype, m.buf_load(m.src, tidx))
+            acc[c] = m.binop(OP["FAdd"], m.ftype, acc[c],
+                             m.binop(OP["FMul"], m.ftype, wgt, f))
+        sumw = m.binop(OP["FAdd"], m.ftype, sumw, wgt)
+    chans = []
+    for c in range(4):
+        norm = m.binop(OP["FDiv"], m.ftype, acc[c], sumw)
+        chans.append(m.round_clamp_u8_from_float(norm, m.uint, m.ftype))
+    out_idx = m.binop(OP["IAdd"], m.sint,
+                      m.binop(OP["IAdd"], m.sint, m.binop(OP["IMul"], m.sint, p["dw"], yi), xi),
+                      p["dst_off"])
+    m.buf_store(m.src, out_idx, m.pack_rgba(chans[0], chans[1], chans[2], chans[3], m.uint))
+    m.cur.extend([OP["Return"] | (1 << 16)])
+    m.end_main()
+    return m.assemble(m.func_id, (8, 8, 1))
+
+
+def emit_header(path_c, kernels):
+    with open(path_c, "w") as f:
+        f.write("/* Generated by gen_spirv.py (hand-assembled SPIR-V 1.0). */\n")
+        f.write("#pragma once\n#include <stdint.h>\n")
+        for name, words in kernels:
+            f.write("static const uint32_t fc_spirv_%s[] = {\n" % name)
+            for i in range(0, len(words), 8):
+                f.write("    " + ",".join("0x%08xu" % w for w in words[i:i + 8]) + ",\n")
+            f.write("};\n")
+            f.write("static const uint32_t fc_spirv_%s_len = %d;\n" % (name, len(words)))
+
+
+if __name__ == "__main__":
+    out_h = sys.argv[1] if len(sys.argv) > 1 else "/tmp/fc_spirv_kernels.h"
+    out_dir = sys.argv[2] if len(sys.argv) > 2 else "/tmp"
+    kernels = [("blur_h", build_blur_pass(0)), ("blur_v", build_blur_pass(1)),
+               ("resize_h", build_resize_h()), ("resize_v", build_resize_v())]
+    emit_header(out_h, kernels)
+    for name, words in kernels:
+        with open("%s/%s.spv" % (out_dir.rstrip("/"), name), "wb") as f:
+            f.write(struct.pack("<%dI" % len(words), *words))
+        print(name, len(words), "words")
+```

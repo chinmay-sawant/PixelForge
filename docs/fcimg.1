@@ -1,0 +1,136 @@
+.TH FCIMG 1 "2026-12-28" "fcimg 0.1.0" "PixelForge"
+.SH NAME
+fcimg - PixelForge image, audio and video command line tool
+.SH SYNOPSIS
+.B fcimg
+.I command [arguments]
+.PP
+.B fcimg
+.BI --help | -h | help
+.PP
+.B fcimg
+.B version
+.PP
+All commands from \fBfcimg --help\fR:
+.EX
+fcimg info <file>
+fcimg convert <in> <out>
+fcimg resize <in> <out> <w> <h> [nearest|bilinear|bicubic|lanczos]
+fcimg flip-h <in> <out>
+fcimg flip-v <in> <out>
+fcimg rotate90 <in> <out>    clockwise
+fcimg rotate-90 <in> <out>   counter-clockwise
+fcimg rotate180 <in> <out>
+fcimg grayscale <in> <out>
+fcimg blur <in> <out> <radius>
+fcimg gaussian <in> <out> <sigma>
+fcimg edge <in> <out>
+fcimg resample <in> <out.wav> <rate> [linear|sinc]
+fcimg gain <in> <out.wav> <gain>
+fcimg frame <in> <out.png> <timestamp_us>
+fcimg transcode <in> <out.avi>
+fcimg version
+fcimg --help | -h | help
+.EE
+.SH DESCRIPTION
+.B fcimg
+reads input files, processes them, and writes output files. It never reads an image, audio file, or video from stdin and never writes one to stdout. A file named
+.B -
+is a literal path, not a stdin or stdout marker. Successful
+.B convert
+and transform commands print nothing. Only
+.BR info ,
+.BR version ,
+.BR --help ,
+.B -h
+and
+.B help
+write text to stdout.
+.PP
+Command names are case sensitive and must be given exactly as shown. Resize filter names and file extensions are matched without regard to case. An existing output file is overwritten.
+.PP
+For image output, the output format follows the extension of the output path. Supported extensions are .png, .jpg, .jpeg, .bmp, .ppm, and .pgm. The .ppm and .pgm extensions use the same PPM encoder. JPEG output uses quality 90 and there is no quality option.
+.PP
+Image input is identified by its first bytes first (PNG signature, JPEG FF D8, BMP BM, or P followed by a digit from 1 to 6 for PPM/PGM), then by extension. Audio input is detected by magic bytes first, then by extension (.wav, .flac, .mp3, .aac). Image magic wins first if several could match. Audio output is .wav only. Video input is detected by magic bytes first: ftyp at offset 4 for mp4/mov, EBML magic for mkv/webm, and RIFF AVI for avi.
+.PP
+The resize filter defaults to bilinear when omitted. The resample method defaults to linear when omitted.
+.SH COMMANDS
+.TP
+.B info <file>
+Decode <file> and print information to stdout. For an image, print one line, <width>x<height> <format> pixels=<count>, where <format> is one of GRAY8, GRAY_ALPHA8, RGB24, BGR24, RGBA32, BGRA32, or UNKNOWN. For audio, print <rate> Hz <channels>ch <format> (<codec>) frames=<count> duration=<seconds>s, followed by title=<title>, artist=<artist>, album=<album>, and year=<year> lines for any nonempty metadata fields found (year only when nonzero). For video, print container=<mp4|mkv|avi> streams=<count> duration_us=<us>, then one stream line per stream with codec, dimensions or audio rate and channels, fps, and duration_us. A missing, empty, or unrecognized file is a runtime failure (exit 1).
+.TP
+.B convert <in> <out>
+Decode <in> and encode it to <out>. For an image input, the output format follows the extension of <out> (.png, .jpg, .jpeg, .bmp, .ppm, .pgm). For an audio input, decode any supported audio format (.wav, .flac, .mp3, .aac) and encode it as WAV, so <out> must end in .wav. An unsupported image output extension or a non-.wav audio output extension is a runtime failure (exit 1).
+.TP
+.B resize <in> <out> <w> <h> [filter]
+Decode <in>, resize it to <w> by <h> pixels, and encode it to <out>. <w> and <h> are unsigned decimal numbers. [filter] is one of nearest, bilinear, bicubic, or lanczos, matched without regard to case, and defaults to bilinear. A non-numeric or out of range width or height, or an unknown filter, is a usage error (exit 2).
+.TP
+.B flip-h <in> <out>
+Flip the decoded image horizontally and encode it to <out>.
+.TP
+.B flip-v <in> <out>
+Flip the decoded image vertically and encode it to <out>.
+.TP
+.B rotate90 <in> <out>
+Rotate the decoded image 90 degrees clockwise and encode it to <out>.
+.TP
+.B rotate-90 <in> <out>
+Rotate the decoded image 90 degrees counter-clockwise and encode it to <out>.
+.TP
+.B rotate180 <in> <out>
+Rotate the decoded image 180 degrees and encode it to <out>.
+.TP
+.B grayscale <in> <out>
+Convert the decoded image to grayscale and encode it to <out>.
+.TP
+.B blur <in> <out> <radius>
+Apply a box blur with the given unsigned decimal <radius> to the decoded image and encode it to <out>. A non-numeric or out of range radius is a usage error (exit 2).
+.TP
+.B gaussian <in> <out> <sigma>
+Apply a Gaussian blur with the given <sigma> to the decoded image and encode it to <out>. <sigma> must be a positive number, at most 1000000000. A sigma that does not parse, is not positive, or is too large is a usage error (exit 2).
+.TP
+.B edge <in> <out>
+Run edge detection on the decoded image and encode it to <out>.
+.TP
+.B resample <in> <out.wav> <rate> [linear|sinc]
+Decode the audio file <in>, resample it to <rate> Hz, and encode it to <out.wav>. [linear|sinc] is the resample method, matched without regard to case, and defaults to linear. <rate> must be a nonzero unsigned decimal. A non-numeric or zero rate, or an unknown method, is a usage error (exit 2). <out.wav> must end in .wav; any other audio output extension is a runtime failure (exit 1).
+.TP
+.B gain <in> <out.wav> <gain>
+Decode the audio file <in>, apply <gain> to every sample, and encode it to <out.wav>. <gain> must parse as a finite number and must not be negative. Values above 1.0 saturate rather than overflow. An invalid gain is a usage error (exit 2). <out.wav> must end in .wav; any other audio output extension is a runtime failure (exit 1).
+.TP
+.B frame <in> <out.png> <timestamp_us>
+Extract the frame at or before <timestamp_us> from the first video stream in <in> and encode it to <out.png>. <timestamp_us> is a signed decimal integer. <out.png> must end in .png; any other extension is a runtime failure (exit 1) with the message ".png only for frame output". A timestamp that is not a signed decimal integer, or is out of range, is a usage error (exit 2).
+.TP
+.B transcode <in> <out.avi>
+Transcode <in> to MJPEG AVI at the source size and write it to <out.avi>. <out.avi> must end in .avi; any other extension is a runtime failure (exit 1) with the message ".avi only for transcode output". Only MJPEG and intra H.264 (keyframe) samples are decoded; other streams fail with exit 1.
+.TP
+.B version
+Print "fcimg 0.1.0" to stdout and exit 0. Takes no arguments. Extra arguments are a usage error (exit 2).
+.TP
+.B --help, -h, help
+Print the usage text to stdout and exit 0. Takes no other arguments. Extra arguments are a usage error (exit 2).
+.PP
+For all image transform commands (resize, flip-h, flip-v, rotate90, rotate-90, rotate180, grayscale, blur, gaussian, edge), the output format follows the extension of <out> as described above. A wrong number of arguments for any command is a usage error (exit 2). A missing or unreadable input, an unrecognized or truncated input, a codec error, or an unwritable output file is a runtime failure (exit 1).
+.SH FILES
+None. fcimg keeps no configuration files and no global state between runs. It reads only the input file named on the command line and writes only the output file named on the command line, if the command has one.
+.SH EXIT STATUS
+.TP
+.B 0
+Success. Also used for --help, -h, help, and version.
+.TP
+.B 1
+Runtime failure. A status message is printed to stderr, usually naming the input path for decode and processing failures or the output path for encode failures, followed by the error status string.
+.TP
+.B 2
+Usage error. Usage is printed to stderr. This covers no command, an unknown command, the wrong number of arguments (including extra arguments to help or version), a non-numeric or out of range numeric argument, an unknown resize filter, an unknown resample method, a zero resample rate, a non-positive gaussian sigma, a negative or non-finite gain, and an invalid frame timestamp.
+.SH EXAMPLES
+.EX
+fcimg info photo.ppm
+fcimg resize photo.png photo_small.png 128 128 bilinear
+fcimg frame clip.mp4 frame.png 1000000
+.EE
+.PP
+fcimg info photo.ppm prints the dimensions, pixel format, and pixel count of an image (or the audio or video summary for those inputs). fcimg resize photo.png photo_small.png 128 128 bilinear writes a 128 by 128 copy of photo.png as photo_small.png. fcimg frame clip.mp4 frame.png 1000000 extracts the frame at or before one second (1000000 microseconds) from clip.mp4 into frame.png. Audio conversion works the same way by extension, for example fcimg convert song.flac song.wav.
+.SH SEE ALSO
+.BR CLI.md
+in the docs/ directory of the PixelForge repository (docs/CLI.md) is the long-form command line reference and covers input and output formats, audio and video handling, and library limits that affect the tool. Shell completions for bash and zsh live in the completions/ directory of the same repository.

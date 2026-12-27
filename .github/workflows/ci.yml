@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu gcc
+            os: ubuntu-latest
+            compiler_args: -DCMAKE_C_COMPILER=gcc
+            bench_args: -DFC_BUILD_BENCHMARKS=ON
+          - name: ubuntu clang
+            os: ubuntu-latest
+            compiler_args: -DCMAKE_C_COMPILER=clang
+            bench_args: -DFC_BUILD_BENCHMARKS=ON
+          - name: macos clang
+            os: macos-latest
+            compiler_args: -DCMAKE_C_COMPILER=clang
+            bench_args: ""
+          - name: windows msvc
+            os: windows-latest
+            compiler_args: ""
+            bench_args: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug ${{ matrix.compiler_args }} ${{ matrix.bench_args }}
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        if: runner.os != 'Windows'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Test (Windows, multi-config generator)
+        if: runner.os == 'Windows'
+        run: ctest --test-dir build -C Debug --output-on-failure
+
+      - name: Benchmark (1 iteration, Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          if [ -x ./build/fc_bench ]; then
+            ./build/fc_bench 1
+          else
+            echo "fc_bench not built; skipping benchmark"
+          fi
+
+  sanitize:
+    name: sanitize (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: address+undefined
+            build_dir: build-asan-ubsan
+            sanitizers: address,undefined
+            werror: "ON"
+          - name: thread
+            build_dir: build-tsan
+            sanitizers: thread
+            werror: "ON"
+          - name: memory
+            build_dir: build-msan
+            sanitizers: memory
+            # MSan does not instrument the standard library, so it can
+            # report noise. Keep it as a run, just not warning-fatal.
+            werror: "OFF"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >-
+          cmake -S . -B ${{ matrix.build_dir }}
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=clang
+          -DFC_SANITIZERS=${{ matrix.sanitizers }}
+          -DFC_WERROR=${{ matrix.werror }}
+
+      - name: Build
+        run: cmake --build ${{ matrix.build_dir }} --parallel
+
+      - name: Test
+        run: ctest --test-dir ${{ matrix.build_dir }} --output-on-failure
+
+  # Optional for now. The codebase is being written in parallel, so tidy
+  # findings are expected. This job reports them without failing CI.
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-tidy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-tidy
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build-tidy
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=clang
+          -DFC_RUN_CLANG_TIDY=ON
+
+      - name: Build
+        run: cmake --build build-tidy --parallel

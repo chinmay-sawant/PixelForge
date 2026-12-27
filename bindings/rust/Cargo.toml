@@ -1,0 +1,19 @@
+[package]
+name = "framecore"
+version = "0.1.0"
+edition = "2021"
+description = "Rust bindings for the FrameCore C multimedia library (image, PNG/JPEG, audio, WAV)"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "framecore"
+path = "src/lib.rs"
+
+# Intentionally empty: the crate must build offline with zero external crates.
+# build.rs compiles the in-tree C sources with the system C compiler instead
+# of the `cc` crate.
+[dependencies]
+
+[profile.release]
+debug = false
