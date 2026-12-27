@@ -595,7 +595,7 @@ fc_status_t fc_video_remux_mkv(const char *input_path, const char *output_path)
             new_cluster = 1;
         } else {
             delta_ms = pts_ms - cluster_ts_ms;
-            if (delta_ms < -32768 || delta_ms > 32767 || delta_ms >= 1000) {
+            if (delta_ms < -32768 || delta_ms >= 1000) {
                 new_cluster = 1;
             }
         }

@@ -168,6 +168,13 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(framecore PUBLIC Threads::Threads)
 
+# VideoToolbox declarations use block callback types; Apple clang needs
+# -fblocks to form them. Guarded to APPLE so Linux builds are unaffected.
+if(APPLE)
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/fc_videotoolbox.c"
+        PROPERTIES COMPILE_OPTIONS -fblocks)
+endif()
+
 # Per-file SIMD flags, picked by source-name suffix. Files matching none of
 # these suffixes (including every *_neon.c on AArch64) get no extra flags.
 # The glob above uses CONFIGURE_DEPENDS, so new src/simd/*.c and

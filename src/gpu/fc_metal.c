@@ -33,22 +33,25 @@
  * device. GRAY8 and friends are not converted implicitly here:
  * their packed-byte layout differs, and keeping the MSL kernels
  * to one packed-uint layout keeps them simple and auditable.
- * Filters other than nearest/bilinear (bicubic, lanczos) also
- * return FC_ERR_UNSUPPORTED for the same fallback reason.
+ * Lanczos also returns FC_ERR_UNSUPPORTED for the same fallback
+ * reason; nearest, bilinear and Catmull-Rom bicubic (wave 6) are
+ * implemented.
  *
  * The MSL kernels are embedded as string literals and compiled
- * at runtime with newLibraryWithSource:options:error:. That is
- * the slowest possible way to ship Metal (shader compile on
- * first use, every call), kept deliberately for this first
- * bring-up: correctness first, pipeline/device caching and
- * precompiled binary libraries are listed as remaining work in
- * docs/GPU_METAL.md.
+ * at runtime with newLibraryWithSource:options:error:, but only
+ * once: the device, library, function and compute pipeline are
+ * cached for the process lifetime behind pthread_once (wave 6,
+ * see fc_metal_cached_pipeline_for()). Precompiled binary
+ * libraries remain listed as remaining work in docs/GPU_METAL.md.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
+#include "framecore/fc_error.h"
+#include "framecore/fc_image.h"
+#include "framecore/fc_transform.h"
 #include "fc_accel_internal.h"
 
 #if defined(FC_GPU_ENABLED) && defined(__APPLE__)
@@ -63,6 +66,7 @@
 /* ------------------------------------------------------------------ */
 
 #include <dlfcn.h>
+#include <pthread.h>
 
 #ifndef RTLD_DEFAULT
 #define RTLD_DEFAULT ((void *)0)
@@ -105,7 +109,7 @@ static void *fc_metal_msgsend_raw(void)
     fc_metal_msgsend_fn send = objc_msgSend;
     void *raw = NULL;
 
-    (void)memcpy(&raw, &send, sizeof(raw));
+    (void)memcpy((void *)&raw, (const void *)&send, sizeof(raw));
     return raw;
 }
 
@@ -177,7 +181,7 @@ static fc_objc_id_t fc_metal_nsstring(const char *utf8)
     if (raw == NULL) {
         return NULL;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send == NULL) {
         return NULL;
     }
@@ -199,7 +203,7 @@ static fc_objc_id_t fc_metal_create_system_device(void)
     }
     /* memcpy avoids the pedantic object-to-function pointer cast,
      * same pattern as fc_platform_backends.c. */
-    (void)memcpy(&create_fn, &raw, sizeof(create_fn));
+    (void)memcpy((void *)&create_fn, (const void *)&raw, sizeof(create_fn));
     if (create_fn == NULL) {
         return NULL;
     }
@@ -223,7 +227,7 @@ static fc_objc_id_t fc_metal_new_library(fc_objc_id_t device, const char *source
     if (raw == NULL) {
         return NULL;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send == NULL) {
         return NULL;
     }
@@ -246,7 +250,7 @@ static fc_objc_id_t fc_metal_new_function(fc_objc_id_t library, const char *name
     if (raw == NULL) {
         return NULL;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send == NULL) {
         return NULL;
     }
@@ -268,7 +272,7 @@ static fc_objc_id_t fc_metal_new_pipeline(fc_objc_id_t device, fc_objc_id_t func
     if (raw == NULL) {
         return NULL;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send == NULL) {
         return NULL;
     }
@@ -293,7 +297,7 @@ static fc_objc_id_t fc_metal_new_buffer_with_bytes(fc_objc_id_t device, const vo
     if (raw == NULL) {
         return NULL;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send == NULL) {
         return NULL;
     }
@@ -316,7 +320,7 @@ static fc_objc_id_t fc_metal_new_buffer_with_length(fc_objc_id_t device, size_t 
     if (raw == NULL) {
         return NULL;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send == NULL) {
         return NULL;
     }
@@ -344,7 +348,7 @@ static void fc_metal_encoder_set_pipeline(fc_objc_id_t encoder, fc_objc_id_t pip
     if (raw == NULL) {
         return;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send != NULL) {
         send(encoder, fc_metal_sel("setComputePipelineState:"), pipeline);
     }
@@ -365,7 +369,7 @@ static void fc_metal_encoder_set_buffer(fc_objc_id_t encoder, fc_objc_id_t buffe
     if (raw == NULL) {
         return;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send != NULL) {
         send(encoder, fc_metal_sel("setBuffer:offset:atIndex:"), buffer, (size_t)0, index);
     }
@@ -386,7 +390,7 @@ static void fc_metal_encoder_set_bytes(fc_objc_id_t encoder, const void *bytes,
     if (raw == NULL) {
         return;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send != NULL) {
         send(encoder, fc_metal_sel("setBytes:length:atIndex:"), bytes, length, index);
     }
@@ -410,7 +414,7 @@ static void fc_metal_encoder_dispatch(fc_objc_id_t encoder, fc_metal_size_t grid
     if (raw == NULL) {
         return;
     }
-    (void)memcpy(&send, &raw, sizeof(send));
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
     if (send != NULL) {
         send(encoder, fc_metal_sel("dispatchThreadgroups:threadsPerThreadgroup:"), grid,
              group);
@@ -435,6 +439,12 @@ static void fc_metal_encoder_dispatch(fc_objc_id_t encoder, fc_metal_size_t grid
 /* weights renormalised by their sum -- per axis in the CPU, here   */
 /* as the equivalent separable 2D product wx*wy. Neighbouring       */
 /* outputs therefore agree with the CPU path to float rounding.     */
+/* Bicubic (mode 2, wave 6) is the CPU's Catmull-Rom (a = -0.5 in   */
+/* fc_k_resize_kernel_eval): radius = 2 * support, same tap range   */
+/* and clamping/renormalisation, weight fc_bicubic_weight() below.  */
+/* Unlike bilinear, bicubic weights go negative, so taps with weight */
+/* exactly 0 are skipped but negative weights are accumulated; the  */
+/* pack step clamps to [0, 255] as the CPU round-to-byte does.      */
 /* ------------------------------------------------------------------ */
 
 static const char fc_metal_resize_source[] =
@@ -449,6 +459,17 @@ static const char fc_metal_resize_source[] =
     "    uint b = uint(clamp(c.b + 0.5f, 0.0f, 255.0f));\n"
     "    uint a = uint(clamp(c.a + 0.5f, 0.0f, 255.0f));\n"
     "    return r | (g << 8u) | (b << 16u) | (a << 24u);\n"
+    "}\n"
+    "static inline float fc_bicubic_weight(float x) {\n"
+    "float ax = fabs(x);\n"
+    "const float a = -0.5f;\n"
+    "if (ax < 1.0f) {\n"
+    "return ((a + 2.0f) * ax - (a + 3.0f)) * ax * ax + 1.0f;\n"
+    "}\n"
+    "if (ax < 2.0f) {\n"
+    "return a * (((ax - 5.0f) * ax + 8.0f) * ax - 4.0f);\n"
+    "}\n"
+    "return 0.0f;\n"
     "}\n"
     "kernel void fc_resize_bilinear(uint2 gid [[thread_position_in_grid]],\n"
     "                               device const uint *in [[buffer(0)]],\n"
@@ -465,6 +486,43 @@ static const char fc_metal_resize_source[] =
     "        out[gid.y * p.dst_w + gid.x] = in[uint(sy) * p.src_w + uint(sx)];\n"
     "        return;\n"
     "    }\n"
+    /* Bicubic lines are flush-left in the string to keep the
+     * concatenated literal under the 4095-char ISO C limit that
+     * -Wpedantic -Woverlength-strings enforces (wave 6 forced
+     * __APPLE__ compile caught the overflow; do not re-indent). */
+    "if (p.mode == 2u) {\n"
+    "float support_x = max(scale_x, 1.0f);\n"
+    "float support_y = max(scale_y, 1.0f);\n"
+    "float radius_x = 2.0f * support_x;\n"
+    "float radius_y = 2.0f * support_y;\n"
+    "int x_first = int(ceil(cx - radius_x));\n"
+    "int x_last = int(floor(cx + radius_x));\n"
+    "int y_first = int(ceil(cy - radius_y));\n"
+    "int y_last = int(floor(cy + radius_y));\n"
+    "float4 acc = float4(0.0f);\n"
+    "float wsum = 0.0f;\n"
+    "for (int sy = y_first; sy <= y_last; sy++) {\n"
+    "float wy = fc_bicubic_weight((float(sy) - cy) / support_y);\n"
+    "if (wy == 0.0f) { continue; }\n"
+    "int yy = clamp(sy, 0, int(p.src_h) - 1);\n"
+    "for (int sx = x_first; sx <= x_last; sx++) {\n"
+    "float wx = fc_bicubic_weight((float(sx) - cx) / support_x);\n"
+    "if (wx == 0.0f) { continue; }\n"
+    "int xx = clamp(sx, 0, int(p.src_w) - 1);\n"
+    "float w = wx * wy;\n"
+    "acc += fc_unpack_px(in[uint(yy) * p.src_w + uint(xx)]) * w;\n"
+    "wsum += w;\n"
+    "}\n"
+    "}\n"
+    "if (fabs(wsum) < 1e-12f) {\n"
+    "int sx = clamp(int(floor(cx + 0.5f)), 0, int(p.src_w) - 1);\n"
+    "int sy = clamp(int(floor(cy + 0.5f)), 0, int(p.src_h) - 1);\n"
+    "out[gid.y * p.dst_w + gid.x] = in[uint(sy) * p.src_w + uint(sx)];\n"
+    "return;\n"
+    "}\n"
+    "out[gid.y * p.dst_w + gid.x] = fc_pack_px(acc / wsum);\n"
+    "return;\n"
+    "}\n"
     "    float support_x = max(scale_x, 1.0f);\n"
     "    float support_y = max(scale_y, 1.0f);\n"
     "    int x_first = int(ceil(cx - support_x));\n"
@@ -505,7 +563,13 @@ static const char fc_metal_resize_source[] =
  * accelerated box blur. The host side refuses radius > 128
  * (direct cost grows as (2r+1)^2 per pixel while the CPU prefix
  * sums stay O(1) per pixel); a two-pass Metal kernel that lifts
- * the cap is listed as remaining work in docs/GPU_METAL.md. */
+ * the cap is listed as remaining work in docs/GPU_METAL.md.
+ * Wave 6 keeps the direct form deliberately: a separable GPU
+ * blur needs an intermediate buffer, a second dispatch and a
+ * between-passes byte round to reproduce the CPU exactly, all
+ * for radii whose direct tap count is already bounded by the
+ * 128 cap (<= 257^2 taps/pixel), while anything larger falls
+ * back to the CPU's O(1)-per-pixel prefix sums anyway. */
 static const char fc_metal_box_blur_source[] =
     "struct BlurParams { uint width; uint height; uint radius; };\n"
     "kernel void fc_box_blur(uint2 gid [[thread_position_in_grid]],\n"
@@ -544,7 +608,7 @@ typedef struct {
     uint32_t src_h;
     uint32_t dst_w;
     uint32_t dst_h;
-    uint32_t mode; /* 0 = nearest, 1 = bilinear */
+    uint32_t mode; /* 0 = nearest, 1 = bilinear, 2 = bicubic */
 } fc_metal_resize_params_t;
 
 /* must match struct BlurParams in the MSL above */
@@ -560,12 +624,226 @@ typedef struct {
  * the CPU's separable passes stay linear; those sizes fall back
  * to CPU via FC_ERR_UNSUPPORTED from the host check below. */
 #define FC_METAL_MAX_RESIZE_TAPS 4096.0
+/* Bicubic tap-product ceiling (wave 6). Bicubic radius is twice
+ * bilinear's, so its per-axis tap count is ~(4*support+1) vs.
+ * bilinear's ~(2*support+1); 16384 therefore admits about the
+ * same downscale range as the bilinear 4096 ceiling
+ * ((4s+1)^2 <= 16384 and (2s+1)^2 <= 4096 both give s ~= 31.8).
+ * Beyond it the caller falls back to the CPU's separable pass,
+ * whose cost stays linear in the tap count per axis. */
+#define FC_METAL_MAX_BICUBIC_TAPS 16384.0
 
 #define FC_METAL_THREADGROUP 8u
 /* Same direct-cost reasoning as the (2r+1)^2 blur loop: beyond
  * this radius the CPU separable prefix-sum kernel is the better
  * implementation, so the caller falls back to it. */
 #define FC_METAL_MAX_BOX_RADIUS 128u
+
+/* ------------------------------------------------------------------ */
+/* Process-lifetime pipeline cache + last-error note (wave 6).        */
+/*                                                                    */
+/* The system-default device, one compiled library and compute      */
+/* pipeline per kernel are created exactly once per process, behind */
+/* pthread_once (the portable dispatch_once equivalent available    */
+/* here; the only thread-safety claim made). The cached objects are */
+/* intentionally retained for the process lifetime and never        */
+/* released: there is no shutdown API in this layer to release them */
+/* from, and Metal pipelines are normally kept for the app's life.  */
+/* Runs borrow the cached pipeline/device; per-run objects (command */
+/* queue, buffers, command buffer, encoder) are still created and   */
+/* released/drained per call as before. A failed one-time creation  */
+/* is cached as a NULL slot -- pthread_once does not retry -- so a  */
+/* host with no usable Metal device keeps returning                */
+/* FC_ERR_UNSUPPORTED (CPU fallback) instead of recompiling a        */
+/* failing library on every call. Creation runs in its own          */
+/* autorelease pool so every +0 temporary (NSStrings, NSError) is   */
+/* reclaimed before the +1 results move into the cache; on any      */
+/* failure path the partially created +1 objects are released       */
+/* before that drain, so the cache init is leak-free too.           */
+/*                                                                    */
+/* The last Metal error (compile/pipeline failure) is copied into   */
+/* fc_metal_last_error before the pool drains. It is internal only: */
+/* no public or internal-header accessor exists, the buffer is      */
+/* written only inside the pthread_once creations above (hence      */
+/* serialised), and it is cleared/rewritten by each new note.       */
+/* A library compile failure still maps to FC_ERR_UNSUPPORTED at    */
+/* the dispatch layer -- the fallback contract -- never to          */
+/* FC_ERR_INTERNAL, which fc_accel would propagate as a hard error  */
+/* instead of running the CPU path.                                 */
+/* ------------------------------------------------------------------ */
+
+#define FC_METAL_CACHE_RESIZE 0
+#define FC_METAL_CACHE_BLUR 1
+
+static char fc_metal_last_error[256];
+
+static pthread_once_t fc_metal_device_once = PTHREAD_ONCE_INIT;
+static pthread_once_t fc_metal_resize_cache_once = PTHREAD_ONCE_INIT;
+static pthread_once_t fc_metal_blur_cache_once = PTHREAD_ONCE_INIT;
+
+/* Intentionally retained for the process lifetime (see above). */
+static fc_objc_id_t fc_metal_cached_device = NULL;
+static fc_objc_id_t fc_metal_resize_library = NULL;
+static fc_objc_id_t fc_metal_resize_function = NULL;
+static fc_objc_id_t fc_metal_resize_pipeline = NULL;
+static fc_objc_id_t fc_metal_blur_library = NULL;
+static fc_objc_id_t fc_metal_blur_function = NULL;
+static fc_objc_id_t fc_metal_blur_pipeline = NULL;
+
+static void fc_metal_append_error_text(const char *text)
+{
+    size_t len = strlen(fc_metal_last_error);
+    size_t i = 0u;
+
+    if (text == NULL) {
+        return;
+    }
+    while (text[i] != '\0' && len + 1u < sizeof(fc_metal_last_error)) {
+        fc_metal_last_error[len] = text[i];
+        len++;
+        i++;
+    }
+    fc_metal_last_error[len] = '\0';
+}
+
+/* UTF8String of an NSError's localizedDescription (+0, valid until
+ * the caller's pool drains), or NULL when unavailable. */
+static const char *fc_metal_error_utf8(fc_objc_id_t error)
+{
+    fc_objc_id_t desc = fc_metal_send_id0(error, "localizedDescription");
+
+    typedef const char *(*fc_send_utf8_fn)(fc_objc_id_t, fc_objc_sel_t);
+    fc_send_utf8_fn send = NULL;
+    void *raw = NULL;
+
+    if (desc == NULL) {
+        return NULL;
+    }
+    raw = fc_metal_msgsend_raw();
+    if (raw == NULL) {
+        return NULL;
+    }
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
+    if (send == NULL) {
+        return NULL;
+    }
+    return send(desc, fc_metal_sel("UTF8String"));
+}
+
+/* Record "<context>: <localizedDescription>" for an NSError, or
+ * just <context> when error is NULL (e.g. no device, or a selector
+ * with no error out-param). Must be called before the pool that
+ * owns error drains, so the text is copied while still valid. */
+static void fc_metal_note_error(const char *context, fc_objc_id_t error)
+{
+    const char *text = fc_metal_error_utf8(error);
+
+    fc_metal_last_error[0] = '\0';
+    fc_metal_append_error_text(context);
+    if (text != NULL) {
+        fc_metal_append_error_text(": ");
+        fc_metal_append_error_text(text);
+    }
+}
+
+static void fc_metal_init_cached_device(void)
+{
+    fc_objc_id_t pool = fc_metal_pool_begin();
+    fc_objc_id_t device = fc_metal_create_system_device();
+
+    if (device != NULL) {
+        fc_metal_cached_device = device; /* intentional retain */
+    } else {
+        fc_metal_note_error("metal device unavailable", NULL);
+    }
+    fc_metal_send_void0(pool, "drain");
+}
+
+static void fc_metal_init_pipeline_cache(int slot)
+{
+    const char *source = slot == FC_METAL_CACHE_RESIZE ? fc_metal_resize_source
+                                                       : fc_metal_box_blur_source;
+    const char *kernel_name = slot == FC_METAL_CACHE_RESIZE ? "fc_resize_bilinear" : "fc_box_blur";
+    fc_objc_id_t pool = NULL;
+    fc_objc_id_t library = NULL;
+    fc_objc_id_t function = NULL;
+    fc_objc_id_t pipeline = NULL;
+    fc_objc_id_t error = NULL;
+
+    (void)pthread_once(&fc_metal_device_once, fc_metal_init_cached_device);
+    if (fc_metal_cached_device == NULL) {
+        return; /* note already recorded by the device init */
+    }
+    pool = fc_metal_pool_begin();
+    library = fc_metal_new_library(fc_metal_cached_device, source, &error);
+    if (library == NULL) {
+        fc_metal_note_error("metal library compile failed", error);
+        goto cleanup;
+    }
+    function = fc_metal_new_function(library, kernel_name);
+    if (function == NULL) {
+        fc_metal_note_error("metal function lookup failed", NULL);
+        goto cleanup;
+    }
+    pipeline = fc_metal_new_pipeline(fc_metal_cached_device, function, &error);
+    if (pipeline == NULL) {
+        fc_metal_note_error("metal pipeline creation failed", error);
+        goto cleanup;
+    }
+    /* Success: the single +1 references move into the cache and
+     * are intentionally retained for the process lifetime. */
+    if (slot == FC_METAL_CACHE_RESIZE) {
+        fc_metal_resize_library = library;
+        fc_metal_resize_function = function;
+        fc_metal_resize_pipeline = pipeline;
+    } else {
+        fc_metal_blur_library = library;
+        fc_metal_blur_function = function;
+        fc_metal_blur_pipeline = pipeline;
+    }
+    library = NULL;
+    function = NULL;
+    pipeline = NULL;
+
+cleanup:
+    /* No-ops on the success path (ownership moved to the cache);
+     * releases the partial creations on every failure path. */
+    fc_metal_release(pipeline);
+    fc_metal_release(function);
+    fc_metal_release(library);
+    fc_metal_send_void0(pool, "drain");
+}
+
+static void fc_metal_init_resize_cache(void)
+{
+    fc_metal_init_pipeline_cache(FC_METAL_CACHE_RESIZE);
+}
+
+static void fc_metal_init_blur_cache(void)
+{
+    fc_metal_init_pipeline_cache(FC_METAL_CACHE_BLUR);
+}
+
+/* Borrowed (+0) cached pipeline for kernel_name, creating the
+ * device/library/pipeline once on first use. kernel_name is the
+ * cache key (each kernel lives in exactly one source above, so
+ * the canonical source is selected by slot); any other name, or
+ * a failed creation, yields NULL and the caller falls back. */
+static fc_objc_id_t fc_metal_cached_pipeline_for(const char *kernel_name)
+{
+    if (kernel_name == NULL) {
+        return NULL;
+    }
+    if (strcmp(kernel_name, "fc_resize_bilinear") == 0) {
+        (void)pthread_once(&fc_metal_resize_cache_once, fc_metal_init_resize_cache);
+        return fc_metal_resize_pipeline;
+    }
+    if (strcmp(kernel_name, "fc_box_blur") == 0) {
+        (void)pthread_once(&fc_metal_blur_cache_once, fc_metal_init_blur_cache);
+        return fc_metal_blur_pipeline;
+    }
+    return NULL;
+}
 
 /* RGBA32-only input gate shared by both entries. Anything else
  * (GRAY8, RGB24, ...) is FC_ERR_UNSUPPORTED -- "no kernel for
@@ -586,32 +864,34 @@ static fc_status_t fc_metal_validate_rgba_src(const fc_image_t *src)
     return FC_OK;
 }
 
-/* One full Metal run: device -> queue -> library -> function ->
- * pipeline -> buffers -> encode -> commit -> wait -> readback
- * into dst (already created at the output dimensions/format).
+/* One full Metal run: cached device/pipeline (created once per
+ * process, see fc_metal_cached_pipeline_for()) -> per-run queue ->
+ * buffers -> encode -> commit -> wait -> readback into dst (already
+ * created at the output dimensions/format). msl_source is validated
+ * non-NULL for the caller's contract; the cache selects the
+ * canonical source by kernel_name.
  *
  * Every failure to obtain a device, queue, library, pipeline or
  * buffer maps to FC_ERR_UNSUPPORTED (or FC_ERR_OOM for the
  * staging allocation) so the dispatch layer falls back to CPU
- * instead of failing the operation. All retained (+1) objects
- * are released and the autorelease pool drained on every path;
- * see fc_metal_release(). dst is only written on FC_OK. */
+ * instead of failing the operation. The borrowed cached device/
+ * library/function/pipeline are deliberately NOT released here
+ * (process-lifetime intentional retains); every per-run retained
+ * (+1) object is released and the autorelease pool drained on
+ * every path; see fc_metal_release(). dst is only written on FC_OK. */
 static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
                                      const char *msl_source, const char *kernel_name,
                                      const void *params, size_t params_len)
 {
     fc_status_t status = FC_ERR_UNSUPPORTED;
     fc_objc_id_t pool = NULL;
-    fc_objc_id_t device = NULL;
+    fc_objc_id_t device = NULL;   /* borrowed from the cache (+1 there) */
     fc_objc_id_t queue = NULL;
-    fc_objc_id_t library = NULL;
-    fc_objc_id_t function = NULL;
-    fc_objc_id_t pipeline = NULL;
+    fc_objc_id_t pipeline = NULL; /* borrowed from the cache (+1 there) */
     fc_objc_id_t in_buffer = NULL;
     fc_objc_id_t out_buffer = NULL;
     fc_objc_id_t command_buffer = NULL; /* +0, pool-drained */
     fc_objc_id_t encoder = NULL;        /* +0, pool-drained */
-    fc_objc_id_t error = NULL;          /* +0, pool-drained */
     uint8_t *staging = NULL;
     uint64_t src_pixels = 0u;
     uint64_t dst_pixels = 0u;
@@ -651,24 +931,20 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
     }
 
     pool = fc_metal_pool_begin();
-    device = fc_metal_create_system_device();
+    /* One-time creation (device/library/pipeline) happens inside
+     * the cache init under its own pool; a NULL pipeline means no
+     * usable device or a failed compile/creation, already noted
+     * in fc_metal_last_error: fall back via UNSUPPORTED. */
+    pipeline = fc_metal_cached_pipeline_for(kernel_name);
+    if (pipeline == NULL) {
+        goto done;
+    }
+    device = fc_metal_cached_device; /* borrowed; set before pipeline */
     if (device == NULL) {
-        goto done; /* no Metal on this host: UNSUPPORTED above */
+        goto done; /* unreachable when pipeline succeeded */
     }
     queue = fc_metal_send_id0(device, "newCommandQueue");
     if (queue == NULL) {
-        goto done;
-    }
-    library = fc_metal_new_library(device, msl_source, &error);
-    if (library == NULL) {
-        goto done; /* MSL compile failed (error is pool-drained) */
-    }
-    function = fc_metal_new_function(library, kernel_name);
-    if (function == NULL) {
-        goto done;
-    }
-    pipeline = fc_metal_new_pipeline(device, function, &error);
-    if (pipeline == NULL) {
         goto done;
     }
     in_buffer = fc_metal_new_buffer_with_bytes(device, staging != NULL ? (const void *)staging
@@ -732,17 +1008,17 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
     status = FC_OK;
 
 done:
-    /* Release every retained (+1) object, then drain the pool to
-     * reclaim the autoreleased temporaries (command buffer,
-     * encoder, NSStrings, NSError). Order matters only in that
-     * the drain must come last. Leak-free on all paths above. */
+    /* Release every per-run retained (+1) object, then drain the
+     * pool to reclaim the autoreleased temporaries (command
+     * buffer, encoder). The cached device/library/function/
+     * pipeline are borrowed here and intentionally NOT released:
+     * their single +1 references live in the process-lifetime
+     * cache. Order matters only in that the drain must come last.
+     * Leak-free on all paths above (cache retains excepted, by
+     * design). */
     fc_metal_release(out_buffer);
     fc_metal_release(in_buffer);
-    fc_metal_release(pipeline);
-    fc_metal_release(function);
-    fc_metal_release(library);
     fc_metal_release(queue);
-    fc_metal_release(device);
     fc_metal_send_void0(pool, "drain");
     fc_mem_free(NULL, staging);
     return status;
@@ -764,10 +1040,11 @@ fc_status_t fc_gpu_metal_resize(const fc_image_t *src, uint32_t width, uint32_t 
     if (status != FC_OK) {
         return status;
     }
-    if (filter == FC_RESIZE_BICUBIC || filter == FC_RESIZE_LANCZOS) {
+    if (filter == FC_RESIZE_LANCZOS) {
         return FC_ERR_UNSUPPORTED; /* no Metal kernel: CPU fallback */
     }
-    if (filter != FC_RESIZE_NEAREST && filter != FC_RESIZE_BILINEAR) {
+    if (filter != FC_RESIZE_NEAREST && filter != FC_RESIZE_BILINEAR &&
+        filter != FC_RESIZE_BICUBIC) {
         return FC_ERR_INVALID_ARG;
     }
     status = fc_image_validate_dimensions(width, height);
@@ -780,17 +1057,21 @@ fc_status_t fc_gpu_metal_resize(const fc_image_t *src, uint32_t width, uint32_t 
     params.src_h = src->height;
     params.dst_w = width;
     params.dst_h = height;
-    params.mode = filter == FC_RESIZE_NEAREST ? 0u : 1u;
+    params.mode = filter == FC_RESIZE_NEAREST ? 0u : filter == FC_RESIZE_BILINEAR ? 1u : 2u;
 
-    if (params.mode == 1u) {
-        /* Guard the direct 2D tap loop (see FC_METAL_MAX_RESIZE_TAPS). */
+    if (params.mode != 0u) {
+        /* Guard the direct 2D tap loops (see the FC_METAL_MAX_*_TAPS
+         * defines): per-axis taps ~ (2*factor*support + 1), with
+         * factor 1 for bilinear and 2 for bicubic (radius 2*support). */
         double scale_x = (double)src->width / (double)width;
         double scale_y = (double)src->height / (double)height;
         double support_x = scale_x > 1.0 ? scale_x : 1.0;
         double support_y = scale_y > 1.0 ? scale_y : 1.0;
-        double taps = (2.0 * support_x + 1.0) * (2.0 * support_y + 1.0);
+        double factor = params.mode == 2u ? 2.0 : 1.0;
+        double limit = params.mode == 2u ? FC_METAL_MAX_BICUBIC_TAPS : FC_METAL_MAX_RESIZE_TAPS;
+        double taps = (2.0 * factor * support_x + 1.0) * (2.0 * factor * support_y + 1.0);
 
-        if (taps > FC_METAL_MAX_RESIZE_TAPS) {
+        if (taps > limit) {
             return FC_ERR_UNSUPPORTED;
         }
     }

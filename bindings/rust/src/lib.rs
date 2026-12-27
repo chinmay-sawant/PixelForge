@@ -35,6 +35,7 @@ impl fmt::Debug for Status {
             -8 => "FC_ERR_BOUNDS",
             -9 => "FC_ERR_NOT_FOUND",
             -10 => "FC_ERR_INTERNAL",
+            -11 => "FC_ERR_CANCELED",
             _ => return write!(f, "Status({})", self.0),
         };
         f.write_str(name)
@@ -61,6 +62,7 @@ pub const FC_ERR_OVERFLOW: Status = Status(-7);
 pub const FC_ERR_BOUNDS: Status = Status(-8);
 pub const FC_ERR_NOT_FOUND: Status = Status(-9);
 pub const FC_ERR_INTERNAL: Status = Status(-10);
+pub const FC_ERR_CANCELED: Status = Status(-11);
 
 pub type fc_status_t = c_int;
 
@@ -472,6 +474,31 @@ mod tests {
         assert_eq!(std::mem::size_of::<fc_image_t>(), 40);
         assert_eq!(std::mem::size_of::<fc_audio_buffer_t>(), 40);
         assert_eq!(std::mem::size_of::<fc_buffer_t>(), 24);
+    }
+
+    #[test]
+    fn canceled_status_synced_with_fc_error_h() {
+        // fc_error.h gained FC_ERR_CANCELED = -11 in wave 5; the binding
+        // constants and Debug names must not lag behind it.
+        assert_eq!(FC_ERR_CANCELED, Status(-11));
+        assert_eq!(format!("{:?}", FC_ERR_CANCELED), "FC_ERR_CANCELED");
+    }
+
+    #[test]
+    fn empty_decode_is_error_not_ub() {
+        assert!(Image::decode_png(b"").is_err());
+        assert!(Image::decode_jpeg(b"").is_err());
+        assert!(AudioBuffer::decode_wav(b"").is_err());
+    }
+
+    #[test]
+    fn wav_zero_frames_roundtrip() {
+        let buf = AudioBuffer::create(8000, 1, FC_AUDIO_FMT_S16, 0).unwrap();
+        assert_eq!(buf.frames(), 0);
+        let encoded = buf.encode_wav().unwrap();
+        assert!(!encoded.is_empty());
+        let decoded = AudioBuffer::decode_wav(&encoded).unwrap();
+        assert_eq!(decoded.frames(), 0);
     }
 
     #[test]

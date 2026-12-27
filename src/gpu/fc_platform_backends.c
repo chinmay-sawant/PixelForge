@@ -72,7 +72,8 @@ static int fc_platform_has_symbol(const char *library, const char *symbol_name)
     }
     /* memcpy avoids the pedantic object-to-function pointer conversion. */
     raw_symbol = dlsym(handle, symbol_name);
-    (void)memcpy(&symbol, &raw_symbol, sizeof(symbol));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    (void)memcpy((void *)&symbol, (const void *)&raw_symbol, sizeof(symbol));
     (void)dlclose(handle);
     return symbol != NULL;
 }

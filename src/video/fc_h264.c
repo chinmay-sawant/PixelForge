@@ -1,5 +1,6 @@
 #include "framecore/fc_h264.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "framecore/fc_alloc.h"
@@ -890,6 +891,15 @@ static fc_status_t fc_h264_parse_sps(const uint8_t *rbsp, size_t len,
         }
         st = fc_br_ue(&br, &cbm);
         if (st != FC_OK) {
+            goto fail;
+        }
+        /* Each crop operand is in units of 2 luma samples per axis; reject
+           operands that cannot fit the coded picture before the multiply
+           can wrap in uint32 (wrong-picture guard, see OVERFLOW_AUDIT H2). */
+        if (cl > (uint32_t)sps->mb_width * 8u || cr > (uint32_t)sps->mb_width * 8u ||
+            ct > (uint32_t)sps->mb_height_map * 8u ||
+            cbm > (uint32_t)sps->mb_height_map * 8u) {
+            st = FC_ERR_INVALID_FORMAT;
             goto fail;
         }
         sps->crop_left = cl * 2u;
@@ -2326,6 +2336,10 @@ typedef struct {
     int cur_qp;
     uint16_t *mb_cbp_packed;   /* per MB: cbp | DC coded flags (bits 6,7,8) */
     uint8_t *mb_chroma_pred;   /* per MB: raw intra_chroma_pred_mode */
+    uint8_t *mb_qp;            /* per MB: QPY for deblocking (0 for I_PCM) */
+    int db_idc;                /* current slice deblocking_filter idc */
+    int db_alpha_off;          /* current slice alpha_c0 offset */
+    int db_beta_off;           /* current slice beta offset */
     int last_qp_delta_nonzero; /* CABAC mb_qp_delta context state */
     fc_cabac_t cabac;
 } fc_dec_ctx_t;
@@ -3143,6 +3157,7 @@ static fc_status_t fc_h264_decode_mb(fc_dec_ctx_t *ctx, fc_br_t *br,
                      (size_t)(mb_x * 2 + bx)] = 16u;
             }
         }
+        ctx->mb_qp[(size_t)mb_addr] = 0u; /* I_PCM: QpY is 0 for deblocking */
         return FC_OK;
     }
 
@@ -3793,7 +3808,342 @@ static fc_status_t fc_h264_decode_mb(fc_dec_ctx_t *ctx, fc_br_t *br,
         if (is_cabac && ctx->cabac.error != 0) {
             return FC_ERR_TRUNCATED;
         }
+        ctx->mb_qp[(size_t)mb_addr] = (uint8_t)qp_y;
         return FC_OK;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* deblocking filter (spec 8.7, intra slices only)                    */
+/*                                                                    */
+/* All MBs are intra here, so boundary strengths are: bS=4 (strong   */
+/* filter, 8.7.2.4) for macroblock edges, bS=3 (normal filter,       */
+/* 8.7.2.3) for internal edges; chroma inherits the luma bS of the    */
+/* corresponding edge. Tables 8-16 (alpha/beta) and the bS=3 row of  */
+/* Table 8-17 (tC0). Applied per macroblock in raster order after    */
+/* the whole picture is reconstructed (spec 8.7): luma vertical,     */
+/* luma horizontal, then chroma vertical/horizontal, in place.       */
+/* ------------------------------------------------------------------ */
+
+static const uint8_t fc_h264_alpha_tab[52] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22,
+    25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90,
+    101, 113, 127, 144, 162, 182, 203, 226, 255, 255
+};
+
+static const uint8_t fc_h264_beta_tab[52] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15,
+    15, 16, 16, 17, 17, 18, 18
+};
+
+/* Table 8-17 t'C0 row for bS=3, indexed by indexA */
+
+static const uint8_t fc_h264_tc0_bs3_tab[52] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3,
+    4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18,
+    20, 23, 25
+};
+
+static int fc_h264_clip3_db(int lo, int hi, int v)
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+static int fc_h264_db_index(int qp_av, int offset)
+{
+    return fc_h264_clip3_db(0, 51, qp_av + offset);
+}
+
+/* pix points at q0; samples across the edge are at pix[-k*xs] / pix[k*xs]. */
+
+static void fc_h264_deblock_luma_normal(uint8_t *pix, int xs, int alpha,
+                                        int beta, int tc0)
+{
+    int p2 = pix[-3 * xs], p1 = pix[-2 * xs], p0 = pix[-1 * xs];
+    int q0 = pix[0], q1 = pix[xs], q2 = pix[2 * xs];
+    int tc = tc0;
+    int delta;
+
+    if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta ||
+        abs(q1 - q0) >= beta) {
+        return;
+    }
+    if (abs(p2 - p0) < beta) {
+        if (tc0 != 0) {
+            pix[-2 * xs] = (uint8_t)fc_h264_clip8(
+                p1 + fc_h264_clip3_db(-tc0, tc0,
+                    (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1));
+        }
+        tc++;
+    }
+    if (abs(q2 - q0) < beta) {
+        if (tc0 != 0) {
+            pix[xs] = (uint8_t)fc_h264_clip8(
+                q1 + fc_h264_clip3_db(-tc0, tc0,
+                    (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1));
+        }
+        tc++;
+    }
+    delta = fc_h264_clip3_db(-tc, tc, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
+    pix[-xs] = (uint8_t)fc_h264_clip8(p0 + delta);
+    pix[0] = (uint8_t)fc_h264_clip8(q0 - delta);
+}
+
+static void fc_h264_deblock_luma_strong(uint8_t *pix, int xs, int alpha,
+                                        int beta)
+{
+    int p2 = pix[-3 * xs], p1 = pix[-2 * xs], p0 = pix[-1 * xs];
+    int q0 = pix[0], q1 = pix[xs], q2 = pix[2 * xs];
+
+    if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta ||
+        abs(q1 - q0) >= beta) {
+        return;
+    }
+    if (abs(p0 - q0) < ((alpha >> 2) + 2)) {
+        if (abs(p2 - p0) < beta) {
+            int p3 = pix[-4 * xs];
+            pix[-1 * xs] = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+            pix[-2 * xs] = (uint8_t)((p2 + p1 + p0 + q0 + 2) >> 2);
+            pix[-3 * xs] = (uint8_t)((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+        } else {
+            pix[-1 * xs] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
+        }
+        if (abs(q2 - q0) < beta) {
+            int q3 = pix[3 * xs];
+            pix[0] = (uint8_t)((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+            pix[xs] = (uint8_t)((p0 + q0 + q1 + q2 + 2) >> 2);
+            pix[2 * xs] = (uint8_t)((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
+        } else {
+            pix[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
+        }
+    } else {
+        pix[-1 * xs] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
+        pix[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
+    }
+}
+
+/* chromaStyleFilteringFlag == 1 for 4:2:0: tc already includes the +1 */
+static void fc_h264_deblock_chroma_normal(uint8_t *pix, int xs, int alpha,
+                                          int beta, int tc)
+{
+    int p1 = pix[-2 * xs], p0 = pix[-1 * xs];
+    int q0 = pix[0], q1 = pix[xs];
+    int delta;
+
+    if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta ||
+        abs(q1 - q0) >= beta) {
+        return;
+    }
+    delta = fc_h264_clip3_db(-tc, tc, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
+    pix[-xs] = (uint8_t)fc_h264_clip8(p0 + delta);
+    pix[0] = (uint8_t)fc_h264_clip8(q0 - delta);
+}
+
+static void fc_h264_deblock_chroma_strong(uint8_t *pix, int xs, int alpha,
+                                          int beta)
+{
+    int p1 = pix[-2 * xs], p0 = pix[-1 * xs];
+    int q0 = pix[0], q1 = pix[xs];
+
+    if (abs(p0 - q0) >= alpha || abs(p1 - p0) >= beta ||
+        abs(q1 - q0) >= beta) {
+        return;
+    }
+    pix[-xs] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
+    pix[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
+}
+
+/* Filters one MB's edges in place. Vertical edges (left boundary then
+ * internal) before horizontal edges (top boundary then internal), for
+ * luma first and then each chroma component (spec 8.7). The left/top
+ * boundary edges lie between the current MB (q side) and the already
+ * reconstructed (and already filtered) neighbour above/left (p side);
+ * with idc==2 they are skipped when the neighbour is in another slice. */
+static void fc_h264_deblock_mb(fc_dec_ctx_t *ctx, int mb_x, int mb_y)
+{
+    int mb_addr = mb_y * (int)ctx->mb_w + mb_x;
+    int qp_cur = (int)ctx->mb_qp[(size_t)mb_addr];
+    int x0 = mb_x * 16;
+    int y0 = mb_y * 16;
+    int stride = (int)ctx->coded_w;
+    int cw = stride / 2;
+    int cx0 = mb_x * 8;
+    int cy0 = mb_y * 8;
+    int e, k, comp;
+
+    if (ctx->db_idc == 1) {
+        return;
+    }
+
+    /* ---- luma vertical edges ---- */
+    if (mb_x > 0 &&
+        !(ctx->db_idc == 2 &&
+          ctx->mb_slice[(size_t)mb_y * ctx->mb_w + (size_t)(mb_x - 1)] !=
+              ctx->slice_idx)) {
+        int qp_av = ((int)ctx->mb_qp[(size_t)mb_y * ctx->mb_w +
+                                     (size_t)(mb_x - 1)] +
+                     qp_cur + 1) >> 1;
+        int ia = fc_h264_db_index(qp_av, ctx->db_alpha_off);
+        int ib = fc_h264_db_index(qp_av, ctx->db_beta_off);
+        int alpha = fc_h264_alpha_tab[ia];
+        int beta = fc_h264_beta_tab[ib];
+        if (alpha != 0 && beta != 0) {
+            for (k = 0; k < 16; k++) {
+                fc_h264_deblock_luma_strong(
+                    ctx->plane_y + (size_t)(y0 + k) * (size_t)stride +
+                        (size_t)x0,
+                    1, alpha, beta);
+            }
+        }
+    }
+    {
+        int ia = fc_h264_db_index(qp_cur, ctx->db_alpha_off);
+        int ib = fc_h264_db_index(qp_cur, ctx->db_beta_off);
+        int alpha = fc_h264_alpha_tab[ia];
+        int beta = fc_h264_beta_tab[ib];
+        int tc0 = fc_h264_tc0_bs3_tab[ia];
+        if (alpha != 0 && beta != 0) {
+            for (e = 4; e <= 12; e += 4) {
+                for (k = 0; k < 16; k++) {
+                    fc_h264_deblock_luma_normal(
+                        ctx->plane_y + (size_t)(y0 + k) * (size_t)stride +
+                            (size_t)(x0 + e),
+                        1, alpha, beta, tc0);
+                }
+            }
+        }
+    }
+
+    /* ---- luma horizontal edges ---- */
+    if (mb_y > 0 &&
+        !(ctx->db_idc == 2 &&
+          ctx->mb_slice[(size_t)(mb_y - 1) * ctx->mb_w + (size_t)mb_x] !=
+              ctx->slice_idx)) {
+        int qp_av = ((int)ctx->mb_qp[(size_t)(mb_y - 1) * ctx->mb_w +
+                                     (size_t)mb_x] +
+                     qp_cur + 1) >> 1;
+        int ia = fc_h264_db_index(qp_av, ctx->db_alpha_off);
+        int ib = fc_h264_db_index(qp_av, ctx->db_beta_off);
+        int alpha = fc_h264_alpha_tab[ia];
+        int beta = fc_h264_beta_tab[ib];
+        if (alpha != 0 && beta != 0) {
+            for (k = 0; k < 16; k++) {
+                fc_h264_deblock_luma_strong(
+                    ctx->plane_y + (size_t)y0 * (size_t)stride +
+                        (size_t)(x0 + k),
+                    stride, alpha, beta);
+            }
+        }
+    }
+    {
+        int ia = fc_h264_db_index(qp_cur, ctx->db_alpha_off);
+        int ib = fc_h264_db_index(qp_cur, ctx->db_beta_off);
+        int alpha = fc_h264_alpha_tab[ia];
+        int beta = fc_h264_beta_tab[ib];
+        int tc0 = fc_h264_tc0_bs3_tab[ia];
+        if (alpha != 0 && beta != 0) {
+            for (e = 4; e <= 12; e += 4) {
+                for (k = 0; k < 16; k++) {
+                    fc_h264_deblock_luma_normal(
+                        ctx->plane_y + (size_t)(y0 + e) * (size_t)stride +
+                            (size_t)(x0 + k),
+                        stride, alpha, beta, tc0);
+                }
+            }
+        }
+    }
+
+    /* ---- chroma edges (bS mirrors luma: 4 boundary, 3 centre) ---- */
+    for (comp = 0; comp < 2; comp++) {
+        uint8_t *plane = comp == 0 ? ctx->plane_cb : ctx->plane_cr;
+        int off = ctx->pps->chroma_qp_index_offset[comp];
+        int qp_cur_c = fc_h264_chroma_qp(qp_cur, off);
+
+        /* vertical: left boundary (strong), centre x=4 (normal) */
+        if (mb_x > 0 &&
+            !(ctx->db_idc == 2 &&
+              ctx->mb_slice[(size_t)mb_y * ctx->mb_w + (size_t)(mb_x - 1)] !=
+                  ctx->slice_idx)) {
+            int qp_p_c = fc_h264_chroma_qp(
+                (int)ctx->mb_qp[(size_t)mb_y * ctx->mb_w +
+                                (size_t)(mb_x - 1)],
+                off);
+            int qp_av = (qp_p_c + qp_cur_c + 1) >> 1;
+            int ia = fc_h264_db_index(qp_av, ctx->db_alpha_off);
+            int ib = fc_h264_db_index(qp_av, ctx->db_beta_off);
+            int alpha = fc_h264_alpha_tab[ia];
+            int beta = fc_h264_beta_tab[ib];
+            if (alpha != 0 && beta != 0) {
+                for (k = 0; k < 8; k++) {
+                    fc_h264_deblock_chroma_strong(
+                        plane + (size_t)(cy0 + k) * (size_t)cw + (size_t)cx0,
+                        1, alpha, beta);
+                }
+            }
+        }
+        {
+            int ia = fc_h264_db_index(qp_cur_c, ctx->db_alpha_off);
+            int ib = fc_h264_db_index(qp_cur_c, ctx->db_beta_off);
+            int alpha = fc_h264_alpha_tab[ia];
+            int beta = fc_h264_beta_tab[ib];
+            int tc = (int)fc_h264_tc0_bs3_tab[ia] + 1;
+            if (alpha != 0 && beta != 0) {
+                for (k = 0; k < 8; k++) {
+                    fc_h264_deblock_chroma_normal(
+                        plane + (size_t)(cy0 + k) * (size_t)cw +
+                            (size_t)(cx0 + 4),
+                        1, alpha, beta, tc);
+                }
+            }
+        }
+
+        /* horizontal: top boundary (strong), centre y=4 (normal) */
+        if (mb_y > 0 &&
+            !(ctx->db_idc == 2 &&
+              ctx->mb_slice[(size_t)(mb_y - 1) * ctx->mb_w + (size_t)mb_x] !=
+                  ctx->slice_idx)) {
+            int qp_p_c = fc_h264_chroma_qp(
+                (int)ctx->mb_qp[(size_t)(mb_y - 1) * ctx->mb_w +
+                                (size_t)mb_x],
+                off);
+            int qp_av = (qp_p_c + qp_cur_c + 1) >> 1;
+            int ia = fc_h264_db_index(qp_av, ctx->db_alpha_off);
+            int ib = fc_h264_db_index(qp_av, ctx->db_beta_off);
+            int alpha = fc_h264_alpha_tab[ia];
+            int beta = fc_h264_beta_tab[ib];
+            if (alpha != 0 && beta != 0) {
+                for (k = 0; k < 8; k++) {
+                    fc_h264_deblock_chroma_strong(
+                        plane + (size_t)cy0 * (size_t)cw + (size_t)(cx0 + k),
+                        cw, alpha, beta);
+                }
+            }
+        }
+        {
+            int ia = fc_h264_db_index(qp_cur_c, ctx->db_alpha_off);
+            int ib = fc_h264_db_index(qp_cur_c, ctx->db_beta_off);
+            int alpha = fc_h264_alpha_tab[ia];
+            int beta = fc_h264_beta_tab[ib];
+            int tc = (int)fc_h264_tc0_bs3_tab[ia] + 1;
+            if (alpha != 0 && beta != 0) {
+                for (k = 0; k < 8; k++) {
+                    fc_h264_deblock_chroma_normal(
+                        plane + (size_t)(cy0 + 4) * (size_t)cw +
+                            (size_t)(cx0 + k),
+                        cw, alpha, beta, tc);
+                }
+            }
+        }
     }
 }
 
@@ -4015,13 +4365,8 @@ static fc_status_t fc_h264_parse_slice_header(const fc_nal_t *nal,
          * disable_deblocking_filter_idc == 0 (filtering enabled) */
         hdr->deblocking_idc = 0;
     }
-    if (hdr->deblocking_idc != 1) {
-        /* Deblocking-filter-enabled pictures are not implemented yet
-         * (alpha/beta offsets above are parsed and retained for that
-         * follow-up); only disable_deblocking_filter_idc == 1 decodes. */
-        return FC_ERR_UNSUPPORTED;
-    }
-
+    /* idc 0 (filter all), 1 (disabled) and 2 (no slice-boundary edges)
+     * all decode; the filter itself runs per MB in fc_h264_deblock_mb. */
     hdr->br = br;
     return FC_OK;
 }
@@ -4224,6 +4569,18 @@ fc_status_t fc_h264_decode_frame(const uint8_t *data, size_t len,
     ctx.mb_h = (uint32_t)sps->mb_height_map;
     ctx.slice_idx = -1;
 
+    /* Reject coded planes absurdly larger than the displayed picture
+       (a tiny SPS crop can otherwise force multi-gigabyte plane
+       allocations): coded pixels must be within 4x the cropped size
+       plus slack for macroblock padding. */
+    {
+        uint64_t coded_px = (uint64_t)ctx.coded_w * (uint64_t)ctx.coded_h;
+        uint64_t cropped_px = (uint64_t)sps->width * (uint64_t)sps->height;
+        if (coded_px > cropped_px * 4u + 4194304u) {
+            st = FC_ERR_INVALID_FORMAT;
+            goto done;
+        }
+    }
     {
         size_t y_count = 0;
         size_t c_count = 0;
@@ -4252,11 +4609,13 @@ fc_status_t fc_h264_decode_frame(const uint8_t *data, size_t len,
         ctx.mb_slice = (int16_t *)fc_mem_calloc(NULL, mb_count, sizeof(int16_t));
         ctx.mb_cbp_packed = (uint16_t *)fc_mem_calloc(NULL, mb_count, sizeof(uint16_t));
         ctx.mb_chroma_pred = (uint8_t *)fc_mem_calloc(NULL, mb_count, 1u);
+        ctx.mb_qp = (uint8_t *)fc_mem_calloc(NULL, mb_count, 1u);
     }
     if (ctx.plane_y == NULL || ctx.plane_cb == NULL || ctx.plane_cr == NULL ||
         ctx.nnz_luma == NULL || ctx.nnz_cb == NULL || ctx.nnz_cr == NULL ||
         ctx.mode4 == NULL || ctx.mb_kind == NULL || ctx.mb_slice == NULL ||
-        ctx.mb_cbp_packed == NULL || ctx.mb_chroma_pred == NULL) {
+        ctx.mb_cbp_packed == NULL || ctx.mb_chroma_pred == NULL ||
+        ctx.mb_qp == NULL) {
         st = FC_ERR_OOM;
         goto done;
     }
@@ -4287,6 +4646,9 @@ fc_status_t fc_h264_decode_frame(const uint8_t *data, size_t len,
         ctx.sps = slices[i].sps;
         ctx.slice_idx = (int)i;
         ctx.cur_qp = slices[i].qp;
+        ctx.db_idc = slices[i].deblocking_idc;
+        ctx.db_alpha_off = slices[i].deblock_alpha;
+        ctx.db_beta_off = slices[i].deblock_beta;
         if (slices[i].pps->entropy_coding_mode != 0) {
             ctx.last_qp_delta_nonzero = 0;
             ctx.cabac.error = 0;
@@ -4326,6 +4688,29 @@ fc_status_t fc_h264_decode_frame(const uint8_t *data, size_t len,
     }
     if (st != FC_OK) {
         goto done;
+    }
+
+    /* Deblocking runs after the whole picture is reconstructed (spec
+     * 8.7), in macroblock raster order, so intra prediction above used
+     * unfiltered samples. Filter offsets are those of the slice that
+     * contains the q-side (current) macroblock. */
+    {
+        size_t total_mb = (size_t)ctx.mb_w * ctx.mb_h;
+        size_t addr;
+        for (addr = 0u; addr < total_mb; addr++) {
+            int si = (int)ctx.mb_slice[addr];
+            if (si < 0 || (size_t)si >= slice_count) {
+                st = FC_ERR_INVALID_FORMAT;
+                goto done;
+            }
+            ctx.slice_idx = si;
+            ctx.pps = slices[si].pps;
+            ctx.db_idc = slices[si].deblocking_idc;
+            ctx.db_alpha_off = slices[si].deblock_alpha;
+            ctx.db_beta_off = slices[si].deblock_beta;
+            fc_h264_deblock_mb(&ctx, (int)(addr % ctx.mb_w),
+                               (int)(addr / ctx.mb_w));
+        }
     }
 
     st = fc_image_create(sps->width, sps->height, FC_PIXFMT_RGB24, &image);
@@ -4376,6 +4761,7 @@ done:
     fc_mem_free(NULL, ctx.mb_slice);
     fc_mem_free(NULL, ctx.mb_cbp_packed);
     fc_mem_free(NULL, ctx.mb_chroma_pred);
+    fc_mem_free(NULL, ctx.mb_qp);
     fc_h264_free_slices(slices, slice_count);
     fc_param_sets_free(&sets);
     fc_nal_list_free(&list);

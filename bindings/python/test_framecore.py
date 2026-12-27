@@ -157,6 +157,50 @@ def test_decode_png_garbage():
     raise AssertionError("from_png(b'garbage!!') should raise FrameCoreError")
 
 
+def test_canceled_status_and_close_guards():
+    # fc_error.h gained FC_ERR_CANCELED = -11 in wave 5; constants must sync.
+    assert fc.FC_ERR_CANCELED == -11
+    assert fc.CANCELED == -11
+    assert fc.FrameCoreError(fc.FC_ERR_CANCELED).status == -11
+
+    # Empty decodes raise FrameCoreError (status from C), never crash.
+    for decode in (fc.Image.from_png, fc.Image.from_jpeg, fc.AudioBuffer.from_wav):
+        try:
+            decode(b"")
+        except fc.FrameCoreError:
+            pass
+        else:
+            raise AssertionError("%r should raise on empty input" % (decode,))
+
+    # close() is idempotent; use-after-close raises RuntimeError.
+    img = fc.Image(2, 2, fc.RGBA32)
+    img.close()
+    img.close()
+    for call in (lambda: img.width, lambda: img.get_pixel(0, 0),
+                 lambda: img.set_pixel(0, 0, (1, 2, 3, 4)),
+                 lambda: img.to_png_bytes(), lambda: img.clone()):
+        try:
+            call()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("use after close should raise RuntimeError")
+
+    audio = fc.AudioBuffer(8000, 1, fc.S16, 0)
+    wav = audio.to_wav_bytes()
+    decoded = fc.AudioBuffer.from_wav(wav)
+    assert decoded.frames == 0
+    decoded.close()
+    audio.close()
+    audio.close()
+    try:
+        audio.get_sample(0, 0)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("use after close should raise RuntimeError")
+
+
 TESTS = [
     test_create_set_get_pixel,
     test_fill,
@@ -166,6 +210,7 @@ TESTS = [
     test_jpeg_roundtrip,
     test_audio_and_wav_roundtrip,
     test_decode_png_garbage,
+    test_canceled_status_and_close_guards,
 ]
 
 

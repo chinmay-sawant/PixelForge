@@ -1,10 +1,13 @@
 #include "framecore/fc_accel.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "fc_accel_internal.h"
 #include "framecore/fc_device.h"
+#include "framecore/fc_error.h"
 #include "framecore/fc_filter.h"
+#include "framecore/fc_image.h"
 #include "framecore/fc_transform.h"
 
 /*

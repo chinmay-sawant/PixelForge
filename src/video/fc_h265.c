@@ -575,9 +575,6 @@ static fc_status_t fc_h265_parse_sps(const uint8_t *nal, size_t len,
         width = pic_width - (uint32_t)crop_x;
         height = pic_height - (uint32_t)crop_y;
     }
-    if (width == 0 || height == 0) {
-        return FC_ERR_INVALID_FORMAT;
-    }
     out->width = width;
     out->height = height;
     return FC_OK;

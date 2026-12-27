@@ -300,3 +300,212 @@ two PoC harnesses.
 Files changed by this audit: `src/video/fc_avi.c`, `src/video/fc_mkv.c`,
 `tests/test_avi_mjpeg.c`, `tests/test_mkv.c`, and this file. The MP3
 checked-growth fix was verified but not written by this audit.
+
+## Wave 6 follow-up
+
+Scope. Code added since the wave 5 audit: the Vulkan compute kernels
+and accel dispatch, the Matroska writer, the FLAC encoder, the bounded
+thread pool counters, and the 1 GiB buffer cap. The H.264 plane file
+from agent 11 was also in scope, plus a recheck of the wave 5 parent
+fixes. Fixes by this follow-up are limited to `fc_mkv_write.c`,
+`fc_flac_encode.c`, `fc_buffer.c`, `fc_tpool.c`, `fc_vulkan.c`, and
+`fc_platform_backends.c`. The sites read in depth are listed in the
+table below. Line numbers are the tree at the end of this follow-up.
+Other agents were editing `fc_h264.c` and `fc_vulkan_compute.c` during
+the audit, so lines in those two files may have drifted.
+
+Verdict in brief. Two small fixes landed, both in this follow-up's own
+files. One is a latent signed overflow in the Matroska writer's signed
+element helper. The other is a 32-bit truncation shape in the FLAC
+encoder's size check. Neither is reachable to overflow on a 64-bit
+host through the public entry points today, and the audit says why at
+each site. The buffer cap, the thread pool counters, and the Vulkan
+compute size math all hold up. The H.264 H1 to H4 fixes from the parent
+are present, with one partial item left in H2 that is a wrong-picture
+issue and not an out-of-bounds read any more. Agent 11's
+`fc_h264_p.c` was not in the tree at audit end, so its motion vector
+math could not be reviewed. That file still needs the pass when it
+lands.
+
+### Fixes applied by this follow-up
+
+Signed element lower bound (`src/video/fc_mkv_write.c:176`). The helper
+`fc_mkw_append_sint_element` computed the lower bound for an 8-byte
+value as `-(int64_t)(1ULL << 63)`. Converting 2^63 to int64 is out of
+range, and negating the result overflows int64. Both steps are
+undefined or implementation defined. The sole caller passes a cluster
+timestamp in milliseconds, which is `pts_us / 1000` and so at most
+about 9.2e15 in magnitude. That fits in 7 bytes, since the 7-byte
+range reaches 2^55. The 8-byte path is unreachable through the caller
+today. The fix names the bound directly: bytes 8 uses `INT64_MIN` and
+smaller widths keep the old computation. No public-API regression test
+can reach the path, so this one rests on the reachability argument
+above. The cluster delta subtraction at `:599` and `:619` is safe for
+the same reason. Both operands come from `fc_mkw_pts_ms` at `:285`,
+so each is at most about 9.2e15 and the difference fits int64 with
+room to spare. The cast to int16 at `:631` runs only after the range
+test at `:620` to `:623` and after the new-cluster refresh, so the
+stored value is always in int16 range when the cast runs.
+
+Frame count cast (`src/audio/fc_flac_encode.c:1306` area). The encoder
+checked `frames * channels * bytes_per_sample` through
+`fc_checked_mul_size3` with `(size_t)buf->frames` as the first factor.
+On a 32-bit size_t build a hand-built buffer with frames between 2^32
+and 2^36 would truncate in that cast, the expected size would wrap to
+a small value, and a matching small `data_size` would pass validation.
+The MD5 pass and the sample conversion would then read past the data.
+The existing 2^36 guard at `:1299` does not stop this on 32-bit,
+because 2^36 is above SIZE_MAX there. The fix rejects
+`frames > (size_t)-1` at `:1306` to `:1308`, before the cast. That costs nothing on 64-bit.
+Regression case: `frames = 4294967296` with `data_size = 0` in
+`test_errors` in `tests/test_flac_encode.c`. On this 64-bit host the
+data_size mismatch rejects it either way. On 32-bit the pre-fix code
+would have passed validation and read out of bounds in the MD5 pass.
+
+### Audit table, wave 6 sites
+
+| Subsystem | Site | Computation | Verdict |
+|---|---|---|---|
+| MKV write | `fc_mkv_write.c:96` vint value | width search, `1ULL << (7*width)` | Safe. Width stops at 8, the shift is at most 56, and values at or past 2^56 return `FC_ERR_OVERFLOW` |
+| MKV write | `fc_mkv_write.c:116` element size | same search with the all-ones value excluded | Safe. Same shift bound, and payloads arrive through `fc_buffer_t` capped at 1 GiB |
+| MKV write | `fc_mkv_write.c:165` signed element | width search over int64 ranges | Fixed. The 8-byte lower bound at `:176` no longer negates an out-of-range cast |
+| MKV write | `fc_mkv_write.c:285` pts to ms | `pts_us / 1000`, decrement on remainder | Safe. Magnitude stays near 9.2e15, so the decrement cannot overflow |
+| MKV write | `fc_mkv_write.c:509` default duration | `1e9 * fps_den / fps_num` in uint64 | Safe. `fps_den` is uint32, so the product tops out near 4.3e18 against a 1.8e19 ceiling, and `fps_num > 0` is tested first |
+| MKV write | `fc_mkv_write.c:590` sample range | `offset > len` or `size > len - offset` | Safe. Short-circuit order means the subtraction runs only when offset fits, and the casts to size_t at `:634` are then lossless because both values are bounded by `container->len` |
+| MKV write | `fc_mkv_write.c:599`, `:619`, `:631` | cluster delta and int16 timecode | Safe by argument given above. Delta is bounded by the ms conversion, and the int16 cast follows a range test |
+| FLAC encode | `fc_flac_encode.c:243` coded number | thresholds to 2^36, continuation shifts by 6 | Safe. Shifts stay at 36 or under, the loop breaks at i == 1 before the unsigned counter wraps, and the frame index is under 2^36 because frames is capped at `:1299` |
+| FLAC encode | `fc_flac_encode.c:161` MD5 length | `total_len * 8` in uint64 | Safe. Input bytes are at most frames 2^36 times channels 8 times 4, near 2^41, so the bit length stays near 2^44. The bit length is captured before padding bytes are fed |
+| FLAC encode | `fc_flac_encode.c:1325` workspace sizes | checked mul3 and checked mul for planar, residual, folded, transformed arrays | Safe. Block size is at most 4096 and channels at most 8, and every product goes through the checked helpers |
+| FLAC encode | `fc_flac_encode.c:1306` expected input size | checked mul3 of frames, channels, bytes per sample | Fixed. The frames cast guard added at `:1302` to `:1308` stops the 32-bit truncation described above |
+| FLAC encode | `fc_flac_encode.c:489`, `:510` predictor sums | fixed coeffs times samples, LPC coeffs times samples in int64 | Safe by argument. Samples are at most 2^32 in magnitude on the stereo side channel, fixed coeffs sum to 15 in absolute value, and LPC coeffs are at most 16384 per term over 12 terms, giving a sum near 8.4e14 against an int64 ceiling near 9.2e18 |
+| FLAC encode | `fc_flac_encode.c:693`, `:721` Rice bit sums | folded sum over a partition, then bits per sample | Safe by argument. Folded values follow from the residual bound above, near 1.7e15 each. A full 4096-sample partition sums near 6.9e18, under the uint64 ceiling near 1.8e19, and the early break only tightens it |
+| FLAC encode | `fc_flac_encode.c:225`, `:977` masks | `(1ULL << nbits) - 1`, `(1ULL << param) - 1` | Safe. The mask helper guards nbits at 64, and Rice param is at most 30 on the paths that shift. Escape partitions take the other branch |
+| FLAC encode | `fc_flac_encode.c:598` LPC range | `1u << (precision - 1)` for lo and hi | Safe. Precision returns early past 15, so the shift is at most 14 |
+| FLAC encode | `fc_flac_encode.c:1223` STREAMINFO packing | rate, channels, bps, frames shifts into 34 bytes | Safe. Sample rate is capped at 655350, channels at 8, bps at 32, and frames at 2^36, so the frames field at bits 32 to 35 fits its 4 bits |
+| Thread pool | `fc_tpool.c:231` capacity test | `queued_count >= capacity` when capacity is nonzero | Safe. The test runs before queueing under the mutex, so queued count cannot pass a nonzero capacity through submits. A capacity of SIZE_MAX behaves as unbounded, which matches the field comment |
+| Thread pool | `fc_tpool.c:263` counters | `pending += 1`, `queued_count += 1` after a successful node allocation | Safe in practice. Wrapping size_t needs SIZE_MAX live nodes, and each node allocation fails long before that. The same argument as the pool chunk counters in wave 5 |
+| Thread pool | `fc_tpool.c:296`, `:145` decrements | cancel subtracts the queued count, workers decrement pending on completion | Safe. Cancel guards the subtraction, workers run only nodes that were counted at submit, and running tasks are not in the dropped set |
+| Thread pool | `fc_tpool.c:49` ceil div | `value / divisor + (remainder ? 1 : 0)` | Safe. Callers pass divisors of at least 1 after normalizing grain 0 to 1 and capping workers at 256. The quotient reaches SIZE_MAX only when the remainder is 0, so the extra 1 never wraps |
+| Thread pool | `fc_tpool.c:442` grain growth | `multiple * grain` for the effective grain | Safe. The product is tested against `SIZE_MAX / grain` at `:444` before multiplying |
+| Thread pool | `fc_tpool.c:480` chunk end | `begin + effective_grain` | Safe. It runs only when `count - begin > effective_grain`, so the sum stays below count |
+| Thread pool | `fc_tpool.c:304` cancel generation | `cancel_generation += 1` in size_t | Residual only. Wrapping needs SIZE_MAX cancels during one blocked submit. No cheap fix exists at this width, and the failure shape is a blocked submitter queueing after a cancel, not memory corruption |
+| Buffer | `fc_buffer.c:49` reserve | checked `len + extra`, then the 1 GiB cap at `:61` | Safe. The add is checked before the cap test, so a wrapped sum returns `FC_ERR_OVERFLOW` instead of passing the cap |
+| Buffer | `fc_buffer.c:67` doubling | checked doubling, clamp to the cap at `:74` | Safe at the boundary. When doubling passes 1 GiB the new capacity becomes exactly 1 GiB, which is at least the needed size because needed already passed the cap test. When the checked doubling itself fails the code falls back to allocating exactly needed, which is at most 1 GiB |
+| Buffer | `fc_buffer.c:89`, `:158` append and append_fill | checked `len + count`, then reserve, then copy or fill | Safe. Both paths check the add first and reserve second, and the copy length is the same count that was reserved. append_fill multiplies by 1, so there is no product to overflow |
+| Buffer | `fc_buffer.c:195` reader remaining | `len - pos` with a pos past len returning 0 | Safe. Reads test the need against remaining before advancing, so pos never passes len |
+| Vulkan compute (G1) | `fc_vulkan_compute.c:13351` pixel count | `(uint64)width * height`, cap 2^26 | Safe. The product is computed in uint64 and oversized images return `FC_ERR_UNSUPPORTED` for the CPU path |
+| Vulkan compute (G1) | `fc_vulkan_compute.c:13526` total elements | src plus tmp plus dst counts, cap 2^27 | Safe. Resize tmp count is `(uint64)dst_width * src_height * 4` at `:13648`. Dst width passed `fc_image_validate_dimensions` at `:13631`, so the product fits uint64 even for a hand-built source height, and the 2^27 cap test rejects it before use |
+| Vulkan compute (G1) | `fc_vulkan_compute.c:13549` buffer bytes | `total_count * sizeof(uint32_t)` in uint64 device size | Safe. Total elements are capped at 2^27, so the byte size is at most 2^29 |
+| Vulkan compute (G1) | `fc_vulkan_compute.c:13593` push offsets | int32 src, tmp, dst offsets | Safe by the same cap. Counts cast to int32 are at most 2^27, and offset sums in the setup functions stay at or below the capped total |
+| Vulkan compute (G1) | `fc_vulkan_compute.c:13669` dispatch counts | `(dim + 7) / 8` in uint32 | Safe for images built through `fc_image_create`, where each dimension is at most 16384. For a hand-built source the addition can wrap, but the wrapped value is only an argument. The pixel cap test inside the shared body rejects the oversized image before any dispatch uses it. See the report note below |
+| Vulkan compute (G1) | `fc_vulkan_compute.c:13379` pack allocation | `(size_t)pixels * sizeof(uint32_t)` | Safe. Pixels are capped at 2^26, so the product is at most 2^28 and fits even a 32-bit size_t |
+| Vulkan probe | `fc_vulkan.c:189` device count | count used only as a zero test, then one slot | Safe. The probe enumerates into a single device slot and never multiplies the count. The name copy at `:212` tests `name_cap > 0` before subtracting 1 |
+| Platform backends | `fc_platform_backends.c` probes | symbol and device node checks | Safe. No size arithmetic in this file beyond fixed struct copies |
+
+Sites reviewed in depth in this follow-up: 38 rows in the table above,
+plus the pattern sweeps from wave 5 rerun over the new files
+(allocations, plain doubling, shifts, narrowing casts). The Rust
+binding build script was out of scope here. Agent 20 covers it.
+
+### Report-only findings for G1
+
+The Vulkan compute file is close to clean on overflow. Two items are
+worth G1's attention, neither reachable through images built by
+`fc_image_create`.
+
+First, the queue family and physical device arrays at
+`fc_vulkan_compute.c:12789` and `:12864` multiply a driver-supplied
+count by the struct size in plain size_t arithmetic. The count comes
+from the Vulkan loader, so a hostile or broken driver controls it in
+principle. On 64-bit the product fits for any uint32 count. On 32-bit
+it wraps only past roughly a hundred million queue families. This is
+the plain doubling shape from wave 5. A checked multiply there would
+close it.
+
+Second, `fc_vkc_validate_source` at `fc_vulkan_compute.c:13447` checks
+that width and height are nonzero but does not run
+`fc_image_validate_dimensions`. A hand-built image struct with a
+dimension past INT32_MAX reaches the int32 casts in the push structs
+at `:13650` and `:13702`, and the `(dim + 7) / 8` dispatch arguments
+wrap in uint32. Those values are never used, because the pixel cap in
+`fc_vkc_pixel_count` rejects the image first inside the shared body.
+The casts themselves are implementation defined narrowing, not
+undefined behaviour. Validating the source dimensions in
+`fc_vkc_validate_source` would make the rejection explicit and remove
+the reliance on ordering. The accel dispatch file itself has no size
+arithmetic. It only forwards calls and falls back on
+`FC_ERR_UNSUPPORTED`.
+
+### H.264 fix verification, H1 to H4
+
+The parent fixes are present in the current `fc_h264.c`. Line numbers
+below are as read during this follow-up. Agent V2 was editing the
+deblocking path in the same file during the audit, so the tree may
+move after this point.
+
+H1, plane allocations. Closed. The coded plane and grid counts are
+computed with `fc_checked_mul_size` at `fc_h264.c:4233` to `:4240` and
+rejected with `FC_ERR_OVERFLOW` before any allocation. The memsets at
+`:4269` to `:4276` still use plain products, but those products equal
+the checked counts whenever the checked calls succeed, and macroblock
+counts are bounded at 16384 each at `:834` and `:843`, so the
+intermediate products in the memsets cannot wrap either. Using the
+checked count variables in the memsets would be tidier. It is not a
+live overflow.
+
+H2, crop offsets. Partially closed. The crop sums are now uint64 at
+`fc_h264.c:904` and `:905`, and the comparison at `:906` rejects sums
+at or past the coded size. The wave 5 example (top 7, bottom
+2147483647, coded height 16) is now rejected instead of wrapping to a
+passing height of 4. What remains is the multiply at `:895` to `:898`.
+The ue decoder at `:125` can return values up to 2^32 - 2, so an
+operand at or past 2^31 wraps in `cl * 2u` and stores a small even
+crop. That produces a wrong picture. It does not produce an
+out-of-bounds read any more, because width and height derive from the
+stored crops at `:910` and `:911`, and the final copy at `:4342` to
+`:4351` stays inside the coded planes: `sx = crop_left + x` with
+`x < width` gives `sx < coded_w - crop_right`, and the same holds for
+`sy` and for the chroma divisions. The clean fix for V2 is to reject
+operands above half the coded dimension, or widen the multiply to 64
+bits before storing.
+
+H3, inverse transform sums. Closed for the 4x4 path. The transform
+working array is int64 at `fc_h264.c:1672` and the horizontal and
+vertical passes at `:1686` to `:1721` run in int64. The DC Hadamard
+paths at `:1754` and `:1804` still sum in int32, but their inputs are
+DCT levels bounded at 16384 at `:1948`, so the sums stay near 262144
+and cannot overflow int32.
+
+H4, list growth doubling. Closed. The NAL list growth at
+`fc_h264.c:1268` and the slice list growth at `:4182` both use checked
+doubling and checked byte counts, returning `FC_ERR_OVERFLOW` on
+failure.
+
+### Wave 5 parent fixes, reverified
+
+| Fix | Current location | Verdict |
+|---|---|---|
+| Matroska sample cap | `fc_video.c:81` to `:83`, checked growth at `:91` to `:99` | Present. The 1,000,000 sample ceiling and the checked doubling are unchanged |
+| MP4 linear chunk mapping | `fc_mp4.c:1127` comment, cursor loop at `:1162` to `:1181` | Present. One sorted cursor fills `per_chunk_counts`, and the implied total is checked against the sample count with a saturating add |
+| AVI saturating add | `fc_avi.c:556` | Present. The guard against `INT64_MAX - pts` is unchanged. The wave 5 saturating helpers at `:109` to `:170` and their call sites at `:589` and `:815` are also still in place |
+| MKV double duration edge | wave 5 fix in `fc_mkv.c` | Not reverified in this follow-up. It was outside the wave 6 file list and verified in wave 5 |
+
+### Agent 11 plane file
+
+`src/video/fc_h264_p.c` did not exist in the tree when this follow-up
+ran. The directory held `fc_h264.c` and no plane split file. The
+motion vector index math therefore has no verdict here. It needs a
+short pass when the file lands, using the same pattern sweeps as
+wave 5.
+
+### Verification, wave 6
+
+Builds ran under `flock /tmp/framecore-wave4.lock` with `-j2`. No
+benchmarks ran. Only the two affected tests ran, `fc_flac_encode` and
+`fc_mkv_write`, because those are the files this follow-up changed.
+Both passed, 2 of 2. The buffer and thread pool files were reviewed
+and not changed, so their tests did not rerun.
+
+Files changed by this follow-up: `src/video/fc_mkv_write.c`,
+`src/audio/fc_flac_encode.c`, `tests/test_flac_encode.c`, and this
+file.

@@ -201,3 +201,178 @@ macOS runner:
   returns `FC_ERR_UNSUPPORTED` when it cannot run, the caller falls
   back to CPU, and the CPU result is what ships. A backend error other
   than unsupported must never leave a partial image in `*out`.
+
+## Wave 6: full decode path (implemented, unverified on macOS)
+
+`fc_videotoolbox.c` now contains a real decode attempt on Apple. It
+has never run on a Mac. The host here is Linux with no Apple SDK, so
+everything in this section is unverified until a macOS runner executes
+it. Treat the Apple branch as a compile-checked draft, not working
+code. The Linux stub is unchanged and returns `FC_ERR_UNSUPPORTED`
+after the argument checks, so Linux behaviour is identical to wave 5.
+
+### Flow
+
+1. Validate arguments. `out == NULL`, `data == NULL`, or `len == 0`
+   give `FC_ERR_INVALID_ARG`, as does `cp_len > 0` with
+   `codec_private == NULL`. On a non-null `out`, store `NULL` there
+   first. Every later failure gives `FC_ERR_UNSUPPORTED`, so the
+   pipeline falls back to the CPU decoder. `*out` stays `NULL` on
+   every failure.
+2. Find the first SPS and PPS. Sources in order: the avcC record in
+   `codec_private` (lengthSizeMinusOne from byte 4, rejected when 2;
+   SPS/PPS kept with their NAL header byte), an Annex B stream in
+   `codec_private`, then in-band SPS/PPS in an Annex B access unit.
+   No SPS or no PPS means `FC_ERR_UNSUPPORTED`.
+3. Build the sample payload. Input may be AVCC (when avcC is present
+   and the unit does not start with a start code) or Annex B. An AVCC
+   unit that yields nothing is retried as Annex B. Output is always
+   4-byte big-endian lengths plus NAL units, SPS and PPS excluded.
+   Emulation prevention bytes stay as stored. That is the form
+   AVFoundation feeds the decoder from MP4 samples, and stripping
+   them is the RBSP parser's job inside VideoToolbox, not this
+   layer's. This is the one place the wave-5 sketch in this document
+   suggested the opposite (step 4 above). The macOS runner has to
+   settle it with a real frame that contains `00 00 03` sequences.
+4. `dlopen` VideoToolbox, CoreMedia, CoreVideo, and CoreFoundation,
+   then `dlsym` every symbol the path calls. One missing symbol, or
+   one failed `dlopen`, gives `FC_ERR_UNSUPPORTED`.
+   `VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)` is called
+   and its result ignored. A software session is a valid decode, so
+   hardware support never gates the attempt.
+5. `CMFormatDescriptionCreateFromH264ParameterSets` with the SPS and
+   PPS views and NALUnitHeaderLength 4, matching the sample lengths
+   from step 3.
+6. `CMBlockBufferCreateWithMemoryBlock` with a NULL memory block, so
+   the block buffer allocates and owns `au_len` bytes, then
+   `CMBlockBufferReplaceDataBytes` copies the sample in. No caller
+   buffer is aliased, so nothing outlives its owner.
+7. `CMSampleBufferCreate` with one sample, one timing entry
+   (presentation and decode timestamps zero with the valid flag set,
+   duration invalid), and an explicit one-entry size array holding
+   `au_len`.
+8. `VTDecompressionSessionCreate` with NULL decoder specification,
+   NULL image buffer attributes, and a NULL output callback record.
+   The decoder picks the output pixel format.
+9. `VTDecompressionSessionDecodeFrameWithOutputHandler` with a block
+   literal (see below), then `VTDecompressionSessionWaitForAsynchronousFrames`.
+10. Convert the delivered pixel buffer. Width, height, and format
+    come from `CVPixelBufferGetWidth`, `CVPixelBufferGetHeight`, and
+    `CVPixelBufferGetPixelFormatType`. Lock read-only, read planes
+    with `CVPixelBufferGetBaseAddressOfPlane` and
+    `CVPixelBufferGetBytesPerRowOfPlane`, convert to RGB24, unlock.
+    `'420f'` planar goes through the wave-5 I420 helper. `'420v'`
+    bi-planar (Y plane plus interleaved Cb/Cr pairs, Cb first) has
+    its own loop in this file. Any other format gives
+    `FC_ERR_UNSUPPORTED`. Both loops assume BT.601 limited range,
+    same as the CPU decoder path, so expect differences against
+    streams that carry BT.709 or full-range colour descriptions.
+11. Release in order on every path: retained pixel buffer,
+    `VTDecompressionSessionInvalidate` plus release of the session,
+    sample buffer, block buffer, format description, the malloc'd
+    sample bytes, then `dlclose` on the four handles.
+
+### Where the blocks API actually lives
+
+The wave-5 sketch in this document had the callback in the wrong
+place. In the real headers, `VTDecompressionSessionCreate` takes a
+struct holding a plain C function pointer plus a refcon, six
+parameters total, with no block anywhere. Blocks enter through
+`VTDecompressionSessionDecodeFrameWithOutputHandler(session,
+sampleBuffer, decodeFlags, infoFlagsOut, handler)`, where the handler
+block type is `(status, infoFlags, imageBuffer,
+presentationTimeStamp, presentationDuration)`. There are no refcon
+parameters on the block. It captures what it needs instead. This file
+uses that form, with a NULL callback record at create time, which the
+create API allows when the per-frame handler form is used.
+
+Two smaller corrections from the sketch. `CMSampleTimingInfo` field
+order is presentation, decode, duration. And the sample size array is
+passed explicitly with one entry instead of NULL with zero entries.
+Both choices remove a guess the sketch left open.
+
+### Block design
+
+The handler is a block literal assigned to a local block-typed
+variable. It captures two values by copy: a pointer to a stack result
+struct (`image`, `status`, `done`) and the resolved `CFRetain`
+function pointer. The image buffer handed to the callback is only
+borrowed for the duration of the call, so the block calls `CFRetain`
+on it and stores it in the struct. The main thread then calls
+`VTDecompressionSessionWaitForAsynchronousFrames` before reading the
+struct, so the stack storage outlives every callback. The `done` flag
+is `volatile` because the callback can run on another thread. If the
+wait returns with `done` unset, a nonzero status, or a NULL image,
+the call gives `FC_ERR_UNSUPPORTED` and releases anything retained.
+
+### Build requirement: -fblocks on macOS only
+
+The block typedef and literal only compile with clang `-fblocks`.
+Block syntax appears nowhere outside the
+`FC_GPU_ENABLED && __APPLE__` branch, so the Linux stub stays plain
+C. The CMake build needs one per-file flag for macOS. The integration
+step owns this, in the per-file flags loop or its own `if(APPLE)`
+block:
+
+```cmake
+if(APPLE AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties(src/gpu/fc_videotoolbox.c PROPERTIES
+        COMPILE_OPTIONS -fblocks)
+endif()
+```
+
+No global flag. No other file needs block syntax. The blocks runtime
+ships with the macOS system libraries, but the runner still has to
+prove the link works. Do not assume it.
+
+### Compile checks done on this Linux host
+
+- `gcc -O2 -std=c17` with
+  `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wconversion
+  -Wsign-conversion -Werror`, plain and with `-DFC_GPU_ENABLED`.
+  Both clean. The stub harness returns `FC_ERR_INVALID_ARG` for NULL
+  `out` and NULL `data`, and `FC_ERR_UNSUPPORTED` with `*out == NULL`
+  for valid dummy bytes.
+- Forced Apple branch, syntax only:
+  `clang -std=c17 -D__APPLE__ -DFC_GPU_ENABLED -fblocks
+  -fsyntax-only` with the same warning set. Clean. All Apple types
+  are declared locally in the file, so no SDK headers are needed to
+  parse the branch, and Linux `dlfcn.h` supplies `dlopen` and
+  `dlsym` declarations.
+- The same command without `-fblocks` fails at exactly two places,
+  the block typedef and the block literal. That confirms the Apple
+  branch, block code included, is what got parsed.
+
+That is all this host can prove. Syntax and types check out. Whether
+the signatures match the real frameworks, whether the session accepts
+a NULL callback record with this decode form, whether the sample form
+is right, and whether the conversion matches are runtime questions
+only a Mac can answer.
+
+### macOS CI validation steps
+
+1. Configure with `FC_ENABLE_GPU=ON` on a macOS runner with Xcode,
+   with the `-fblocks` per-file property above in place. Record the
+   macOS and Xcode versions where the result lands.
+2. Build clean under the project warning set. The forced-define
+   check on Linux passed with `-Wpedantic` included, so expect the
+   same here. Watch for SDK header conflicts if the runner defines
+   `__APPLE__` differently than `-D` does on Linux.
+3. Run the stub harness on macOS. Argument checks and `*out == NULL`
+   must hold. Garbage input must return an error, never crash. Run
+   under ASan.
+4. Decode a real intra H.264 frame with avcC through
+   `fc_gpu_videotoolbox_decode_frame` and compare against
+   `fc_h264_decode_frame` on the same bytes. Use tolerance, not
+   bitwise equality, because VideoToolbox may apply the stream colour
+   description while the conversion here assumes BT.601 limited.
+   Include a frame whose slices contain `00 00 03` emulation bytes.
+   That frame settles the step 3 choice.
+5. Check which pixel format the session returns with NULL attributes
+   on the runner hardware. If it is neither `'420f'` nor `'420v'`,
+   the backend gives `FC_ERR_UNSUPPORTED` and the CPU path ships.
+   Building an attribute dictionary to request a known format is
+   future work, through the ObjC runtime.
+6. Only after a real frame decodes on the runner, flip
+   `supports_video_decode` in `fc_device.c` and the Apple probe in
+   `fc_platform_backends.c`. Separate files, separate changes.

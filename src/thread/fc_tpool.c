@@ -156,7 +156,6 @@ fc_status_t fc_tpool_create_bounded(size_t workers, size_t capacity, fc_tpool_t 
     fc_tpool_t *pool = NULL;
     fc_status_t status = FC_OK;
     size_t started = 0;
-    size_t i = 0;
 
     if (out == NULL) {
         return FC_ERR_INVALID_ARG;
@@ -192,7 +191,7 @@ fc_status_t fc_tpool_create_bounded(size_t workers, size_t capacity, fc_tpool_t 
     }
     if (status == FC_OK) {
         pool->worker_count = workers;
-        for (i = 0; i < workers; i++) {
+        for (size_t i = 0; i < workers; i++) {
             status = fc_thread_create(&pool->workers[i], fc_tpool_worker_main, pool);
             if (status != FC_OK) {
                 break;

@@ -152,6 +152,7 @@ static int fc_vulkan_probe_first_device(char *name_out, size_t name_cap)
     size_t copy = 0;
 
     if (name_cap > 0) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(name_out, 0, name_cap);
     }
 
@@ -159,20 +160,37 @@ static int fc_vulkan_probe_first_device(char *name_out, size_t name_cap)
     if (handle == NULL) {
         return 0;
     }
-    create_instance =
-        (fc_vk_create_instance_fn)fc_vk_dlsym(handle, "vkCreateInstance");
-    enumerate_devices = (fc_vk_enumerate_physical_devices_fn)fc_vk_dlsym(
-        handle, "vkEnumeratePhysicalDevices");
-    get_properties = (fc_vk_get_physical_device_properties_fn)fc_vk_dlsym(
-        handle, "vkGetPhysicalDeviceProperties");
-    destroy_instance =
-        (fc_vk_destroy_instance_fn)fc_vk_dlsym(handle, "vkDestroyInstance");
+    {
+        void *sym = fc_vk_dlsym(handle, "vkCreateInstance");
+        if (sym != NULL) {
+            memcpy(&create_instance, &sym, sizeof(sym));
+        }
+    }
+    {
+        void *sym = fc_vk_dlsym(handle, "vkEnumeratePhysicalDevices");
+        if (sym != NULL) {
+            memcpy(&enumerate_devices, &sym, sizeof(sym));
+        }
+    }
+    {
+        void *sym = fc_vk_dlsym(handle, "vkGetPhysicalDeviceProperties");
+        if (sym != NULL) {
+            memcpy(&get_properties, &sym, sizeof(sym));
+        }
+    }
+    {
+        void *sym = fc_vk_dlsym(handle, "vkDestroyInstance");
+        if (sym != NULL) {
+            memcpy(&destroy_instance, &sym, sizeof(sym));
+        }
+    }
     if (create_instance == NULL || enumerate_devices == NULL ||
         get_properties == NULL || destroy_instance == NULL) {
         fc_vk_dlclose(handle);
         return 0;
     }
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&create_info, 0, sizeof(create_info));
     create_info.s_type = 1u; /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */
     create_info.p_next = NULL;
@@ -200,6 +218,7 @@ static int fc_vulkan_probe_first_device(char *name_out, size_t name_cap)
         return 0;
     }
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&storage, 0, sizeof(storage));
     get_properties(device, &storage.prefix);
     storage.prefix.device_name[sizeof(storage.prefix.device_name) - 1] = '\0';
@@ -211,6 +230,7 @@ static int fc_vulkan_probe_first_device(char *name_out, size_t name_cap)
     if (name_cap > 0) {
         copy = len < name_cap - 1 ? len : name_cap - 1;
         if (copy > 0) {
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
             memcpy(name_out, storage.prefix.device_name, copy);
         }
         name_out[copy] = '\0';
@@ -238,10 +258,12 @@ void fc_gpu_probe_vulkan(fc_gpu_probe_result_t *out)
     {
         char device_name[64];
 
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(device_name, 0, sizeof(device_name));
         if (fc_vulkan_probe_first_device(device_name, sizeof(device_name))) {
             out->present = 1;
             if (device_name[0] != '\0') {
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memcpy(out->name, device_name, sizeof(out->name) - 1);
             }
         }

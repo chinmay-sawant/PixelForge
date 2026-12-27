@@ -111,14 +111,6 @@ void *fc_arena_alloc_aligned(fc_arena_t *arena, size_t size, size_t alignment)
 {
     size_t effective_alignment = alignment;
     size_t request = size;
-    fc_arena_block_t *block = NULL;
-    uint8_t *payload = NULL;
-    uintptr_t raw_addr = 0;
-    uintptr_t aligned_addr = 0;
-    size_t offset = 0;
-    size_t new_used = 0;
-    size_t padding = 0;
-    size_t needed_payload = 0;
 
     if (arena == NULL) {
         return NULL;
@@ -134,7 +126,13 @@ void *fc_arena_alloc_aligned(fc_arena_t *arena, size_t size, size_t alignment)
     }
 
     for (;;) {
-        block = arena->current;
+        fc_arena_block_t *block = arena->current;
+        uint8_t *payload;
+        uintptr_t raw_addr;
+        uintptr_t aligned_addr;
+        size_t offset;
+        size_t new_used = 0;
+
         if (block == NULL) {
             block = fc_arena_new_block(arena, arena->block_size);
             if (block == NULL) {
@@ -160,7 +158,8 @@ void *fc_arena_alloc_aligned(fc_arena_t *arena, size_t size, size_t alignment)
         {
             /* Padding depends on the fresh block's payload address,
                which we do not know yet; bound it by alignment-1. */
-            padding = effective_alignment - 1;
+            size_t padding = effective_alignment - 1;
+            size_t needed_payload = 0;
             if (fc_checked_add_size(request, padding, &needed_payload) != FC_OK) {
                 return NULL;
             }

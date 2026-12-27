@@ -382,9 +382,7 @@ static fc_status_t process_hdrl(const uint8_t *data, size_t hdrl_begin, size_t h
                     } else if (ssize >= 20u) {
                         tmp->width = abs_i32_u32(rd32le_i32(data + sdata + 4u));
                         tmp->height = abs_i32_u32(rd32le_i32(data + sdata + 8u));
-                        if (ssize >= 16u) {
-                            tmp->bitcount = rd16le(data + sdata + 14u);
-                        }
+                        tmp->bitcount = rd16le(data + sdata + 14u);
                         // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                         memcpy(tmp->compression, data + sdata + 16u, 4u);
                         tmp->has_compression = 1;

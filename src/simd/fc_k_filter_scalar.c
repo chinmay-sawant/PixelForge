@@ -39,7 +39,6 @@ static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
                                 uint32_t radius, uint32_t *scratch)
 {
     size_t x = 0u;
-    size_t t = 0u;
 
     for (x = 0u; x < width; x++) {
         scratch[x] = 0u;
@@ -62,7 +61,7 @@ static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
         for (x = 0u; x < width; x++) {
             scratch[x] = (uint32_t)(top_mult * (uint64_t)src[x]);
         }
-        for (t = 1u; t <= last_included; t++) {
+        for (size_t t = 1u; t <= last_included; t++) {
             const uint8_t *row = src + t * width;
             for (x = 0u; x < width; x++) {
                 scratch[x] += (uint32_t)row[x];
@@ -139,7 +138,7 @@ void fc_k_box_h_plane_scalar(const uint8_t *src, uint8_t *dst, size_t width,
 void fc_k_box_v_plane_scalar(const uint8_t *src, uint8_t *dst, size_t width, size_t height,
                              uint32_t radius, uint32_t *scratch)
 {
-    size_t x = 0u;
+    size_t x;
     size_t y = 0u;
 
     if (src == NULL || dst == NULL || width == 0u || height == 0u) {
@@ -194,17 +193,14 @@ void fc_k_box_v_plane_scalar(const uint8_t *src, uint8_t *dst, size_t width, siz
 void fc_k_gauss_h_plane_scalar(const float *src, float *dst, size_t width,
                                const float *weights, size_t kernel_len)
 {
-    size_t x = 0u;
-    size_t k = 0u;
-
     if (src == NULL || dst == NULL || weights == NULL || width == 0u || kernel_len == 0u) {
         return;
     }
     {
         int64_t centre = (int64_t)(kernel_len / 2u);
-        for (x = 0u; x < width; x++) {
+        for (size_t x = 0u; x < width; x++) {
             float acc = 0.0f;
-            for (k = 0u; k < kernel_len; k++) {
+            for (size_t k = 0u; k < kernel_len; k++) {
                 size_t xs = clamp_index((int64_t)x + (int64_t)k - centre, width);
                 acc += weights[k] * src[xs];
             }
@@ -216,21 +212,17 @@ void fc_k_gauss_h_plane_scalar(const float *src, float *dst, size_t width,
 void fc_k_gauss_v_plane_scalar(const float *src, float *dst, size_t width, size_t height,
                                const float *weights, size_t kernel_len, float *scratch_row)
 {
-    size_t x = 0u;
-    size_t y = 0u;
-    size_t k = 0u;
-
     if (src == NULL || dst == NULL || weights == NULL || width == 0u || height == 0u ||
         kernel_len == 0u) {
         return;
     }
     {
         int64_t centre = (int64_t)(kernel_len / 2u);
-        for (y = 0u; y < height; y++) {
+        for (size_t y = 0u; y < height; y++) {
             float *orow = scratch_row != NULL ? scratch_row : dst + y * width;
-            for (x = 0u; x < width; x++) {
+            for (size_t x = 0u; x < width; x++) {
                 float acc = 0.0f;
-                for (k = 0u; k < kernel_len; k++) {
+                for (size_t k = 0u; k < kernel_len; k++) {
                     size_t ys = clamp_index((int64_t)y + (int64_t)k - centre, height);
                     acc += weights[k] * src[ys * width + x];
                 }
@@ -278,14 +270,13 @@ static uint8_t sobel_pixel(const uint8_t *gray, size_t width, size_t height, siz
 
 void fc_k_sobel_plane_scalar(const uint8_t *gray, uint8_t *dst, size_t width, size_t height)
 {
-    size_t x = 0u;
     size_t y = 0u;
 
     if (gray == NULL || dst == NULL || width == 0u || height == 0u) {
         return;
     }
     for (y = 0u; y < height; y++) {
-        for (x = 0u; x < width; x++) {
+        for (size_t x = 0u; x < width; x++) {
             dst[y * width + x] = sobel_pixel(gray, width, height, x, y);
         }
     }

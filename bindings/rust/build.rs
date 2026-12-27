@@ -35,6 +35,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
+    println!("cargo:rerun-if-env-changed=CC");
 
     // `TARGET` is the target triple (e.g. `x86_64-unknown-linux-gnu`); fall
     // back to `CARGO_CFG_TARGET_ARCH` / the host cfg when it is unset.
@@ -54,7 +55,13 @@ fn main() {
         cfg!(unix)
     };
 
-    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    // `CC` may carry arguments (e.g. `cc -m64` or `ccache gcc`); split it
+    // on whitespace so the first word is the program and the rest are
+    // leading arguments. An empty/whitespace-only `CC` falls back to `cc`.
+    let cc_env = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let mut cc_parts = cc_env.split_whitespace();
+    let cc = cc_parts.next().unwrap_or("cc").to_string();
+    let cc_args: Vec<&str> = cc_parts.collect();
 
     let mut sources = Vec::new();
     collect_c_files(&src_dir, &mut sources);
@@ -108,7 +115,8 @@ fn main() {
         objects.push(obj.clone());
 
         let mut cmd = Command::new(&cc);
-        cmd.arg("-std=c17")
+        cmd.args(&cc_args)
+            .arg("-std=c17")
             .arg("-O2")
             .arg(format!("-I{}", include_dir.display()))
             .args(&extra_flags)

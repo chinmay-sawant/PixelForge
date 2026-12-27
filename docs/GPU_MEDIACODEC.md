@@ -270,3 +270,122 @@ The checks available here are narrow and are stated narrowly.
   once because this host has no Android sysroot headers. Nothing
   Android specific was compiled. That check belongs to the Android
   CI job in the validation plan.
+
+## Wave 6 additions
+
+Three gaps from the remaining-steps list above were worked on. All of
+it is inside the same Android branch. The Linux stub behaviour is
+unchanged, and nothing here has run on a device.
+
+### AImage output path (preferred when it resolves)
+
+After `AMediaCodec_dequeueOutputBuffer`, the code now tries
+`AMediaCodec_getOutputImage` first. The four symbols it needs
+(`AMediaCodec_getOutputImage`, `AImage_getFormat`, `AImage_getPlane`,
+`AImage_delete`) are resolved best-effort at load time; if any is
+missing (pre-API-28 devices, older `libmediandk.so`), the path is
+disabled and the existing byte buffer path runs unchanged.
+`AImage_getNumberOfPlanes` is resolved opportunistically and only
+consulted when present.
+
+Only planar output is accepted: the format from `AImage_getFormat`
+must be `AHARDWAREBUFFER_FORMAT_YCBCR_420_P`, all three planes must
+resolve, every pixel stride must be 1, and each row stride must cover
+its plane width. The planes are then converted by the same planar
+converter the byte buffer path uses, and the `AImage` is deleted
+immediately after the copy (or after rejection), before the output
+buffer is released in the common cleanup. Any failure or mismatch
+falls back to `AMediaCodec_getOutputBuffer` for the same output index.
+
+Provenance risk on the format value: this file includes no NDK
+headers, so the constant used for `YCBCR_420_P` is the literal 35
+(0x23) from the AHardwareBuffer format numbering recorded for this
+wave, not a value read from a header on the development host. The
+plane count, pixel stride, and row stride checks above are the guard
+rails: if the real value differs, the AImage path simply never
+triggers and the byte buffer fallback handles the frame; if some
+other format happened to carry the value 35, it still has to present
+as three pixel-stride-1 planes with sane row strides before any byte
+is read through it. The Android CI job should confirm the constant
+against `<media/NdkImageFormat.h>` on the target API level and adjust
+the literal if needed.
+
+### HEVC support
+
+The entry point now also accepts HEVC (`video/hevc`):
+
+- Parameter sets are located in this order: Annex B VPS/SPS/PPS in
+  `codec_private`, an hvcC record in `codec_private`, the existing
+  avcC record, Annex B parameter sets in `codec_private` (H.264),
+  Annex B VPS/SPS/PPS in band, Annex B SPS/PPS in band (H.264), then
+  a length-prefixed walk tried as H.264 and then as HEVC (4-byte
+  lengths). The hvcC trial only commits when VPS, SPS, and PPS were
+  all found with header bytes matching their array types, which is
+  what keeps an avcC record (also version 1) from being misread as
+  hvcC; the avcC path then handles it as before.
+- `csd-0` is the VPS followed by the SPS in Annex B form and `csd-1`
+  is the PPS, mirroring how MediaCodec expects HEVC codec specific
+  data. Length-prefixed HEVC samples are rewritten with start codes,
+  prepending any of VPS/SPS/PPS the sample does not already carry, in
+  that order.
+- A compact HEVC SPS reader extracts the picture size: it walks
+  `sps_video_parameter_set_id`, `sps_max_sub_layers_minus1`,
+  `sps_temporal_id_nesting_flag`, and the full `profile_tier_level`
+  skip (general profile block of 2+1+5+32+48 bits, level byte,
+  per-sub-layer profile/level present flags, the reserved two-bit
+  fields, and any sub-layer profile/level blocks), then the SPS id,
+  chroma format, picture width and height, and the conformance
+  window (2 by 2 units for 4:2:0). Streams that are not 4:2:0 8-bit
+  are rejected the same way the H.264 reader rejects them.
+
+### Colour reporting
+
+Both SPS readers now continue past the crop fields on a best-effort
+basis and capture the VUI colour description (`colour_primaries`,
+`transfer_characteristics`, `matrix_coeffs`, `video_full_range_flag`)
+when the stream carries one. For H.264 this is the short VUI prefix
+(aspect ratio, overscan, then `video_signal_type_present_flag`). For
+HEVC the reader additionally walks the fields between the crop and
+the VUI (ordering info, coding block sizes, scaling list presence,
+PCM, short-term reference picture sets, long-term reference pictures,
+temporal MVP and strong intra smoothing flags); an explicit scaling
+list stops that walk. A failure in this second pass never loses the
+dimensions already read: the colour fields simply stay unspecified.
+
+Conversion selection, shared by the AImage and byte buffer paths
+through one per-pixel helper: `matrix_coeffs` 1 selects BT.709
+coefficients, 0 (and every other or unspecified value) selects
+BT.601; `video_full_range_flag` 1 selects the full-range expansion,
+anything else limited range. The four coefficient sets match
+`fc_h264_yuv_to_rgb_channel` in `src/video/fc_h264.c`. Unknown colour
+therefore still converts as BT.601 limited, as before, but a stream
+that declares BT.709 or full range in its SPS is no longer guaranteed
+to be converted with the wrong matrix.
+
+### Wave 6 verification on this host
+
+- Locked compiles: `src/gpu/fc_mediacodec.c` compiles warning-free
+  (-Werror at the project warning level) as the Linux stub, with
+  `FC_GPU_ENABLED`, and with `-D__ANDROID__` forced, which compiles
+  the Android branch against glibc's `dlfcn.h`/`sched.h`. As before,
+  the forced compile proves syntax and warnings only; it does not
+  prove the local declarations match the NDK, and nothing ran
+  against a real codec.
+- `tests/test_gpu_mediacodec.c` (new) encodes the Linux stub
+  contract: NULL `data`/`out` -> `FC_ERR_INVALID_ARG`, garbage and
+  H.264/HEVC-shaped samples -> `FC_ERR_UNSUPPORTED`, `*out` NULL
+  throughout, and unchanged live allocation counters across repeated
+  calls. It passes under AddressSanitizer and UBSan.
+- A throwaway harness in `/tmp` that includes the Android branch
+  directly, fed with ffmpeg-generated 160 by 120 streams (libx264 and
+  libx265, Annex B and MP4): both SPS readers report 160 by 120; the
+  avcC and hvcC records extracted from the MP4 files route to the
+  right codec (the hvcC trial rejects the avcC record and falls
+  through); the HEVC `csd-0` begins with the VPS Annex B unit and
+  `csd-1` with the PPS; length-prefixed samples convert back to
+  Annex B with parameter sets prepended where missing. With
+  BT.709/full-range metadata requested from the encoders, both
+  readers capture primaries 1, transfer 1, matrix 1, full range 1;
+  the default encodes capture unspecified, and the per-pixel helper
+  reproduces the four `fc_h264.c` coefficient sets exactly on a
+  checked sample.

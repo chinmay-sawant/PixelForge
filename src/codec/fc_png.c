@@ -603,7 +603,7 @@ static fc_status_t fc_png_read_whole_file(const char *path, fc_buffer_t *out)
     FILE *file = fopen(path, "rb");
     uint8_t tmp[8192];
     size_t n;
-    fc_status_t st = FC_OK;
+    fc_status_t st;
     if (file == NULL) {
         return FC_ERR_IO;
     }

@@ -243,3 +243,175 @@ host valgrind and glibc combination is the broken one described
 above. Fix the environment first. Expect possible false positives on
 the C11 atomic counters from `fc_alloc` and from the test files, and
 judge those by access location before changing any code.
+
+## Wave 6 retry: statically linked binaries
+
+Static linking removes the wave 5 abort. Both binaries run to
+completion under helgrind 3.24.0 and print every PASS line. That is
+the only good news. Helgrind sees no locks at all in a static binary,
+so every report carries an empty lockset and the error counts mean
+nothing. No new true race turned up in the printed reports, and this
+run cannot prove the absence of one either. The Phase 6 helgrind item
+is still not tickable from this data, and static linking is a dead
+end for helgrind on any host, not just this one.
+
+### Method
+
+Valgrind 3.24.0 was still present at `/tmp/vgbuild-install` and was
+used for both runs. The 3.18.1 apt extract at `/tmp/vg` was also
+still present and was not needed. No system valgrind exists on this
+host, and nothing was re-downloaded. Static glibc libraries are
+present (`/usr/lib/x86_64-linux-gnu/libc.a`, 6,028,050 bytes), so a
+full `-static` link worked and no partial-link fallback was needed.
+
+The build and every run below went through
+`flock /tmp/framecore-wave4.lock`, one command at a time, with `-j2`.
+
+```
+flock /tmp/framecore-wave4.lock -c 'cmake -S . -B /tmp/fc-w4-h1b -DCMAKE_BUILD_TYPE=Debug -DFC_SANITIZERS= -DFC_BUILD_TESTS=ON -DCMAKE_EXE_LINKER_FLAGS=-static && cmake --build /tmp/fc-w4-h1b -j2 --target fc_thread_pool fc_thread_pool_pipeline'
+flock /tmp/framecore-wave4.lock -c '/tmp/fc-w4-h1b/fc_thread_pool; /tmp/fc-w4-h1b/fc_thread_pool_pipeline'
+flock /tmp/framecore-wave4.lock -c 'timeout 120 /tmp/vgbuild-install/bin/valgrind --tool=helgrind --error-exitcode=99 --log-file=/tmp/helgrind-w6-pool-static.log /tmp/fc-w4-h1b/fc_thread_pool'
+flock /tmp/framecore-wave4.lock -c 'timeout 120 /tmp/vgbuild-install/bin/valgrind --tool=helgrind --error-exitcode=99 --log-file=/tmp/helgrind-w6-pipeline-static.log /tmp/fc-w4-h1b/fc_thread_pool_pipeline'
+```
+
+Both executables are statically linked (`file` reports a static
+EXEC, and `ldd` says "not a dynamic executable"), about 1.1 MB each.
+The 3.24.0 launcher needed no `VALGRIND_LIB`, as in wave 5. No
+`--extra-debuginfo-path` was passed, because a static binary carries
+its own symbol table and wave 5 showed the debuginfo path changed
+nothing for the dynamic case either. Native runs passed before any
+tooling: `fc_thread_pool` all 62 checks, `fc_thread_pool_pipeline`
+all 51 checks, both exit 0. A dynamic retry was skipped, per the
+wave 6 plan, because the static build succeeded.
+
+### Results per binary
+
+| Binary (static) | Valgrind | Exit | Completed | Error summary |
+| --- | --- | --- | --- | --- |
+| `fc_thread_pool` | 3.24.0 (local build) | 99 (`--error-exitcode`) | yes, all 62 PASS lines | 2,394,009 errors from 543 contexts |
+| `fc_thread_pool_pipeline` | 3.24.0 (local build) | 99 (`--error-exitcode`) | yes, all 51 PASS lines | 811,718 errors from 258 contexts |
+
+Exit 99 here is helgrind reporting errors, not a crash. Neither log
+contains the wave 5 `hg_main.c` assertion, a "Bug in libpthread"
+report, or any lock-order report. The pool log holds 543 printed
+"Possible data race" blocks and the pipeline log 258, matching the
+context counts. Thread announcements appear (48 created in the pool
+run, 20 in the pipeline run) but no thread is ever announced as
+destroyed. The logs are `/tmp/helgrind-w6-pool-static.log` (10,915
+lines) and `/tmp/helgrind-w6-pipeline-static.log` (5,054 lines).
+
+### Why completion proves nothing
+
+Every printed race report has `Locks held: none` on both sides:
+1,086 of 1,086 lock lines in the pool log and 516 of 516 in the
+pipeline log. No report ever names a held lock. The stacks explain
+why. In a static binary the pthread functions live in the
+executable itself: the logs show `pthread_mutex_lock (in
+/tmp/fc-w4-h1b/fc_thread_pool)`, `start_thread` and `clone` inside
+the binary, and `nm` lists weak `pthread_create`, `pthread_join`,
+and `pthread_mutex_lock` symbols in the executable. Helgrind
+intercepts the shared-library pthread entry points. Internal copies
+in a static executable never pass through those interceptors, so
+mutex lock and unlock, condition waits and signals, and
+`pthread_join` register nothing. Thread creation still gets
+announced, presumably from the clone calls, but joins never do,
+which fits the zero destroyed-thread announcements.
+
+The first pool report shows the damage in one pair. Thread 1 reads
+`arg.sum` at `tests/test_thread_pool.c:58`, flagged against thread
+2 writing it in `sum_thread` at `tests/test_thread_pool.c:39`. The
+join at `tests/test_thread_pool.c:57` orders those two accesses.
+Helgrind static cannot see the join, so it reports a race on a
+correctly ordered pair. The dynamic wave 5 run crashed on that same
+join. Static linking trades the crash for blindness.
+
+### Verdicts by report group
+
+Spot checks covered every group below by reading the cited lines.
+No printed report survives as a true race. No file and line from
+this run needs a race fix.
+
+- Pool queue, the wave 5 false-positive family. Submit writes at
+  `src/thread/fc_tpool.c:255` to `:265` run under the mutex locked
+  at `:226`. Worker reads and writes at `:120` to `:145` run under
+  the mutex locked at `:114` and relocked at `:142`. Wait at
+  `:320` to `:325`, cancel at `:290` to `:311`, stop at `:97` to
+  `:101`, and the retired list at `:57` to `:61` all hold the same
+  mutex. Helgrind static reports these pairs with empty locksets,
+  exactly as wave 5 did, except now it does so for every lock, not
+  just mis-tracked ones. False positives.
+- `fc_parallel_for` hand-off, coverage wave 5 never reached.
+  `fc_range_task` reads the task fields at `src/thread/fc_tpool.c:398`
+  on a worker. The caller wrote those fields at `:483` to `:486`
+  and then submitted at `:487`, which locks the pool mutex at
+  `:226` and signals at `:267`. One sampled report pairs that read
+  with the `calloc` memset of the task array from
+  `src/memory/fc_alloc.c:44`, which happens before submission. The
+  matching `range_fill_sum` writes to `ctx->result[i]` at
+  `tests/test_thread_pool.c:224` (pipeline line 360) pair with the
+  caller thread's buffer memset, and the ranges are disjoint by
+  construction at `src/thread/fc_tpool.c:477` to `:491`. The
+  happens-before edges through submit and `fc_tpool_wait` are the
+  missing pieces. False positives.
+- Test harness locking. The mutex counter increment at
+  `tests/test_thread_pool.c:78` sits between the lock at `:77` and
+  the unlock at `:79`, and helgrind reports it against itself on
+  other threads. The setup writes at `:95` to `:97` pair with
+  worker reads of `sum_thread` fields at `:40` and `:41` across
+  reused stack slots. In the pipeline tests, `gated_task` writes
+  `entered` at `tests/test_thread_pool_pipeline.c:111` under the
+  gate mutex locked at `:110`, while `gate_wait_entered` reads it
+  at `:84` under the same mutex. `gate_release` writes `released`
+  at `:93` under that mutex as well. All false positives.
+- C11 atomics in the tests and the allocator. `atomic_fetch_add`
+  at `tests/test_thread_pool.c:160` and
+  `tests/test_thread_pool_pipeline.c:37`, the gate counter at
+  pipeline line 118, and the `calls` and `total` updates in
+  `range_fill_sum` are atomic operations helgrind does not model
+  as synchronization. These fall in the atomic false-positive
+  family wave 5 predicted for a healthy run too. They need an
+  annotation or suppression decision if a working helgrind run
+  ever happens. This docs-only run changes no code for them.
+- `fc_alloc` and `fc_log`. Printed `fc_alloc` accesses are the
+  track-header write at `src/memory/fc_alloc.c:183` and read at
+  `:230`, plus caller-output writes in `fc_mem_get_stats` at
+  `:346` and `:348`. The header pairs are heap reuse across
+  sequential tests: a freed block address gets reused for a later
+  allocation, with the ordering edges lost. The `get_stats` pairs
+  write into the caller's stats struct on thread 1's stack and
+  conflict with reads of unrelated earlier stack variables at
+  reused addresses. In total, 181 of the 543 pool reports and 77
+  of the 258 pipeline reports name thread 1's stack. No printed
+  report pairs two threads on the `_Atomic` counters updated at
+  `src/memory/fc_alloc.c:146` to `:154`, and
+  neither log mentions `fc_log` at all. Neither test binary drives
+  log state from a worker thread, so `fc_log` stays unexercised.
+
+That verdict cuts both ways. A real race would print in the same
+empty-lockset format, mixed into the same 543 and 258 reports, and
+nothing in this output could separate it. "No true positive found"
+here means the sampled reports all have sound synchronization in
+the source. It does not mean helgrind cleared the code.
+
+### Recommendation
+
+Do not tick the Phase 6 helgrind item on wave 6 data. The release
+criteria ask for a clean run, and a clean run means an
+`ERROR SUMMARY: 0` log with exit 0 from a helgrind that can see
+locks. These runs exit 99 with millions of errors from a tool that
+saw none.
+
+Do not retry the static route anywhere else. Static linking did
+not fix helgrind interception. It removed the code paths helgrind
+intercepts, so the abort went away along with all lock tracking.
+A tickable run needs the plain dynamic build from wave 5 on a host
+where the packaged valgrind and the matching libc debug symbols
+get past the first `pthread_join` and log real locksets. Bare
+metal Linux or a VM with Ubuntu's `valgrind` and `libc6-dbg`
+installed as a matched pair is the candidate to try. Whether WSL2
+itself causes the wave 5 abort is still unproven: both the distro
+3.18.1 package and a self-built 3.24.0 aborted dynamically on this
+host, while native execution and thread creation work fine. A
+repeat on this same WSL2 and glibc combination is not worth
+another slot. The wave 2 ThreadSanitizer run remains the race
+evidence for these tests.

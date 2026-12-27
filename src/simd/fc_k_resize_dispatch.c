@@ -35,6 +35,7 @@ static fc_simd_backend_t fc_k_resize_resolve_backend(void)
     }
     return FC_SIMD_SCALAR;
 #else
+    (void)backend;
     (void)features;
     return FC_SIMD_SCALAR;
 #endif

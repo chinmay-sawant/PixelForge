@@ -224,3 +224,107 @@ propagate-vs-fallback decision lands, the harness binds it.
 - **Limits**: kernel tap/pixel budgets (blur radius >32 taps/axis,
   resize support >32, >2^26 pixels) return `FC_ERR_UNSUPPORTED` by
   design; only the in-budget range is tolerance-checked here.
+
+## Wave-6 additions (2026-12-28, same host)
+
+Appended to `tests/test_gpu_verify.c` (`WAVE6-*` log lines, 48 added
+cases: 24 decode calls + 15 format-matrix resize + 6 blur + 3 bicubic;
+all Vulkan-path images <= 31x17). This section supersedes the
+wave-5 "blocking finding" and gap notes above where they conflict:
+the `vkGetDeviceQueue` typedef bug is fixed in the landed source
+(`void` return, queue-NULL check), the Vulkan kernel now actually
+dispatches on lavapipe, and a Vulkan bicubic kernel landed in wave 6
+(`fc_spirv_resize_h/v_bicubic`, support cap 16). Final source was
+re-read after the parallel wave-6 rewrites of the decode/Vulkan files
+landed; results below are the final reruns.
+
+### Video-decode entry consistency (this Linux host)
+
+Each of `fc_gpu_vaapi_decode_frame`, `fc_gpu_d3d11va_decode_frame`,
+`fc_gpu_videotoolbox_decode_frame`,
+`fc_gpu_mediacodec_decode_frame` (from
+`../src/gpu/fc_accel_internal.h`) was called with: NULL `out`, NULL
+`data`, `len==0`, `cp_len>0` with NULL `codec_private`, garbage bytes,
+and a valid tiny Annex B H.264 AU (58 bytes: SPS+PPS+IDR, 16x16,
+baseline x264 via ffmpeg/libx264 with the SEI stripped, verified
+decodable by ffmpeg). Expectations were set per entry from its own
+source, not assumed uniform:
+
+| entry | NULL out | NULL data | len==0 | cp NULL (cp_len>0) | garbage | valid AU |
+| --- | --- | --- | --- | --- | --- | --- |
+| VAAPI | INVALID_ARG | INVALID_ARG, `*out`=NULL | INVALID_ARG | INVALID_ARG | UNSUPPORTED | UNSUPPORTED |
+| D3D11VA | INVALID_ARG | INVALID_ARG, `*out`=NULL | INVALID_ARG | INVALID_ARG | UNSUPPORTED | UNSUPPORTED |
+| VideoToolbox (Linux stub) | INVALID_ARG | INVALID_ARG, `*out`=NULL | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
+| MediaCodec (Linux stub) | INVALID_ARG | INVALID_ARG, `*out`=NULL | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
+
+All 24 calls behaved exactly as tabled on both builds (GPU-ON spawns
+the real VAAPI probe path, which stops at the missing
+`/dev/dri/renderD128` gate; the other three are Linux stubs; `*out`
+was NULL on every non-NULL-`out` call, no crashes).
+
+Per-entry contract notes (inconsistencies vs the
+`fc_h264_decode_frame` validation convention VAAPI documents, not
+fixed here — this harness only asserts and reports):
+
+- VideoToolbox and MediaCodec Linux stubs ignore `len` and
+  `codec_private` entirely: `len==0` and NULL-codec-private return
+  `FC_ERR_UNSUPPORTED` where VAAPI/D3D11VA (and `fc_h264_decode_frame`)
+  return `FC_ERR_INVALID_ARG`. Their platform branches differ again:
+  the wave-6 VideoToolbox Apple branch now validates like VAAPI,
+  while the MediaCodec Android branch returns
+  `FC_ERR_INVALID_FORMAT` for `len==0`. The harness guards its
+  expectations per platform (`__APPLE__` / `__ANDROID__`); on this
+  host the stub rows above are what runs.
+- D3D11VA conforms in the landed wave-6 source (uniform with VAAPI).
+  The wave-5-era version ignored `len`/cp and did not clear `*out` on
+  NULL data; that behaviour is gone from the landed entry point.
+
+No entry crashed, wrote through a NULL `out`, or left `*out` non-NULL
+after a failed call with a valid `out` pointer.
+
+### Accel format matrix extension (requested=VULKAN)
+
+Formats GRAY8, RGB24, RGBA32, BGRA32, GRAY_ALPHA8 x resize
+(1x1->1x1, 3x3->1x1, 31x17->13x9, bilinear) = 15 cases, plus box
+blur radius 1 on 31x17 per format and RGBA32 1x1 = 6 cases. The
+Vulkan entry's format path (read from `fc_vulkan_compute.c`):
+RGBA32 runs natively; every other valid format is converted CPU-side
+to RGBA32 before dispatch and back afterwards
+(`fc_vkc_to_rgba32`/`fc_vkc_from_rgba32` via `fc_image_convert`), so
+all five formats are expected on the same path.
+
+Results (final reruns, `FC_SANITIZERS=address,undefined`):
+
+| build | resize (15) | box_blur (6) | bicubic (3) |
+| --- | --- | --- | --- |
+| GPU-ON (`/tmp/fc-w4-g9b`) | 15/15 `used=vulkan`, maxdiff 0, mean 0 | 6/6 `used=vulkan`, maxdiff 0, mean 0 | 3/3 `used=vulkan`, maxdiff 0, mean 0 |
+| GPU-OFF | 15/15 `used=cpu` bitwise | 6/6 `used=cpu` bitwise | 3/3 `used=cpu` bitwise |
+
+So tolerance is *measured* now, not just asserted: on lavapipe the
+kernel (including the RGBA32 round-trip for GRAY8/RGB24/BGRA32/
+GRAY_ALPHA8 and the new bicubic kernel) matched the CPU reference
+exactly (maxdiff 0, mean 0) in every wave-6 case. In the wave-5
+corpus on GPU-ON, Vulkan resize ran 51 cases on GPU (26 bilinear +
+25 bicubic) and 53 fell back to CPU bitwise — the 53 are nearest
+(26), lanczos (26), and one bicubic whose support (160->8, factor
+20) exceeds the bicubic cap of 16. Box blur ran 12/12 on GPU.
+
+### Bicubic via VULKAN status
+
+Observed: **landed and exercised**. GPU-ON bicubic reports
+`backend_used=VULKAN` within tolerance (in fact maxdiff 0/mean 0 on
+all 3 wave-6 cases and 25 corpus cases); GPU-OFF reports CPU bitwise
+via the stub fallback. The harness assertion stays disjunctive
+(VULKAN => maxdiff<=2/mean<=0.5, CPU => bitwise) so either outcome
+passes on other hosts/builds.
+
+### Runtime (informational only, not a benchmark claim)
+
+Wave-5 observed total `fc_gpu_verify` runtime GPU-ON was ~101s on
+lavapipe (when the kernel never dispatched). Wave-6 final reruns:
+GPU-ON ~166s and ~181s on two runs (ASan+UBSan Debug, `-j2` builds
+serialized under `flock /tmp/framecore-wave4.lock`; the increase is
+mostly the wave-5 corpus now actually dispatching 63 GPU cases under
+sanitizers, plus 24 small wave-6 Vulkan dispatches), GPU-OFF ~3s.
+Both builds exit 0: `SUMMARY checks=793 failures=0`, leak baseline
+clean (live allocations/bytes back to baseline).

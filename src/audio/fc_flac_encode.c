@@ -1299,6 +1299,13 @@ fc_status_t fc_flac_encode(const fc_audio_buffer_t *buf, fc_buffer_t *out)
     if (buf->frames > ((1ULL << 36) - 1ULL)) {
         return FC_ERR_INVALID_ARG;
     }
+    /* The (size_t)buf->frames cast in the checked-size computation below
+       would truncate on a 32-bit size_t build for frames in
+       (SIZE_MAX, 2^36), letting a hand-built buffer pass the data_size
+       comparison with wrapped arithmetic. Reject before the cast. */
+    if (buf->frames > (uint64_t)((size_t)-1)) {
+        return FC_ERR_INVALID_ARG;
+    }
     in_bps = fc_audio_bytes_per_sample(buf->format);
     if (in_bps == 0u) {
         return FC_ERR_INVALID_ARG;

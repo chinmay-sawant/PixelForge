@@ -437,6 +437,21 @@ static void test_errors(void)
     fake.data_size = sizeof(dummy);
     CHECK(fc_flac_encode(&fake, &out) == FC_ERR_INVALID_ARG, "UNKNOWN format rejected");
 
+    /* frames = 2^32 with data_size 0: on a 32-bit size_t build the
+       (size_t)frames cast in the size check would truncate to 0 and
+       match data_size 0, passing validation before the cast guard. The
+       guard must reject it as INVALID_ARG on every width (on 64-bit the
+       data_size mismatch rejects it too). */
+    memset(&fake, 0, sizeof(fake));
+    fake.sample_rate = 44100;
+    fake.channels = 1;
+    fake.frames = 4294967296ULL;
+    fake.format = FC_AUDIO_FMT_S16;
+    fake.data = dummy;
+    fake.data_size = 0;
+    CHECK(fc_flac_encode(&fake, &out) == FC_ERR_INVALID_ARG && out.len == 0,
+          "frames 2^32 / data_size 0 rejected (size_t cast guard)");
+
     CHECK(fc_audio_create(44100, 1, FC_AUDIO_FMT_S16, 4, &buf) == FC_OK, "null path create");
     if (buf != NULL) {
         CHECK(fc_flac_encode_file(buf, NULL) == FC_ERR_INVALID_ARG, "encode_file NULL path");

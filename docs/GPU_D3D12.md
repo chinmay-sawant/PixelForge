@@ -180,3 +180,103 @@ feature the kernels want exists. Feature level 11_0 is a floor,
 not a promise about compute shader support on very old drivers.
 Check `CheckFeatureSupport` for the exact levels the kernels need
 before dispatching.
+
+## Wave 6 update: real compute path, compile-checked only
+
+Wave 6 replaced the probe in `src/gpu/fc_d3d12.c` with a real
+D3D12 compute path on the `_WIN32` plus `FC_GPU_ENABLED` branch. The
+earlier sections above describe the probe era. Where they say the
+entries only probe and return `FC_ERR_UNSUPPORTED`, the wave 6 path
+below now runs kernels. The stub branch (every non-Windows host, and
+Windows without `FC_GPU_ENABLED`) is unchanged and still returns
+`FC_ERR_UNSUPPORTED` with `*out` nulled.
+
+Runtime status has not changed in one respect: this code has still
+never run on Windows. What wave 6 adds is a compile check. The file
+now includes the real SDK headers under `_WIN32` (`<windows.h>`,
+`<dxgi1_6.h>`, `<d3d12.h>`, `<d3dcompiler.h>`, with `COBJMACROS` so
+the C method macros exist) and cross-compiles clean with MinGW-w64
+on the Linux host under `-std=c17 -Wall -Wextra -Wconversion`.
+Every COM call goes through the header vtables, so slot order and
+signatures are compiler-checked. Two spots skip the macros on
+purpose: the `ID3DBlob` method macros do not exist in the MinGW C
+headers, and the descriptor-heap handle getters return aggregates
+that both header sets model with a hidden out-parameter slot, so
+small helpers call those vtbl slots directly. The MSVC and Windows-runner steps
+in the CI plan above still remain, and until they pass the Windows
+path stays unverified at runtime.
+
+Per call, the path builds everything from scratch: it loads
+`dxgi.dll`, `d3d12.dll`, and `d3dcompiler_47.dll`, creates the
+factory, picks the first non-software adapter that yields an 11_0
+device, then creates a compute queue, allocator, command list, and
+fence. It compiles the embedded HLSL with `D3DCompile` for `cs_5_0`,
+serializes a root signature with three parameters (SRV descriptor
+table for the source buffer, UAV descriptor table for the
+destination buffer, and five 32-bit root constants), and creates the
+compute pipeline state. The source pixels are staged row by row
+into an UPLOAD-heap buffer, copied to a DEFAULT-heap buffer, and
+dispatched with 8x8 thread groups over the destination size. The
+result transitions to COPY_SOURCE, copies into a READBACK-heap
+buffer, and the CPU waits on the fence before copying rows back
+into a new `fc_image_t`. Every COM object is released in reverse
+creation order on every path, and the DLL handles are freed after
+the last release. One narrow exception: if a submission has been
+executed but its fence wait did not complete, the library handles
+stay loaded on purpose, because pending GPU work still holds COM
+references into those DLLs.
+
+Nothing at link time changes. The static `framecore` library does
+not link `dxgi.lib`, `d3d12.lib`, or `d3dcompiler.lib`, so
+`CreateDXGIFactory1`, `D3D12CreateDevice`,
+`D3D12SerializeRootSignature`, and `D3DCompile` are all resolved
+with `LoadLibraryW` and `GetProcAddress` at runtime. The function
+pointers use header types: `PFN_D3D12_CREATE_DEVICE` and
+`pD3DCompile` come from the headers, and the other two typedefs
+spell the header prototypes with header types. The file defines
+`INITGUID` before the SDK headers so this translation unit defines
+the `IID_*` constants from the headers instead of leaving them as
+externs for a GUID import library, and instead of hand-copying GUID
+values. The per-call setup cost is real, since shader compilation
+runs on every call. Caching the device, root signature, or pipeline
+is future work and needs a thread-safety plan first.
+
+Kernel coverage mirrors the Metal backend, with bicubic added:
+
+- Resize, nearest: a clamped centre gather, matching the CPU
+  nearest index.
+- Resize, bilinear: the CPU triangle kernel with support widening
+  on downscale, edge clamping, and weight renormalisation, written
+  as the separable 2D product the Metal kernel uses. The GPU works
+  in float where the CPU works in double, so results should sit
+  inside the documented plus-or-minus 2 per-channel tolerance.
+- Resize, bicubic: the same structure with the CPU Catmull-Rom
+  weights (`a = -0.5`, base radius 2, support widening on
+  downscale). Lanczos has no kernel and returns
+  `FC_ERR_UNSUPPORTED`. Extreme downscales whose direct tap product
+  exceeds 4096 also fall back, as they do in the Metal backend.
+- Box blur: a direct `(2r+1)^2` neighbourhood sum per pixel with
+  clamped edges and single final rounding, capped at radius 128 on
+  the host side. Larger radii fall back to the CPU separable kernel.
+
+Two input rules carry over from the Metal backend. The entry only
+accepts RGBA32 input, because `fc_accel.c` passes the caller's image
+through without converting, so any other format returns
+`FC_ERR_UNSUPPORTED` and the CPU path handles it. And every D3D12,
+DXGI, shader-compile, resource, fence, or mapping failure also
+returns `FC_ERR_UNSUPPORTED` instead of `FC_ERR_INTERNAL`. That is
+deliberate. `fc_accel.c` treats any non-UNSUPPORTED backend status
+as a hard error with no CPU fallback, so a driver quirk or a kernel
+bug would fail the whole operation. This backend is opportunistic
+acceleration, so failures fall back. Argument validation that
+matches the plain CPU APIs (NULL image, zero size, wrong stride,
+unknown filter, radius over 1024) still returns
+`FC_ERR_INVALID_ARG` before any D3D12 object exists.
+
+Enumeration is unchanged by wave 6. `fc_device_enumerate` still
+reports D3D12 as unavailable with `supports_compute == 0`, because
+the platform probe lives in `fc_platform_backends.c` and flipping
+it is a separate step. `fc_accel.c` already tries a present compute
+backend even while that flag lags, and falls back on
+`FC_ERR_UNSUPPORTED`, so the new kernels can be exercised by tests
+that request `FC_DEVICE_D3D12` once a Windows runner exists.

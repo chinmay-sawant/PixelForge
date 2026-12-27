@@ -6,6 +6,8 @@
 #include "framecore/fc_thread.h"
 #include "framecore/fc_transform.h"
 
+#include "../src/gpu/fc_accel_internal.h"
+
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -430,6 +432,395 @@ static void print_matrix(void)
     }
 }
 
+/* ---- Wave-6 additions (appended sections; bounded, see docs) ---- */
+
+/* Valid tiny Annex B H.264 AU: SPS+PPS+IDR (16x16, baseline x264 via
+ * ffmpeg/libx264, SEI stripped; 58 bytes). Generated in /tmp from a
+ * 1-frame 16x16 colour source and verified decodable by ffmpeg. */
+static const uint8_t kWave6H264Au[] = {
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0xc0, 0x44,
+    0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x08, 0x3c, 0x48,
+    0x99, 0x20, 0x00, 0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00,
+    0x00, 0x01, 0x65, 0x88, 0x84, 0x05, 0x7c, 0x46, 0x28, 0x00, 0x0b, 0x8c,
+    0xc7, 0x00, 0x01, 0x3a, 0x18, 0xe0, 0x00, 0x36, 0x0d, 0x80,
+};
+static const uint8_t kWave6Garbage[] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                                        0xcd, 0xef, 0x10, 0x32, 0x54, 0x76};
+
+typedef fc_status_t (*wave6_decode_fn)(const uint8_t *, size_t, const uint8_t *, size_t,
+                                       fc_image_t **);
+
+typedef struct {
+    const char *label;
+    wave6_decode_fn fn;
+    fc_status_t len0_status;    /* data!=NULL, len==0 */
+    fc_status_t cpnull_status;  /* cp_len>0, codec_private==NULL */
+    int data_null_clears_out;   /* 1: *out=NULLed; 0: *out left untouched */
+} wave6_decode_entry_t;
+
+/* Per-entry expectations read from the impls (fc_vaapi.c,
+ * fc_d3d11va.c, fc_videotoolbox.c, fc_mediacodec.c) on this Linux host:
+ * - vaapi (enabled or stub): out/data/len0/cpnull -> INVALID_ARG, *out
+ *   cleared first; garbage/valid -> UNSUPPORTED (no SPS / no /dev/dri
+ *   gate / probe-only stop).
+ * - d3d11va (wave-6 rewrite of fc_d3d11va.c): now matches vaapi
+ *   validation exactly -- out/data/len0/cpnull -> INVALID_ARG with
+ *   *out cleared; garbage/valid -> UNSUPPORTED on Linux (Windows
+ *   probe/decode path is _WIN32-only). An earlier wave-5-era version
+ *   ignored len/cp and did not clear *out on NULL data; that is no
+ *   longer the behaviour of the landed source.
+ * - videotoolbox (Linux stub; Apple branch validates the same way):
+ *   out/data/len0/cpnull -> INVALID_ARG (*out cleared).
+ * - mediacodec (Linux stub): same validation as videotoolbox. The
+ *   Android branch differs (len0 -> INVALID_FORMAT, cpnull ->
+ *   INVALID_ARG); guarded below so the Android build asserts its
+ *   own branch. */
+static const wave6_decode_entry_t kWave6DecodeEntries[] = {
+    {"vaapi", fc_gpu_vaapi_decode_frame, FC_ERR_INVALID_ARG, FC_ERR_INVALID_ARG, 1},
+    {"d3d11va", fc_gpu_d3d11va_decode_frame, FC_ERR_INVALID_ARG, FC_ERR_INVALID_ARG, 1},
+#if defined(__APPLE__)
+    {"videotoolbox", fc_gpu_videotoolbox_decode_frame, FC_ERR_INVALID_ARG,
+     FC_ERR_INVALID_ARG, 1},
+#else
+    {"videotoolbox", fc_gpu_videotoolbox_decode_frame, FC_ERR_INVALID_ARG,
+     FC_ERR_INVALID_ARG, 1},
+#endif
+#if defined(__ANDROID__)
+    {"mediacodec", fc_gpu_mediacodec_decode_frame, FC_ERR_INVALID_FORMAT,
+     FC_ERR_INVALID_ARG, 1},
+#else
+    {"mediacodec", fc_gpu_mediacodec_decode_frame, FC_ERR_INVALID_ARG, FC_ERR_INVALID_ARG, 1},
+#endif
+};
+
+static agg_t g_wave6_resize_agg;
+static agg_t g_wave6_blur_agg;
+static agg_t g_wave6_bicubic_agg;
+
+static fc_image_t *wave6_sentinel(void)
+{
+    return (fc_image_t *)(uintptr_t)0x1u;
+}
+
+static void wave6_decode_check(const char *entry_label, const char *scenario,
+                               fc_status_t got_status, fc_status_t expect_status,
+                               const fc_image_t *out_img, int expect_cleared)
+{
+    char text[256];
+
+    printf("WAVE6-DECODE entry=%s scenario=%s status=%d(%s) expect=%d(%s) out=%s\n",
+           entry_label, scenario, (int)got_status, fc_status_str(got_status),
+           (int)expect_status, fc_status_str(expect_status),
+           expect_cleared ? (out_img == NULL ? "null" : "non-null")
+                          : (out_img == wave6_sentinel() ? "untouched" : "other"));
+    snprintf(text, sizeof(text), "wave6 decode %s %s status", entry_label, scenario);
+    check(got_status == expect_status, text);
+    if (expect_cleared) {
+        snprintf(text, sizeof(text), "wave6 decode %s %s *out NULL", entry_label, scenario);
+        check(out_img == NULL, text);
+    }
+}
+
+static void run_wave6_decode(void)
+{
+    size_t ei;
+
+    printf("\n== WAVE6 video-decode entries ==\n");
+    for (ei = 0; ei < sizeof(kWave6DecodeEntries) / sizeof(kWave6DecodeEntries[0]); ei++) {
+        const wave6_decode_entry_t *e = &kWave6DecodeEntries[ei];
+        fc_image_t *img = NULL;
+        fc_status_t st;
+
+        /* NULL out pointer. */
+        st = e->fn(kWave6Garbage, sizeof(kWave6Garbage), NULL, 0u, NULL);
+        printf("WAVE6-DECODE entry=%s scenario=null-out status=%d(%s)\n", e->label, (int)st,
+               fc_status_str(st));
+        check(st == FC_ERR_INVALID_ARG, "wave6 decode null-out -> INVALID_ARG");
+
+        /* NULL data (nonzero len isolates the data check). */
+        img = wave6_sentinel();
+        st = e->fn(NULL, 4u, NULL, 0u, &img);
+        if (!e->data_null_clears_out) {
+            printf("WAVE6-DECODE-NOTE entry=%s null-data leaves *out untouched "
+                   "(deviation from other entries)\n",
+                   e->label);
+        }
+        wave6_decode_check(e->label, "null-data", st, FC_ERR_INVALID_ARG, img,
+                           e->data_null_clears_out);
+        if (!e->data_null_clears_out) {
+            char text[256];
+            snprintf(text, sizeof(text), "wave6 decode %s null-data *out untouched (actual)",
+                     e->label);
+            check(img == wave6_sentinel(), text);
+        }
+        if (img != NULL && img != wave6_sentinel()) {
+            fc_image_destroy(img);
+        }
+
+        /* Zero length with a valid data pointer. */
+        img = wave6_sentinel();
+        st = e->fn(kWave6Garbage, 0u, NULL, 0u, &img);
+        wave6_decode_check(e->label, "len0", st, e->len0_status, img, 1);
+        if (img != NULL && img != wave6_sentinel()) {
+            fc_image_destroy(img);
+        }
+
+        /* cp_len>0 with NULL codec_private. */
+        img = wave6_sentinel();
+        st = e->fn(kWave6Garbage, sizeof(kWave6Garbage), NULL, 3u, &img);
+        wave6_decode_check(e->label, "cpnull", st, e->cpnull_status, img, 1);
+        if (img != NULL && img != wave6_sentinel()) {
+            fc_image_destroy(img);
+        }
+
+        /* Garbage bytes: no usable SPS / stub -> UNSUPPORTED here. */
+        img = wave6_sentinel();
+        st = e->fn(kWave6Garbage, sizeof(kWave6Garbage), NULL, 0u, &img);
+        wave6_decode_check(e->label, "garbage", st, FC_ERR_UNSUPPORTED, img, 1);
+        if (img != NULL && img != wave6_sentinel()) {
+            fc_image_destroy(img);
+        }
+
+        /* Valid tiny Annex B AU: UNSUPPORTED on this host (no
+         * /dev/dri, no Apple/Windows/Android; VAAPI is probe-only
+         * even with a device) and *out NULL, no crash. */
+        img = wave6_sentinel();
+        st = e->fn(kWave6H264Au, sizeof(kWave6H264Au), NULL, 0u, &img);
+        wave6_decode_check(e->label, "valid-au", st, FC_ERR_UNSUPPORTED, img, 1);
+        if (img != NULL && img != wave6_sentinel()) {
+            fc_image_destroy(img);
+        }
+    }
+}
+
+static fc_image_t *make_wave6_image(uint32_t w, uint32_t h, fc_pixel_format_t fmt)
+{
+    fc_image_t *img = NULL;
+    uint32_t x;
+    uint32_t y;
+    int bpp;
+
+    if (fc_image_create(w, h, fmt, &img) != FC_OK || img == NULL) {
+        fc_image_destroy(img);
+        return NULL;
+    }
+    bpp = fc_image_bits_per_pixel(fmt) / 8;
+    if (bpp <= 0) {
+        fc_image_destroy(img);
+        return NULL;
+    }
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            uint8_t *px = img->data + (size_t)y * img->stride + (size_t)x * (size_t)bpp;
+            int c;
+            for (c = 0; c < bpp; c++) {
+                px[c] = (uint8_t)((x * 37u + y * 61u + (uint32_t)c * 101u + 13u) & 0xffu);
+            }
+        }
+    }
+    return img;
+}
+
+typedef struct {
+    const char *label;
+    fc_pixel_format_t format;
+} wave6_format_t;
+
+static const wave6_format_t kWave6Formats[] = {
+    {"GRAY8", FC_PIXFMT_GRAY8},
+    {"RGB24", FC_PIXFMT_RGB24},
+    {"RGBA32", FC_PIXFMT_RGBA32},
+    {"BGRA32", FC_PIXFMT_BGRA32},
+    {"GRAY_ALPHA8", FC_PIXFMT_GRAY_ALPHA8},
+};
+
+/* Vulkan entry format path (fc_vulkan_compute.c): RGBA32 native; every
+ * other valid format is converted CPU-side to RGBA32 before dispatch
+ * and back afterwards (fc_vkc_to_rgba32/from_rgba32). So all formats
+ * below take the same disjunctive assertion via evaluate_case:
+ * backend_used==CPU -> bitwise; ==VULKAN -> maxdiff<=2, mean<=0.5. */
+static void run_wave6_accel_format_matrix(void)
+{
+    static const struct {
+        const char *label;
+        uint32_t sw, sh, dw, dh;
+    } resize_sizes[] = {
+        {"1x1->1x1", 1u, 1u, 1u, 1u},
+        {"3x3->1x1", 3u, 3u, 1u, 1u},
+        {"31x17->13x9", 31u, 17u, 13u, 9u},
+    };
+    size_t fi;
+    size_t si;
+
+    memset(&g_wave6_resize_agg, 0, sizeof(g_wave6_resize_agg));
+    memset(&g_wave6_blur_agg, 0, sizeof(g_wave6_blur_agg));
+    memset(&g_wave6_bicubic_agg, 0, sizeof(g_wave6_bicubic_agg));
+
+    printf("\n== WAVE6 accel format matrix (requested=VULKAN, bilinear) ==\n");
+    for (fi = 0; fi < sizeof(kWave6Formats) / sizeof(kWave6Formats[0]); fi++) {
+        for (si = 0; si < sizeof(resize_sizes) / sizeof(resize_sizes[0]); si++) {
+            fc_image_t *src = make_wave6_image(resize_sizes[si].sw, resize_sizes[si].sh,
+                                               kWave6Formats[fi].format);
+            fc_image_t *expected = NULL;
+            fc_image_t *got = NULL;
+            fc_device_backend_t used = FC_USED_UNSET;
+            fc_status_t status;
+            char ctx[256];
+
+            check(src != NULL, "wave6 accel resize source created");
+            if (src == NULL) {
+                continue;
+            }
+            snprintf(ctx, sizeof(ctx), "wave6 resize fmt=%s %s filter=bilinear req=VULKAN",
+                     kWave6Formats[fi].label, resize_sizes[si].label);
+            if (fc_image_resize(src, resize_sizes[si].dw, resize_sizes[si].dh,
+                                FC_RESIZE_BILINEAR, &expected) != FC_OK ||
+                expected == NULL) {
+                check(0, "wave6 accel resize plain reference");
+                fc_image_destroy(src);
+                fc_image_destroy(expected);
+                continue;
+            }
+            status = fc_accel_resize(src, resize_sizes[si].dw, resize_sizes[si].dh,
+                                     FC_RESIZE_BILINEAR, FC_DEVICE_VULKAN, &got, &used);
+            printf("WAVE6-ACCEL resize fmt=%s %s used=%s status=%d\n",
+                   kWave6Formats[fi].label, resize_sizes[si].label,
+                   fc_device_backend_name(used), (int)status);
+            evaluate_case("resize", &g_wave6_resize_agg, FC_DEVICE_VULKAN, "VULKAN", status,
+                          used, got, expected, ctx);
+            fc_image_destroy(expected);
+            fc_image_destroy(got);
+            fc_image_destroy(src);
+        }
+    }
+
+    printf("== WAVE6 accel box_blur format matrix (requested=VULKAN, radius=1) ==\n");
+    for (fi = 0; fi < sizeof(kWave6Formats) / sizeof(kWave6Formats[0]); fi++) {
+        fc_image_t *src = make_wave6_image(31u, 17u, kWave6Formats[fi].format);
+        fc_image_t *expected = NULL;
+        fc_image_t *got = NULL;
+        fc_device_backend_t used = FC_USED_UNSET;
+        fc_status_t status;
+        char ctx[256];
+
+        check(src != NULL, "wave6 accel blur source created");
+        if (src == NULL) {
+            continue;
+        }
+        snprintf(ctx, sizeof(ctx), "wave6 box_blur fmt=%s 31x17 radius=1 req=VULKAN",
+                 kWave6Formats[fi].label);
+        if (fc_image_box_blur(src, 1u, &expected) != FC_OK || expected == NULL) {
+            check(0, "wave6 accel blur plain reference");
+            fc_image_destroy(src);
+            fc_image_destroy(expected);
+            continue;
+        }
+        status = fc_accel_box_blur(src, 1u, FC_DEVICE_VULKAN, &got, &used);
+        printf("WAVE6-ACCEL box_blur fmt=%s 31x17 radius=1 used=%s status=%d\n",
+               kWave6Formats[fi].label, fc_device_backend_name(used), (int)status);
+        evaluate_case("box_blur", &g_wave6_blur_agg, FC_DEVICE_VULKAN, "VULKAN", status, used,
+                      got, expected, ctx);
+        fc_image_destroy(expected);
+        fc_image_destroy(got);
+        fc_image_destroy(src);
+    }
+    /* 1x1 blur edge (RGBA32 only, keeps the case count bounded). */
+    {
+        fc_image_t *src = make_wave6_image(1u, 1u, FC_PIXFMT_RGBA32);
+        fc_image_t *expected = NULL;
+        fc_image_t *got = NULL;
+        fc_device_backend_t used = FC_USED_UNSET;
+        fc_status_t status;
+
+        check(src != NULL, "wave6 accel blur 1x1 source created");
+        if (src != NULL &&
+            fc_image_box_blur(src, 1u, &expected) == FC_OK && expected != NULL) {
+            status = fc_accel_box_blur(src, 1u, FC_DEVICE_VULKAN, &got, &used);
+            printf("WAVE6-ACCEL box_blur fmt=RGBA32 1x1 radius=1 used=%s status=%d\n",
+                   fc_device_backend_name(used), (int)status);
+            evaluate_case("box_blur", &g_wave6_blur_agg, FC_DEVICE_VULKAN, "VULKAN", status,
+                          used, got, expected,
+                          "wave6 box_blur fmt=RGBA32 1x1 radius=1 req=VULKAN");
+        } else {
+            check(0, "wave6 accel blur 1x1 plain reference");
+        }
+        fc_image_destroy(expected);
+        fc_image_destroy(got);
+        fc_image_destroy(src);
+    }
+}
+
+static void run_wave6_bicubic_vulkan(void)
+{
+    static const struct {
+        const char *label;
+        fc_pixel_format_t format;
+        uint32_t sw, sh, dw, dh;
+    } cases[] = {
+        {"RGBA32", FC_PIXFMT_RGBA32, 31u, 17u, 13u, 9u},
+        {"GRAY8", FC_PIXFMT_GRAY8, 31u, 17u, 13u, 9u},
+        {"RGB24", FC_PIXFMT_RGB24, 3u, 3u, 1u, 1u},
+    };
+    size_t i;
+
+    /* Disjunctive assertion (evaluate_case): backend_used==VULKAN ->
+     * tolerance<=2/mean<=0.5; ==CPU -> bitwise. Wave-6 G1 landed a
+     * Vulkan bicubic kernel (fc_spirv_resize_*_bicubic), so GPU-ON
+     * is expected to report VULKAN; GPU-OFF stubs fall back to CPU.
+     * Either consistent outcome passes. */
+    printf("== WAVE6 bicubic via VULKAN (disjunctive) ==\n");
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        fc_image_t *src = make_wave6_image(cases[i].sw, cases[i].sh, cases[i].format);
+        fc_image_t *expected = NULL;
+        fc_image_t *got = NULL;
+        fc_device_backend_t used = FC_USED_UNSET;
+        fc_status_t status;
+        char ctx[256];
+        int maxdiff = -1;
+        double mean = 0.0;
+        unsigned long long sum = 0u;
+
+        check(src != NULL, "wave6 bicubic source created");
+        if (src == NULL) {
+            continue;
+        }
+        snprintf(ctx, sizeof(ctx), "wave6 bicubic fmt=%s %ux%u->%ux%u req=VULKAN",
+                 cases[i].label, cases[i].sw, cases[i].sh, cases[i].dw, cases[i].dh);
+        if (fc_image_resize(src, cases[i].dw, cases[i].dh, FC_RESIZE_BICUBIC, &expected) !=
+                FC_OK ||
+            expected == NULL) {
+            check(0, "wave6 bicubic plain reference");
+            fc_image_destroy(src);
+            fc_image_destroy(expected);
+            continue;
+        }
+        status = fc_accel_resize(src, cases[i].dw, cases[i].dh, FC_RESIZE_BICUBIC,
+                                 FC_DEVICE_VULKAN, &got, &used);
+        if (status == FC_OK && got != NULL) {
+            compute_stats2(got, expected, &maxdiff, &mean, &sum);
+        }
+        printf("WAVE6-BICUBIC fmt=%s %ux%u->%ux%u used=%s status=%d maxdiff=%d mean=%.4f\n",
+               cases[i].label, cases[i].sw, cases[i].sh, cases[i].dw, cases[i].dh,
+               fc_device_backend_name(used), (int)status, maxdiff, mean);
+        evaluate_case("resize", &g_wave6_bicubic_agg, FC_DEVICE_VULKAN, "VULKAN", status, used,
+                      got, expected, ctx);
+        fc_image_destroy(expected);
+        fc_image_destroy(got);
+        fc_image_destroy(src);
+    }
+}
+
+static void run_wave6_sections(void)
+{
+    run_wave6_decode();
+    run_wave6_accel_format_matrix();
+    run_wave6_bicubic_vulkan();
+    printf("\n== WAVE6_MATRIX ==\n");
+    print_matrix_row("resize", &g_wave6_resize_agg, "VULKAN", FC_DEVICE_VULKAN);
+    print_matrix_row("box_blur", &g_wave6_blur_agg, "VULKAN", FC_DEVICE_VULKAN);
+    print_matrix_row("bicubic", &g_wave6_bicubic_agg, "VULKAN", FC_DEVICE_VULKAN);
+}
+
 int main(void)
 {
     static const char *const corpus_names[NB_CORPUS] = {
@@ -516,6 +907,10 @@ int main(void)
     }
     fc_image_destroy(extreme);
     extreme = NULL;
+
+    /* Wave-6 appended sections (decode entries, format matrix, bicubic);
+     * run before the pool shutdown/leak check below. */
+    run_wave6_sections();
 
     /* Wave-2 lesson: shut the lazily created default pool down before
        the final leak stats so its allocations are not counted live. */

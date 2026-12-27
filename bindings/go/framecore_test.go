@@ -182,6 +182,122 @@ func TestAudioWAV(t *testing.T) {
 	}
 }
 
+func TestStatusCanceledSynced(t *testing.T) {
+	// fc_error.h gained FC_ERR_CANCELED = -11 in wave 5.
+	if StatusCanceled != Status(-11) {
+		t.Errorf("StatusCanceled = %d, want -11", StatusCanceled)
+	}
+	if got := StatusCanceled.Error(); got == "" || got == "unknown error" {
+		t.Errorf("StatusCanceled.Error() = %q, want a specific message", got)
+	}
+}
+
+func TestAfterCloseAndNilGuards(t *testing.T) {
+	img := mustImage(t, 2, 2, FormatRGBA32)
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Errorf("second Close = %v, want nil (idempotent)", err)
+	}
+	if _, _, _, _, err := img.Pixel(0, 0); err == nil {
+		t.Error("Pixel after Close: no error")
+	}
+	if err := img.SetPixel(0, 0, 1, 2, 3, 4); err == nil {
+		t.Error("SetPixel after Close: no error")
+	}
+	if _, err := img.EncodePNG(); err == nil {
+		t.Error("EncodePNG after Close: no error")
+	}
+	if _, err := img.EncodeJPEG(90); err == nil {
+		t.Error("EncodeJPEG after Close: no error")
+	}
+	if _, err := img.Clone(); err == nil {
+		t.Error("Clone after Close: no error")
+	}
+	if _, err := img.Convert(FormatGray8); err == nil {
+		t.Error("Convert after Close: no error")
+	}
+	if img.Width() != 0 || img.Height() != 0 || img.Format() != FormatUnknown {
+		t.Error("accessors after Close should report zero values")
+	}
+
+	ab, err := NewAudioBuffer(8000, 1, AudioFormatS16, 4)
+	if err != nil {
+		t.Fatalf("NewAudioBuffer: %v", err)
+	}
+	if err := ab.Close(); err != nil {
+		t.Fatalf("audio Close: %v", err)
+	}
+	if err := ab.Close(); err != nil {
+		t.Errorf("second audio Close = %v, want nil", err)
+	}
+	if _, err := ab.GetSampleF32(0, 0); err == nil {
+		t.Error("GetSampleF32 after Close: no error")
+	}
+	if err := ab.SetSampleF32(0, 0, 0.5); err == nil {
+		t.Error("SetSampleF32 after Close: no error")
+	}
+	if _, err := ab.EncodeWAV(); err == nil {
+		t.Error("EncodeWAV after Close: no error")
+	}
+	if _, err := ab.Convert(AudioFormatF32); err == nil {
+		t.Error("Convert after Close: no error")
+	}
+
+	var nilImg *Image
+	if nilImg.Width() != 0 || nilImg.Height() != 0 {
+		t.Error("nil Image accessors should report 0")
+	}
+	if _, _, _, _, err := nilImg.Pixel(0, 0); err == nil {
+		t.Error("nil Pixel: no error")
+	}
+	if err := nilImg.Close(); err != nil {
+		t.Errorf("nil Close = %v, want nil", err)
+	}
+
+	var nilAudio *AudioBuffer
+	if _, err := nilAudio.GetSampleF32(0, 0); err == nil {
+		t.Error("nil GetSampleF32: no error")
+	}
+	if _, err := nilAudio.EncodeWAV(); err == nil {
+		t.Error("nil EncodeWAV: no error")
+	}
+}
+
+func TestEmptyDecodeIsError(t *testing.T) {
+	if _, err := DecodePNG(nil); err == nil {
+		t.Error("DecodePNG(nil): no error")
+	}
+	if _, err := DecodePNG([]byte{}); err == nil {
+		t.Error("DecodePNG(empty): no error")
+	}
+	if _, err := DecodeJPEG(nil); err == nil {
+		t.Error("DecodeJPEG(nil): no error")
+	}
+	if _, err := DecodeWAV(nil); err == nil {
+		t.Error("DecodeWAV(nil): no error")
+	}
+	// A zero-frame buffer must encode/decode cleanly, not crash.
+	ab, err := NewAudioBuffer(8000, 1, AudioFormatS16, 0)
+	if err != nil {
+		t.Fatalf("NewAudioBuffer(frames=0): %v", err)
+	}
+	defer ab.Close()
+	wav, err := ab.EncodeWAV()
+	if err != nil {
+		t.Fatalf("EncodeWAV(frames=0): %v", err)
+	}
+	dec, err := DecodeWAV(wav)
+	if err != nil {
+		t.Fatalf("DecodeWAV(frames=0): %v", err)
+	}
+	defer dec.Close()
+	if dec.Frames() != 0 {
+		t.Errorf("decoded frames = %d, want 0", dec.Frames())
+	}
+}
+
 func TestStatusErrorString(t *testing.T) {
 	if got := Status(-999).Error(); got != "unknown error" {
 		t.Errorf("Status(-999).Error() = %q, want %q", got, "unknown error")

@@ -1,28 +1,39 @@
 #include "fc_accel_internal.h"
+#include "framecore/fc_error.h"
+#include "framecore/fc_image.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 /* VideoToolbox hardware H.264 decode entry point (see
-   fc_accel_internal.h). Scope on Apple is probe-level only: this file
-   dlopens the VideoToolbox/CoreMedia/CoreVideo/CoreFoundation
-   frameworks and the ObjC runtime, resolves every symbol a real decode
-   path needs, and calls VTIsHardwareDecodeSupported for H.264, then
-   still returns FC_ERR_UNSUPPORTED. Frame submission is not wired
-   because VTDecompressionSessionDecodeFrame takes a block-typed output
-   callback, which a .c file compiled without -fblocks cannot form.
-   See docs/GPU_VIDEOTOOLBOX.md for the remaining steps. Everywhere
-   else (including Linux with FC_GPU_ENABLED) this is an honest stub. */
+   fc_accel_internal.h). On Apple with FC_GPU_ENABLED this dlopens the
+   VideoToolbox/CoreMedia/CoreVideo/CoreFoundation frameworks, builds
+   an H.264 format description from the parameter sets, submits one
+   access unit through a VTDecompressionSession, and converts the
+   delivered CVPixelBuffer to RGB24. The output callback is an Apple
+   block, so this translation unit needs clang -fblocks on macOS:
+   set_source_files_properties(src/gpu/fc_videotoolbox.c PROPERTIES
+   COMPILE_OPTIONS -fblocks) in an if(APPLE) guard (CMake change owned
+   by the integration step; see docs/GPU_VIDEOTOOLBOX.md). Block syntax
+   appears only inside the Apple branch below, so the Linux stub still
+   compiles as plain C. This branch is UNVERIFIED on a Mac (developed
+   on a Linux host with no Apple SDK): treat every failure path as
+   FC_ERR_UNSUPPORTED so callers fall back to the CPU decoder.
+   Everywhere else this is an honest stub. */
 
 #if defined(FC_GPU_ENABLED) && defined(__APPLE__)
 
 #include <dlfcn.h>
+#include <stdlib.h>
 
 /* Minimal locally declared Apple types. No SDK headers are included;
    opaque reference types are void* aliases and only the signatures
-   needed to resolve (and, for two symbols, call) through dlsym are
-   modelled. */
+   used here are modelled. Signatures follow the VideoToolbox /
+   CoreMedia headers as mirrored in public bindings: session creation
+   takes a plain-C-function callback RECORD (or NULL when the per-frame
+   block form VTDecompressionSessionDecodeFrameWithOutputHandler is
+   used), and CMSampleTimingInfo is {presentation, decode, duration}. */
 
 typedef void *fc_vtb_cf_type_ref_t;
 typedef void *fc_vtb_cf_allocator_ref_t;
@@ -38,8 +49,14 @@ typedef uint32_t fc_vtb_codec_type_t;
 /* kCMVideoCodecType_H264 ('h264'). */
 #define FC_VTB_CODEC_TYPE_H264 0x68323634u
 
-/* CMTime layout (value, timescale, flags, epoch), modelled for the
-   CMSampleBufferCreate signature below. */
+/* CVPixelFormatType fourccs handled in the conversion step. */
+#define FC_VTB_PIXFMT_420F_PLANAR 0x34323066u       /* '420f' */
+#define FC_VTB_PIXFMT_420V_BIPLANAR 0x34323076u     /* '420v' */
+
+/* kCVPixelBufferLock_ReadOnly. */
+#define FC_VTB_PIXEL_LOCK_READONLY 1u
+
+/* CMTime layout (value, timescale, flags, epoch). */
 typedef struct {
     int64_t value;
     int32_t timescale;
@@ -47,70 +64,78 @@ typedef struct {
     int64_t epoch;
 } fc_vtb_cm_time_t;
 
-/* CMSampleTimingInfo: three CMTimes. */
+/* CMSampleTimingInfo: presentation, decode, duration (header order). */
 typedef struct {
-    fc_vtb_cm_time_t duration;
     fc_vtb_cm_time_t presentation_ts;
     fc_vtb_cm_time_t decode_ts;
+    fc_vtb_cm_time_t duration;
 } fc_vtb_cm_sample_timing_info_t;
 
-typedef void (*fc_vtb_cm_make_data_ready_callback_fn)(
-    fc_vtb_sample_buffer_ref_t sample_buffer, void *refcon,
-    fc_vtb_os_status_t status);
-
-/* The C callback wrapped by VTDecompressionSessionOutputCallback
-   (the struct handed to VTDecompressionSessionCreate). */
+/* Plain-C session callback record accepted by
+   VTDecompressionSessionCreate. Passed as NULL here because delivery
+   uses the per-frame block instead; modelled so the create signature
+   matches the real header. */
 typedef void (*fc_vtb_vt_output_callback_fn)(
-    void *refcon, void *source_frame_refcon, fc_vtb_os_status_t status,
-    uint32_t decode_info_flags, fc_vtb_pixel_buffer_ref_t image_buffer,
+    void *decompression_output_refcon, void *source_frame_refcon,
+    fc_vtb_os_status_t status, uint32_t info_flags,
+    fc_vtb_pixel_buffer_ref_t image_buffer,
     fc_vtb_cm_time_t presentation_ts, fc_vtb_cm_time_t duration);
 
 typedef struct {
     fc_vtb_vt_output_callback_fn callback;
-    void *refcon;
-} fc_vtb_vt_output_callback_t;
+    void *decompression_output_refcon;
+} fc_vtb_vt_output_callback_record_t;
 
-/* VideoToolbox. VTIsHardwareDecodeSupported returns a Boolean, which
-   is unsigned char on Apple platforms. */
+/* Per-frame output handler block delivered to
+   VTDecompressionSessionDecodeFrameWithOutputHandler. Parameter order
+   matches the header: status, info flags, image buffer, presentation
+   timestamp, presentation duration. Naming this type (and the literal
+   in fc_gpu_videotoolbox_decode_frame) is what requires -fblocks. */
+typedef void (^fc_vtb_output_handler_block_t)(
+    fc_vtb_os_status_t status, uint32_t info_flags,
+    fc_vtb_pixel_buffer_ref_t image_buffer,
+    fc_vtb_cm_time_t presentation_ts, fc_vtb_cm_time_t duration);
+
+/* VideoToolbox. VTIsHardwareDecodeSupported returns a Boolean
+   (unsigned char). */
 typedef unsigned char (*fc_vtb_vt_is_hw_decode_supported_fn)(
     fc_vtb_codec_type_t codec_type);
 typedef fc_vtb_os_status_t (*fc_vtb_vt_session_create_fn)(
     fc_vtb_cf_allocator_ref_t allocator,
-    fc_vtb_cf_dictionary_ref_t image_buffer_attributes,
     fc_vtb_format_desc_ref_t format_description,
-    fc_vtb_cf_dictionary_ref_t decoded_image_buffer_attributes,
-    const fc_vtb_vt_output_callback_t *output_callback, void *refcon,
+    fc_vtb_cf_dictionary_ref_t video_decoder_specification,
+    fc_vtb_cf_dictionary_ref_t image_buffer_attributes,
+    const fc_vtb_vt_output_callback_record_t *output_callback,
     fc_vtb_session_ref_t *session_out);
-/* The output callback of DecodeFrame is a block
-   (VTDecompressionOutputCallbackBlock); it is modelled as void*
-   because a block type cannot be named in a TU compiled without
-   -fblocks, and this probe never calls the function. */
-typedef fc_vtb_os_status_t (*fc_vtb_vt_session_decode_frame_fn)(
+typedef fc_vtb_os_status_t (*fc_vtb_vt_decode_with_handler_fn)(
     fc_vtb_session_ref_t session, fc_vtb_sample_buffer_ref_t sample_buffer,
-    uint32_t decode_flags, void *output_callback_block, void *refcon);
+    uint32_t decode_flags, uint32_t *info_flags_out,
+    fc_vtb_output_handler_block_t output_handler);
 typedef void (*fc_vtb_vt_session_invalidate_fn)(fc_vtb_session_ref_t session);
-typedef void (*fc_vtb_vt_session_wait_fn)(fc_vtb_session_ref_t session);
+typedef fc_vtb_os_status_t (*fc_vtb_vt_session_wait_fn)(
+    fc_vtb_session_ref_t session);
 
-/* CoreMedia. */
+/* CoreMedia. NALUnitHeaderLength is the length-field size used in the
+   sample buffer; this file always emits 4-byte lengths, so it is 4. */
 typedef fc_vtb_os_status_t (*fc_vtb_cm_format_desc_h264_fn)(
     fc_vtb_cf_allocator_ref_t allocator, size_t parameter_set_count,
     const uint8_t *const *parameter_set_pointers,
-    const size_t *parameter_set_sizes, int nal_unit_header_length,
+    const size_t *parameter_set_sizes, int32_t nal_unit_header_length,
     fc_vtb_format_desc_ref_t *format_desc_out);
+/* memory_block NULL allocates block_length bytes of block-buffer-owned
+   storage, which CMBlockBufferReplaceDataBytes then fills. */
 typedef fc_vtb_os_status_t (*fc_vtb_cm_block_buffer_create_fn)(
     fc_vtb_cf_allocator_ref_t allocator, void *memory_block,
     size_t block_length, fc_vtb_cf_allocator_ref_t block_allocator,
-    fc_vtb_cf_allocator_ref_t custom_block_source, size_t offset_to_data,
+    const void *custom_block_source, size_t offset_to_data,
     size_t data_length, uint32_t flags, fc_vtb_block_buffer_ref_t *out);
-typedef fc_vtb_os_status_t (*fc_vtb_cm_block_buffer_append_fn)(
-    fc_vtb_block_buffer_ref_t block_buffer, const void *const *memory_blocks,
-    size_t offset_to_data, size_t data_length, size_t block_count,
-    fc_vtb_block_buffer_ref_t *out);
+typedef fc_vtb_os_status_t (*fc_vtb_cm_block_buffer_replace_fn)(
+    const void *data_bytes, fc_vtb_block_buffer_ref_t block_buffer,
+    size_t offset_to_data, size_t data_length);
 typedef fc_vtb_os_status_t (*fc_vtb_cm_sample_buffer_create_fn)(
     fc_vtb_cf_allocator_ref_t allocator,
     fc_vtb_block_buffer_ref_t data_buffer, unsigned char make_data_ready,
-    fc_vtb_cm_make_data_ready_callback_fn make_data_ready_callback,
-    void *make_data_ready_refcon,
+    void *make_data_ready_callback, void *make_data_ready_refcon,
     fc_vtb_format_desc_ref_t format_description, size_t num_samples,
     size_t num_sample_timing_entries,
     const fc_vtb_cm_sample_timing_info_t *sample_timing_array,
@@ -129,9 +154,9 @@ typedef void *(*fc_vtb_cv_pixel_buffer_get_plane_fn)(
 typedef size_t (*fc_vtb_cv_pixel_buffer_get_plane_stride_fn)(
     fc_vtb_pixel_buffer_ref_t pixel_buffer, size_t plane_index);
 
-/* CoreFoundation / ObjC runtime. */
+/* CoreFoundation. */
 typedef void (*fc_vtb_cf_release_fn)(fc_vtb_cf_type_ref_t value);
-typedef void *(*fc_vtb_objc_get_class_fn)(const char *class_name);
+typedef fc_vtb_cf_type_ref_t (*fc_vtb_cf_retain_fn)(fc_vtb_cf_type_ref_t value);
 
 /* dlsym yields void*; memcpy into the typed pointer avoids the
    pedantic object-to-function-pointer conversion. */
@@ -140,6 +165,31 @@ typedef void *(*fc_vtb_objc_get_class_fn)(const char *class_name);
         void *fc_vtb_raw = dlsym((handle), (symbol_name));                  \
         memcpy(&(out_var), &fc_vtb_raw, sizeof(out_var));                   \
     } while (0)
+
+typedef struct {
+    void *vt_handle;
+    void *cm_handle;
+    void *cv_handle;
+    void *cf_handle;
+    fc_vtb_vt_is_hw_decode_supported_fn is_hw_supported;
+    fc_vtb_vt_session_create_fn session_create;
+    fc_vtb_vt_decode_with_handler_fn decode_with_handler;
+    fc_vtb_vt_session_invalidate_fn session_invalidate;
+    fc_vtb_vt_session_wait_fn session_wait;
+    fc_vtb_cm_format_desc_h264_fn format_desc_h264;
+    fc_vtb_cm_block_buffer_create_fn block_buffer_create;
+    fc_vtb_cm_block_buffer_replace_fn block_buffer_replace;
+    fc_vtb_cm_sample_buffer_create_fn sample_buffer_create;
+    fc_vtb_cv_pixel_buffer_get_size_fn pixel_get_width;
+    fc_vtb_cv_pixel_buffer_get_size_fn pixel_get_height;
+    fc_vtb_cv_pixel_buffer_get_format_fn pixel_get_format;
+    fc_vtb_cv_pixel_buffer_lock_fn pixel_lock;
+    fc_vtb_cv_pixel_buffer_lock_fn pixel_unlock;
+    fc_vtb_cv_pixel_buffer_get_plane_fn pixel_get_plane;
+    fc_vtb_cv_pixel_buffer_get_plane_stride_fn pixel_get_plane_stride;
+    fc_vtb_cf_release_fn cf_release;
+    fc_vtb_cf_retain_fn cf_retain;
+} fc_vtb_api_t;
 
 static uint8_t fc_vtb_clip8(int value)
 {
@@ -152,14 +202,9 @@ static uint8_t fc_vtb_clip8(int value)
     return (uint8_t)value;
 }
 
-/* Staged for the decode wiring in docs/GPU_VIDEOTOOLBOX.md: planar
-   I420 (Y plane, then U/V planes at half resolution, nearest chroma)
-   to RGB24 using the BT.601 limited-range formula pattern from
-   fc_h264.c. Not called yet: no CVPixelBuffer exists until a decode
-   session is submitted, which the block callback currently prevents. */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((unused))
-#endif
+/* Planar I420 (Y plane, then U/V planes at half resolution, nearest
+   chroma) to RGB24 using the BT.601 limited-range formula pattern from
+   fc_h264.c. Used for '420f' pixel buffers. */
 static fc_status_t fc_vtb_yuv420p_to_rgb24(uint32_t width, uint32_t height,
                                            const uint8_t *y_plane,
                                            size_t y_stride,
@@ -214,150 +259,461 @@ static fc_status_t fc_vtb_yuv420p_to_rgb24(uint32_t width, uint32_t height,
     return FC_OK;
 }
 
-/* Probe: dlopen every framework a decode path needs, resolve each
-   symbol, call VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
-   and objc_getClass for the dictionary/number classes a session
-   attribute dict would need. Returns 1 only when the probe completed
-   (all symbols resolved, hardware query made); *hw_supported_out then
-   reports the query result. Everything else is resolved for presence
-   only and reserved for the decode wiring. */
-static int fc_vtb_probe_hardware_decode(int *hw_supported_out)
+/* Bi-planar 4:2:0 ('420v'): Y plane plus one plane of interleaved
+   Cb/Cr pairs (Cb first) at half resolution. Same BT.601 limited
+   formula as the planar helper. */
+static fc_status_t fc_vtb_biplanar420_to_rgb24(uint32_t width, uint32_t height,
+                                               const uint8_t *y_plane,
+                                               size_t y_stride,
+                                               const uint8_t *cbcr_plane,
+                                               size_t cbcr_stride,
+                                               fc_image_t **out)
 {
-    void *vt_handle = NULL;
-    void *cm_handle = NULL;
-    void *cv_handle = NULL;
-    void *cf_handle = NULL;
-    void *objc_handle = NULL;
+    fc_status_t status;
+    fc_image_t *image = NULL;
+    uint32_t x;
+    uint32_t y;
+    uint32_t chroma_width;
 
-    fc_vtb_vt_is_hw_decode_supported_fn is_hw_supported = NULL;
-    fc_vtb_vt_session_create_fn session_create = NULL;
-    fc_vtb_vt_session_decode_frame_fn session_decode_frame = NULL;
-    fc_vtb_vt_session_invalidate_fn session_invalidate = NULL;
-    fc_vtb_vt_session_wait_fn session_wait = NULL;
-    fc_vtb_cm_format_desc_h264_fn format_desc_h264 = NULL;
-    fc_vtb_cm_block_buffer_create_fn block_buffer_create = NULL;
-    fc_vtb_cm_block_buffer_append_fn block_buffer_append = NULL;
-    fc_vtb_cm_sample_buffer_create_fn sample_buffer_create = NULL;
-    fc_vtb_cv_pixel_buffer_get_size_fn pixel_get_width = NULL;
-    fc_vtb_cv_pixel_buffer_get_size_fn pixel_get_height = NULL;
-    fc_vtb_cv_pixel_buffer_get_format_fn pixel_get_format = NULL;
-    fc_vtb_cv_pixel_buffer_lock_fn pixel_lock = NULL;
-    fc_vtb_cv_pixel_buffer_lock_fn pixel_unlock = NULL;
-    fc_vtb_cv_pixel_buffer_get_plane_fn pixel_get_plane = NULL;
-    fc_vtb_cv_pixel_buffer_get_plane_stride_fn pixel_get_plane_stride = NULL;
-    fc_vtb_cf_release_fn cf_release = NULL;
-    fc_vtb_objc_get_class_fn objc_get_class = NULL;
-
-    int probe_ok = 0;
-
-    if (hw_supported_out != NULL) {
-        *hw_supported_out = 0;
+    if (out == NULL) {
+        return FC_ERR_INVALID_ARG;
     }
+    *out = NULL;
+    if (y_plane == NULL || cbcr_plane == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    status = fc_image_validate_dimensions(width, height);
+    if (status != FC_OK) {
+        return status;
+    }
+    chroma_width = (width + 1u) / 2u;
+    if (y_stride < (size_t)width ||
+        cbcr_stride < (size_t)chroma_width * 2u) {
+        return FC_ERR_INVALID_ARG;
+    }
+    status = fc_image_create(width, height, FC_PIXFMT_RGB24, &image);
+    if (status != FC_OK) {
+        return status;
+    }
+    for (y = 0; y < height; y++) {
+        uint8_t *dst_row = image->data + (size_t)y * image->stride;
+        const uint8_t *y_row = y_plane + (size_t)y * y_stride;
+        const uint8_t *c_row =
+            cbcr_plane + (size_t)(y / 2u) * cbcr_stride;
+        for (x = 0; x < width; x++) {
+            int yy = (int)y_row[x] - 16;
+            int cbc = (int)c_row[(size_t)(x / 2u) * 2u] - 128;
+            int crc = (int)c_row[(size_t)(x / 2u) * 2u + 1u] - 128;
+            uint8_t *dst = dst_row + (size_t)x * 3u;
+            dst[0] = fc_vtb_clip8((298 * yy + 409 * crc + 128) >> 8);
+            dst[1] = fc_vtb_clip8((298 * yy - 100 * cbc - 208 * crc + 128) >> 8);
+            dst[2] = fc_vtb_clip8((298 * yy + 516 * cbc + 128) >> 8);
+        }
+    }
+    *out = image;
+    return FC_OK;
+}
 
-    vt_handle = dlopen(
+/* Loads every framework and symbol the decode path needs. Returns 1
+   only when all handles opened and every symbol resolved; the caller
+   releases retained objects before fc_vtb_api_unload dlcloses. */
+static int fc_vtb_api_load(fc_vtb_api_t *api)
+{
+    if (api == NULL) {
+        return 0;
+    }
+    memset(api, 0, sizeof(*api));
+
+    api->vt_handle = dlopen(
         "/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
         RTLD_NOW);
-    if (vt_handle == NULL) {
-        goto fc_vtb_probe_done;
+    if (api->vt_handle == NULL) {
+        goto fc_vtb_load_failed;
     }
-    cm_handle = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia",
-                       RTLD_NOW);
-    if (cm_handle == NULL) {
-        goto fc_vtb_probe_done;
+    api->cm_handle = dlopen(
+        "/System/Library/Frameworks/CoreMedia.framework/CoreMedia",
+        RTLD_NOW);
+    if (api->cm_handle == NULL) {
+        goto fc_vtb_load_failed;
     }
-    cv_handle = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo",
-                       RTLD_NOW);
-    if (cv_handle == NULL) {
-        goto fc_vtb_probe_done;
+    api->cv_handle = dlopen(
+        "/System/Library/Frameworks/CoreVideo.framework/CoreVideo",
+        RTLD_NOW);
+    if (api->cv_handle == NULL) {
+        goto fc_vtb_load_failed;
     }
-    cf_handle = dlopen(
+    api->cf_handle = dlopen(
         "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
         RTLD_NOW);
-    if (cf_handle == NULL) {
-        goto fc_vtb_probe_done;
-    }
-    objc_handle = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
-    if (objc_handle == NULL) {
-        goto fc_vtb_probe_done;
+    if (api->cf_handle == NULL) {
+        goto fc_vtb_load_failed;
     }
 
-    FC_VTB_RESOLVE(vt_handle, "VTIsHardwareDecodeSupported", is_hw_supported);
-    FC_VTB_RESOLVE(vt_handle, "VTDecompressionSessionCreate", session_create);
-    FC_VTB_RESOLVE(vt_handle, "VTDecompressionSessionDecodeFrame",
-                   session_decode_frame);
-    FC_VTB_RESOLVE(vt_handle, "VTDecompressionSessionInvalidate",
-                   session_invalidate);
-    FC_VTB_RESOLVE(vt_handle, "VTDecompressionSessionWaitForAsynchronousFrames",
-                   session_wait);
-    FC_VTB_RESOLVE(cm_handle, "CMFormatDescriptionCreateFromH264ParameterSets",
-                   format_desc_h264);
-    FC_VTB_RESOLVE(cm_handle, "CMBlockBufferCreateWithMemoryBlock",
-                   block_buffer_create);
-    FC_VTB_RESOLVE(cm_handle, "CMBlockBufferAppendMemoryBlocks",
-                   block_buffer_append);
-    FC_VTB_RESOLVE(cm_handle, "CMSampleBufferCreate", sample_buffer_create);
-    FC_VTB_RESOLVE(cv_handle, "CVPixelBufferGetWidth", pixel_get_width);
-    FC_VTB_RESOLVE(cv_handle, "CVPixelBufferGetHeight", pixel_get_height);
-    FC_VTB_RESOLVE(cv_handle, "CVPixelBufferGetPixelFormatType",
-                   pixel_get_format);
-    FC_VTB_RESOLVE(cv_handle, "CVPixelBufferLockBaseAddress", pixel_lock);
-    FC_VTB_RESOLVE(cv_handle, "CVPixelBufferUnlockBaseAddress", pixel_unlock);
-    FC_VTB_RESOLVE(cv_handle, "CVPixelBufferGetBaseAddressOfPlane",
-                   pixel_get_plane);
-    FC_VTB_RESOLVE(cv_handle, "CVPixelBufferGetBytesPerRowOfPlane",
-                   pixel_get_plane_stride);
-    FC_VTB_RESOLVE(cf_handle, "CFRelease", cf_release);
-    FC_VTB_RESOLVE(objc_handle, "objc_getClass", objc_get_class);
+    FC_VTB_RESOLVE(api->vt_handle, "VTIsHardwareDecodeSupported",
+                   api->is_hw_supported);
+    FC_VTB_RESOLVE(api->vt_handle, "VTDecompressionSessionCreate",
+                   api->session_create);
+    FC_VTB_RESOLVE(api->vt_handle,
+                   "VTDecompressionSessionDecodeFrameWithOutputHandler",
+                   api->decode_with_handler);
+    FC_VTB_RESOLVE(api->vt_handle, "VTDecompressionSessionInvalidate",
+                   api->session_invalidate);
+    FC_VTB_RESOLVE(api->vt_handle,
+                   "VTDecompressionSessionWaitForAsynchronousFrames",
+                   api->session_wait);
+    FC_VTB_RESOLVE(api->cm_handle,
+                   "CMFormatDescriptionCreateFromH264ParameterSets",
+                   api->format_desc_h264);
+    FC_VTB_RESOLVE(api->cm_handle, "CMBlockBufferCreateWithMemoryBlock",
+                   api->block_buffer_create);
+    FC_VTB_RESOLVE(api->cm_handle, "CMBlockBufferReplaceDataBytes",
+                   api->block_buffer_replace);
+    FC_VTB_RESOLVE(api->cm_handle, "CMSampleBufferCreate",
+                   api->sample_buffer_create);
+    FC_VTB_RESOLVE(api->cv_handle, "CVPixelBufferGetWidth",
+                   api->pixel_get_width);
+    FC_VTB_RESOLVE(api->cv_handle, "CVPixelBufferGetHeight",
+                   api->pixel_get_height);
+    FC_VTB_RESOLVE(api->cv_handle, "CVPixelBufferGetPixelFormatType",
+                   api->pixel_get_format);
+    FC_VTB_RESOLVE(api->cv_handle, "CVPixelBufferLockBaseAddress",
+                   api->pixel_lock);
+    FC_VTB_RESOLVE(api->cv_handle, "CVPixelBufferUnlockBaseAddress",
+                   api->pixel_unlock);
+    FC_VTB_RESOLVE(api->cv_handle, "CVPixelBufferGetBaseAddressOfPlane",
+                   api->pixel_get_plane);
+    FC_VTB_RESOLVE(api->cv_handle, "CVPixelBufferGetBytesPerRowOfPlane",
+                   api->pixel_get_plane_stride);
+    FC_VTB_RESOLVE(api->cf_handle, "CFRelease", api->cf_release);
+    FC_VTB_RESOLVE(api->cf_handle, "CFRetain", api->cf_retain);
 
-    if (is_hw_supported == NULL || session_create == NULL ||
-        session_decode_frame == NULL || session_invalidate == NULL ||
-        session_wait == NULL || format_desc_h264 == NULL ||
-        block_buffer_create == NULL || block_buffer_append == NULL ||
-        sample_buffer_create == NULL || pixel_get_width == NULL ||
-        pixel_get_height == NULL || pixel_get_format == NULL ||
-        pixel_lock == NULL || pixel_unlock == NULL ||
-        pixel_get_plane == NULL || pixel_get_plane_stride == NULL ||
-        cf_release == NULL || objc_get_class == NULL) {
-        goto fc_vtb_probe_done;
+    if (api->is_hw_supported == NULL || api->session_create == NULL ||
+        api->decode_with_handler == NULL || api->session_invalidate == NULL ||
+        api->session_wait == NULL || api->format_desc_h264 == NULL ||
+        api->block_buffer_create == NULL || api->block_buffer_replace == NULL ||
+        api->sample_buffer_create == NULL || api->pixel_get_width == NULL ||
+        api->pixel_get_height == NULL || api->pixel_get_format == NULL ||
+        api->pixel_lock == NULL || api->pixel_unlock == NULL ||
+        api->pixel_get_plane == NULL || api->pixel_get_plane_stride == NULL ||
+        api->cf_release == NULL || api->cf_retain == NULL) {
+        goto fc_vtb_load_failed;
     }
+    return 1;
 
-    /* Session attribute dictionaries (future wiring) are ObjC objects;
-       confirm the runtime and the two classes needed are reachable.
-       No message is sent at probe level. */
-    if (objc_get_class("NSDictionary") == NULL ||
-        objc_get_class("NSNumber") == NULL) {
-        goto fc_vtb_probe_done;
+fc_vtb_load_failed:
+    if (api->cf_handle != NULL) {
+        (void)dlclose(api->cf_handle);
+        api->cf_handle = NULL;
     }
-
-    /* The only framework decode symbol called at this stage. The
-       result is deliberately not surfaced yet: this entry point still
-       reports unsupported (see below), so callers keep falling back
-       to the CPU decoder. */
-    if (hw_supported_out != NULL) {
-        *hw_supported_out = is_hw_supported(FC_VTB_CODEC_TYPE_H264) != 0;
-    } else {
-        (void)is_hw_supported(FC_VTB_CODEC_TYPE_H264);
+    if (api->cv_handle != NULL) {
+        (void)dlclose(api->cv_handle);
+        api->cv_handle = NULL;
     }
-    probe_ok = 1;
-
-fc_vtb_probe_done:
-    if (objc_handle != NULL) {
-        (void)dlclose(objc_handle);
+    if (api->cm_handle != NULL) {
+        (void)dlclose(api->cm_handle);
+        api->cm_handle = NULL;
     }
-    if (cf_handle != NULL) {
-        (void)dlclose(cf_handle);
+    if (api->vt_handle != NULL) {
+        (void)dlclose(api->vt_handle);
+        api->vt_handle = NULL;
     }
-    if (cv_handle != NULL) {
-        (void)dlclose(cv_handle);
-    }
-    if (cm_handle != NULL) {
-        (void)dlclose(cm_handle);
-    }
-    if (vt_handle != NULL) {
-        (void)dlclose(vt_handle);
-    }
-    return probe_ok;
+    return 0;
 }
+
+static void fc_vtb_api_unload(fc_vtb_api_t *api)
+{
+    if (api->cf_handle != NULL) {
+        (void)dlclose(api->cf_handle);
+        api->cf_handle = NULL;
+    }
+    if (api->cv_handle != NULL) {
+        (void)dlclose(api->cv_handle);
+        api->cv_handle = NULL;
+    }
+    if (api->cm_handle != NULL) {
+        (void)dlclose(api->cm_handle);
+        api->cm_handle = NULL;
+    }
+    if (api->vt_handle != NULL) {
+        (void)dlclose(api->vt_handle);
+        api->vt_handle = NULL;
+    }
+}
+
+/* One NAL unit view into caller-owned bytes (header byte included). */
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+    uint32_t type;
+} fc_vtb_nal_view_t;
+
+static int fc_vtb_find_start_code(const uint8_t *data, size_t len,
+                                  size_t from, size_t *index_out)
+{
+    size_t i;
+
+    if (from > len) {
+        return 0;
+    }
+    for (i = from; i + 2u < len; i++) {
+        if (data[i] == 0u && data[i + 1u] == 0u && data[i + 2u] == 1u) {
+            *index_out = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Annex B iterator. Returns 1 with a NAL view (skipping empty units
+   between consecutive start codes), 0 at end of stream. A zero byte
+   directly before a following start code belongs to that start code
+   (the 4-byte form) and is excluded, matching fc_h264.c. */
+static int fc_vtb_annexb_next(const uint8_t *data, size_t len,
+                              size_t *pos_io, fc_vtb_nal_view_t *view)
+{
+    size_t pos = *pos_io;
+    size_t start_code = 0u;
+
+    while (fc_vtb_find_start_code(data, len, pos, &start_code)) {
+        size_t payload = start_code + 3u;
+        size_t next_code = 0u;
+        size_t end = len;
+
+        if (fc_vtb_find_start_code(data, len, payload, &next_code)) {
+            end = next_code;
+            if (end > payload && data[end - 1u] == 0u) {
+                end -= 1u;
+            }
+            *pos_io = next_code;
+        } else {
+            *pos_io = len;
+        }
+        if (end > payload) {
+            view->ptr = data + payload;
+            view->len = end - payload;
+            view->type = (uint32_t)(data[payload] & 31u);
+            return 1;
+        }
+        pos = *pos_io;
+    }
+    *pos_io = len;
+    return 0;
+}
+
+/* AVCC iterator over length_size-byte big-endian lengths (1, 2 or 4).
+   Returns 1 with a NAL view, 0 at end, -1 on malformed lengths. */
+static int fc_vtb_avcc_next(const uint8_t *data, size_t len,
+                            size_t length_size, size_t *pos_io,
+                            fc_vtb_nal_view_t *view)
+{
+    size_t pos = *pos_io;
+    size_t nal_len = 0u;
+    size_t i;
+
+    if (length_size != 1u && length_size != 2u && length_size != 4u) {
+        return -1;
+    }
+    if (pos >= len) {
+        return 0;
+    }
+    if (len - pos < length_size) {
+        return -1;
+    }
+    for (i = 0u; i < length_size; i++) {
+        nal_len = (nal_len << 8) | (size_t)data[pos + i];
+    }
+    pos += length_size;
+    if (nal_len == 0u || nal_len > len - pos) {
+        return -1;
+    }
+    view->ptr = data + pos;
+    view->len = nal_len;
+    view->type = (uint32_t)(data[pos] & 31u);
+    *pos_io = pos + nal_len;
+    return 1;
+}
+
+static int fc_vtb_next_nal(const uint8_t *data, size_t len, int annexb,
+                           size_t length_size, size_t *pos_io,
+                           fc_vtb_nal_view_t *view)
+{
+    if (annexb) {
+        return fc_vtb_annexb_next(data, len, pos_io, view);
+    }
+    return fc_vtb_avcc_next(data, len, length_size, pos_io, view);
+}
+
+static int fc_vtb_starts_with_start_code(const uint8_t *data, size_t len)
+{
+    return len >= 3u && data[0] == 0u && data[1] == 0u && data[2] == 1u;
+}
+
+/* First SPS (type 7) and PPS (type 8) views in an Annex B buffer. */
+static void fc_vtb_annexb_find_param_sets(const uint8_t *data, size_t len,
+                                          fc_vtb_nal_view_t *sps_out,
+                                          int *have_sps_out,
+                                          fc_vtb_nal_view_t *pps_out,
+                                          int *have_pps_out)
+{
+    size_t pos = 0u;
+    fc_vtb_nal_view_t view;
+
+    while (fc_vtb_annexb_next(data, len, &pos, &view)) {
+        if (view.type == 7u && !*have_sps_out) {
+            *sps_out = view;
+            *have_sps_out = 1;
+        } else if (view.type == 8u && !*have_pps_out) {
+            *pps_out = view;
+            *have_pps_out = 1;
+        }
+        if (*have_sps_out && *have_pps_out) {
+            break;
+        }
+    }
+}
+
+/* Parses an avcC record in codec_private: byte 4 low bits give
+   lengthSizeMinusOne (2 is reserved and rejected, as in fc_h264.c),
+   byte 5 low bits the SPS count, then 2-byte lengths and SPS units,
+   a PPS count byte, then the same again. SPS/PPS bytes keep their NAL
+   header byte, which CMFormatDescriptionCreateFromH264ParameterSets
+   expects. Returns FC_OK with views into codec_private, or
+   FC_ERR_UNSUPPORTED on any malformed/truncated record. */
+static fc_status_t fc_vtb_parse_avcc_param_sets(
+    const uint8_t *cp, size_t cp_len, fc_vtb_nal_view_t *sps_out,
+    int *have_sps_out, fc_vtb_nal_view_t *pps_out, int *have_pps_out,
+    size_t *length_size_out)
+{
+    size_t pos;
+    uint32_t num_sps;
+    uint32_t num_pps;
+    uint32_t i;
+    int length_minus_one;
+
+    if (cp == NULL || cp_len < 7u || cp[0] != 1u) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    length_minus_one = (int)(cp[4] & 3u);
+    if (length_minus_one == 2) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    *length_size_out = (size_t)length_minus_one + 1u;
+    num_sps = (uint32_t)(cp[5] & 31u);
+    pos = 6u;
+    for (i = 0u; i < num_sps; i++) {
+        size_t unit_len;
+
+        if (cp_len - pos < 2u) {
+            return FC_ERR_UNSUPPORTED;
+        }
+        unit_len = ((size_t)cp[pos] << 8) | (size_t)cp[pos + 1u];
+        pos += 2u;
+        if (unit_len == 0u || unit_len > cp_len - pos) {
+            return FC_ERR_UNSUPPORTED;
+        }
+        if (!*have_sps_out) {
+            sps_out->ptr = cp + pos;
+            sps_out->len = unit_len;
+            sps_out->type = 7u;
+            *have_sps_out = 1;
+        }
+        pos += unit_len;
+    }
+    if (pos >= cp_len) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    num_pps = (uint32_t)cp[pos];
+    pos += 1u;
+    for (i = 0u; i < num_pps; i++) {
+        size_t unit_len;
+
+        if (cp_len - pos < 2u) {
+            return FC_ERR_UNSUPPORTED;
+        }
+        unit_len = ((size_t)cp[pos] << 8) | (size_t)cp[pos + 1u];
+        pos += 2u;
+        if (unit_len == 0u || unit_len > cp_len - pos) {
+            return FC_ERR_UNSUPPORTED;
+        }
+        if (!*have_pps_out) {
+            pps_out->ptr = cp + pos;
+            pps_out->len = unit_len;
+            pps_out->type = 8u;
+            *have_pps_out = 1;
+        }
+        pos += unit_len;
+    }
+    return FC_OK;
+}
+
+/* Builds the sample payload VideoToolbox expects: 4-byte big-endian
+   length + NAL unit (header included) per unit, SPS/PPS excluded (they
+   live in the format description), emulation-prevention bytes kept
+   exactly as stored (that is the AVCC stored form AVFoundation feeds
+   the decoder; stripping them is the container parsers' RBSP concern,
+   not this layer's). Input may be Annex B or AVCC with length_size
+   byte lengths regardless of the output length size. Two passes over
+   the iterator: measure, then fill. UNVERIFIED on macOS. */
+static fc_status_t fc_vtb_build_sample(const uint8_t *data, size_t len,
+                                       int annexb, size_t length_size,
+                                       uint8_t **au_out, size_t *au_len_out)
+{
+    fc_vtb_nal_view_t view;
+    size_t pos = 0u;
+    size_t total = 0u;
+    size_t written = 0u;
+    uint8_t *au = NULL;
+    int found;
+
+    *au_out = NULL;
+    *au_len_out = 0u;
+    while ((found = fc_vtb_next_nal(data, len, annexb, length_size, &pos,
+                                    &view)) == 1) {
+        if (view.type == 7u || view.type == 8u) {
+            continue;
+        }
+        if (view.len > SIZE_MAX - total - 4u) {
+            return FC_ERR_UNSUPPORTED;
+        }
+        total += 4u + view.len;
+    }
+    if (found < 0 || total == 0u) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    au = (uint8_t *)malloc(total);
+    if (au == NULL) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    pos = 0u;
+    while ((found = fc_vtb_next_nal(data, len, annexb, length_size, &pos,
+                                    &view)) == 1) {
+        if (view.type == 7u || view.type == 8u) {
+            continue;
+        }
+        au[written] = (uint8_t)((view.len >> 24) & 0xffu);
+        au[written + 1u] = (uint8_t)((view.len >> 16) & 0xffu);
+        au[written + 2u] = (uint8_t)((view.len >> 8) & 0xffu);
+        au[written + 3u] = (uint8_t)(view.len & 0xffu);
+        memcpy(au + written + 4u, view.ptr, view.len);
+        written += 4u + view.len;
+    }
+    if (found < 0 || written != total) {
+        free(au);
+        return FC_ERR_UNSUPPORTED;
+    }
+    *au_out = au;
+    *au_len_out = total;
+    return FC_OK;
+}
+
+/* Result handed to the output-handler block. The block captures a
+   pointer to this stack struct; the main thread waits for asynchronous
+   frames before reading it, and the struct outlives the call. */
+typedef struct {
+    fc_vtb_pixel_buffer_ref_t image; /* retained by the block */
+    fc_vtb_os_status_t status;
+    volatile int done;
+} fc_vtb_decode_ctx_t;
 
 #undef FC_VTB_RESOLVE
 
@@ -365,27 +721,259 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
                                              const uint8_t *codec_private,
                                              size_t cp_len, fc_image_t **out)
 {
+    fc_vtb_api_t api;
+    fc_vtb_nal_view_t sps;
+    fc_vtb_nal_view_t pps;
+    int have_sps = 0;
+    int have_pps = 0;
+    int have_avcc = 0;
+    int annexb_data;
+    size_t length_size = 4u;
+    uint8_t *au = NULL;
+    size_t au_len = 0u;
+    fc_vtb_format_desc_ref_t format_desc = NULL;
+    fc_vtb_block_buffer_ref_t block_buffer = NULL;
+    fc_vtb_sample_buffer_ref_t sample_buffer = NULL;
+    fc_vtb_session_ref_t session = NULL;
+    fc_vtb_pixel_buffer_ref_t image_buffer = NULL;
+    const uint8_t *param_ptrs[2];
+    size_t param_sizes[2];
+    fc_vtb_cm_sample_timing_info_t timing;
+    size_t sample_size;
+    uint32_t info_flags = 0u;
+    fc_vtb_decode_ctx_t decode_ctx;
+    fc_vtb_cf_retain_fn cf_retain;
     int hw_supported = 0;
+    fc_vtb_os_status_t vt_status;
+    fc_status_t status = FC_ERR_UNSUPPORTED;
 
     if (out == NULL) {
         return FC_ERR_INVALID_ARG;
     }
     *out = NULL;
-    if (data == NULL) {
+    if (data == NULL || len == 0u) {
         return FC_ERR_INVALID_ARG;
     }
-    (void)len;
-    (void)codec_private;
-    (void)cp_len;
+    if (cp_len > 0u && codec_private == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    memset(&sps, 0, sizeof(sps));
+    memset(&pps, 0, sizeof(pps));
 
-    /* Probe-level scope: run the framework/symbol/hardware probe,
-       then report unsupported regardless of its outcome. Wiring real
-       decode needs the block callback (see file header and
-       docs/GPU_VIDEOTOOLBOX.md); until then callers fall back to the
-       CPU H.264 decoder. */
-    (void)fc_vtb_probe_hardware_decode(&hw_supported);
+    /* Parameter sets: avcC first, then an Annex B codec_private, then
+       in-band SPS/PPS in an Annex B access unit. All views point into
+       caller-owned buffers that outlive this call. */
+    if (codec_private != NULL && cp_len >= 7u && codec_private[0] == 1u) {
+        status = fc_vtb_parse_avcc_param_sets(
+            codec_private, cp_len, &sps, &have_sps, &pps, &have_pps,
+            &length_size);
+        if (status != FC_OK) {
+            return FC_ERR_UNSUPPORTED;
+        }
+        have_avcc = 1;
+    } else if (codec_private != NULL && cp_len > 0u) {
+        fc_vtb_annexb_find_param_sets(codec_private, cp_len, &sps, &have_sps,
+                                      &pps, &have_pps);
+    }
+    if (!have_sps || !have_pps) {
+        fc_vtb_annexb_find_param_sets(data, len, &sps, &have_sps, &pps,
+                                      &have_pps);
+    }
+    if (!have_sps || !have_pps) {
+        return FC_ERR_UNSUPPORTED;
+    }
+
+    /* Sample form: AVCC when avcC is present and the unit does not start
+       with a start code (mirrors fc_h264_build_nal_list); retry as
+       Annex B when AVCC yields nothing, so Annex-B-wrapped samples in
+       avcC streams still decode. */
+    annexb_data = !have_avcc || fc_vtb_starts_with_start_code(data, len);
+    status = fc_vtb_build_sample(data, len, annexb_data, length_size, &au,
+                                 &au_len);
+    if (status != FC_OK && !annexb_data) {
+        status = fc_vtb_build_sample(data, len, 1, length_size, &au, &au_len);
+    }
+    if (status != FC_OK) {
+        return FC_ERR_UNSUPPORTED;
+    }
+
+    memset(&decode_ctx, 0, sizeof(decode_ctx));
+    status = FC_ERR_UNSUPPORTED;
+    if (!fc_vtb_api_load(&api)) {
+        goto fc_vtb_decode_done;
+    }
+    cf_retain = api.cf_retain;
+
+    /* Hardware query is advisory: a session that ends up software is
+       still a valid decode, so the result never gates the attempt. */
+    hw_supported = api.is_hw_supported(FC_VTB_CODEC_TYPE_H264) != 0;
     (void)hw_supported;
-    return FC_ERR_UNSUPPORTED;
+
+    param_ptrs[0] = sps.ptr;
+    param_ptrs[1] = pps.ptr;
+    param_sizes[0] = sps.len;
+    param_sizes[1] = pps.len;
+    vt_status = api.format_desc_h264(NULL, 2u, param_ptrs, param_sizes, 4,
+                                     &format_desc);
+    if (vt_status != 0 || format_desc == NULL) {
+        goto fc_vtb_decode_done;
+    }
+
+    /* Block buffer with its own storage (NULL memory block), filled by
+       copying the assembled sample in; no ownership aliasing. */
+    vt_status = api.block_buffer_create(NULL, NULL, au_len, NULL, NULL, 0u,
+                                        au_len, 0u, &block_buffer);
+    if (vt_status != 0 || block_buffer == NULL) {
+        goto fc_vtb_decode_done;
+    }
+    vt_status = api.block_buffer_replace(au, block_buffer, 0u, au_len);
+    if (vt_status != 0) {
+        goto fc_vtb_decode_done;
+    }
+
+    /* One sample, one timing entry at zero with valid flags (duration
+       invalid), explicit single-entry size array. CM_TIME flags: 1 is
+       kCMTimeFlags_Valid. */
+    memset(&timing, 0, sizeof(timing));
+    timing.presentation_ts.value = 0;
+    timing.presentation_ts.timescale = 1;
+    timing.presentation_ts.flags = 1u;
+    timing.decode_ts.value = 0;
+    timing.decode_ts.timescale = 1;
+    timing.decode_ts.flags = 1u;
+    sample_size = au_len;
+    vt_status = api.sample_buffer_create(
+        NULL, block_buffer, (unsigned char)1u, NULL, NULL, format_desc, 1u, 1u,
+        &timing, 1u,
+        &sample_size, &sample_buffer);
+    if (vt_status != 0 || sample_buffer == NULL) {
+        goto fc_vtb_decode_done;
+    }
+
+    /* NULL output-callback record and NULL attribute dictionaries: the
+       decoder picks the output pixel format, and delivery goes through
+       the per-frame block below instead of a session callback. */
+    vt_status = api.session_create(NULL, format_desc, NULL, NULL, NULL,
+                                   &session);
+    if (vt_status != 0 || session == NULL) {
+        goto fc_vtb_decode_done;
+    }
+
+    {
+        fc_vtb_decode_ctx_t *ctx = &decode_ctx;
+        fc_vtb_output_handler_block_t output_handler =
+            ^(fc_vtb_os_status_t callback_status, uint32_t callback_flags,
+              fc_vtb_pixel_buffer_ref_t callback_image,
+              fc_vtb_cm_time_t callback_pts,
+              fc_vtb_cm_time_t callback_duration) {
+                (void)callback_flags;
+                (void)callback_pts;
+                (void)callback_duration;
+                ctx->status = callback_status;
+                if (callback_image != NULL) {
+                    /* The image buffer is only borrowed for the call;
+                       retain it for the conversion after the wait. */
+                    (void)cf_retain(callback_image);
+                    ctx->image = callback_image;
+                }
+                ctx->done = 1;
+            };
+
+        vt_status = api.decode_with_handler(session, sample_buffer, 0u,
+                                            &info_flags, output_handler);
+        if (vt_status != 0) {
+            goto fc_vtb_decode_done;
+        }
+    }
+    (void)info_flags;
+    (void)api.session_wait(session);
+    if (!decode_ctx.done || decode_ctx.status != 0 ||
+        decode_ctx.image == NULL) {
+        goto fc_vtb_decode_done;
+    }
+    image_buffer = decode_ctx.image;
+
+    {
+        size_t width_sz = api.pixel_get_width(image_buffer);
+        size_t height_sz = api.pixel_get_height(image_buffer);
+        uint32_t pixel_format = api.pixel_get_format(image_buffer);
+
+        if (width_sz == 0u || height_sz == 0u ||
+            width_sz > (size_t)UINT32_MAX ||
+            height_sz > (size_t)UINT32_MAX) {
+            goto fc_vtb_decode_done;
+        }
+        if (api.pixel_lock(image_buffer, (uint64_t)FC_VTB_PIXEL_LOCK_READONLY) !=
+            0) {
+            goto fc_vtb_decode_done;
+        }
+        if (pixel_format == FC_VTB_PIXFMT_420F_PLANAR) {
+            const uint8_t *y_plane = (const uint8_t *)api.pixel_get_plane(
+                image_buffer, 0u);
+            const uint8_t *u_plane = (const uint8_t *)api.pixel_get_plane(
+                image_buffer, 1u);
+            const uint8_t *v_plane = (const uint8_t *)api.pixel_get_plane(
+                image_buffer, 2u);
+            size_t y_stride = api.pixel_get_plane_stride(image_buffer, 0u);
+            size_t u_stride = api.pixel_get_plane_stride(image_buffer, 1u);
+            size_t v_stride = api.pixel_get_plane_stride(image_buffer, 2u);
+
+            if (fc_vtb_yuv420p_to_rgb24((uint32_t)width_sz,
+                                        (uint32_t)height_sz, y_plane, y_stride,
+                                        u_plane, u_stride, v_plane, v_stride,
+                                        out) == FC_OK) {
+                status = FC_OK;
+            }
+        } else if (pixel_format == FC_VTB_PIXFMT_420V_BIPLANAR) {
+            const uint8_t *y_plane = (const uint8_t *)api.pixel_get_plane(
+                image_buffer, 0u);
+            const uint8_t *cbcr_plane =
+                (const uint8_t *)api.pixel_get_plane(image_buffer, 1u);
+            size_t y_stride = api.pixel_get_plane_stride(image_buffer, 0u);
+            size_t cbcr_stride =
+                api.pixel_get_plane_stride(image_buffer, 1u);
+
+            if (fc_vtb_biplanar420_to_rgb24((uint32_t)width_sz,
+                                            (uint32_t)height_sz, y_plane,
+                                            y_stride, cbcr_plane, cbcr_stride,
+                                            out) == FC_OK) {
+                status = FC_OK;
+            }
+        }
+        (void)api.pixel_unlock(image_buffer,
+                               (uint64_t)FC_VTB_PIXEL_LOCK_READONLY);
+        /* Any other pixel format stays FC_ERR_UNSUPPORTED: fall back. */
+    }
+
+fc_vtb_decode_done:
+    if (image_buffer != NULL) {
+        api.cf_release(image_buffer);
+    } else if (decode_ctx.image != NULL) {
+        api.cf_release(decode_ctx.image);
+    }
+    if (session != NULL) {
+        api.session_invalidate(session);
+        api.cf_release(session);
+    }
+    if (sample_buffer != NULL) {
+        api.cf_release(sample_buffer);
+    }
+    if (block_buffer != NULL) {
+        api.cf_release(block_buffer);
+    }
+    if (format_desc != NULL) {
+        api.cf_release(format_desc);
+    }
+    free(au);
+    if (api.vt_handle != NULL || api.cm_handle != NULL ||
+        api.cv_handle != NULL || api.cf_handle != NULL) {
+        fc_vtb_api_unload(&api);
+    }
+    if (status != FC_OK && *out != NULL) {
+        fc_image_destroy(*out);
+        *out = NULL;
+    }
+    return status;
 }
 
 #else /* !(FC_GPU_ENABLED && __APPLE__) */
@@ -398,12 +986,12 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
         return FC_ERR_INVALID_ARG;
     }
     *out = NULL;
-    if (data == NULL) {
+    if (data == NULL || len == 0u) {
         return FC_ERR_INVALID_ARG;
     }
-    (void)len;
-    (void)codec_private;
-    (void)cp_len;
+    if (cp_len > 0u && codec_private == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
     return FC_ERR_UNSUPPORTED;
 }
 

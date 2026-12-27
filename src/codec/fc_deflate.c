@@ -144,7 +144,7 @@ static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
     memset(h, 0, sizeof(*h));
     for (symbol = 0; symbol < n; symbol++) {
         int l = lengths[symbol];
-        if (l < 0 || l > FC_MAXBITS) {
+        if (l > FC_MAXBITS) {
             return FC_ERR_INVALID_FORMAT;
         }
         h->count[l]++;
@@ -302,7 +302,7 @@ static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
             uint32_t k;
             size_t produced;
 
-            if (li < 0 || li > 28) {
+            if (li > 28) {
                 return FC_ERR_INVALID_FORMAT;
             }
             st = fc_br_bits(br, fc_length_extra[li], &extra);

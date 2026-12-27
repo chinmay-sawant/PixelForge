@@ -47,6 +47,38 @@ static int raw_equal(const fc_image_t *a, const fc_image_t *b)
     return memcmp(a->data, b->data, a->data_size) == 0;
 }
 
+/* Max per-channel absolute difference (0..255 scale), or -1 on misuse. */
+static int max_channel_diff(const fc_image_t *a, const fc_image_t *b)
+{
+    uint32_t x = 0;
+    uint32_t y = 0;
+    int worst = 0;
+    if (a == NULL || b == NULL || a->width != b->width || a->height != b->height ||
+        a->format != b->format) {
+        return -1;
+    }
+    for (y = 0; y < a->height; y++) {
+        for (x = 0; x < a->width; x++) {
+            fc_pixel_t pa;
+            fc_pixel_t pb;
+            int d = 0;
+            if (fc_image_get_pixel(a, x, y, &pa) != FC_OK ||
+                fc_image_get_pixel(b, x, y, &pb) != FC_OK) {
+                return -1;
+            }
+            d = (pa.r > pb.r) ? (int)(pa.r - pb.r) : (int)(pb.r - pa.r);
+            if (d > worst) worst = d;
+            d = (pa.g > pb.g) ? (int)(pa.g - pb.g) : (int)(pb.g - pa.g);
+            if (d > worst) worst = d;
+            d = (pa.b > pb.b) ? (int)(pa.b - pb.b) : (int)(pb.b - pa.b);
+            if (d > worst) worst = d;
+            d = (pa.a > pb.a) ? (int)(pa.a - pb.a) : (int)(pb.a - pa.a);
+            if (d > worst) worst = d;
+        }
+    }
+    return worst;
+}
+
 /* Sentinel that is never a valid image; used to prove *out is reset
    to NULL on error without dereferencing it. */
 static fc_image_t *const kSentinel = (fc_image_t *)(uintptr_t)0x1u;
@@ -119,8 +151,9 @@ int main(void)
     check(status == FC_OK, "fill patterned source");
 
     /* For every requested backend, accel resize (bilinear + bicubic,
-       31x17 -> 13x9) and box blur r2 must be bitwise identical to the
-       plain API and must report the CPU backend. */
+       31x17 -> 13x9) and box blur r2 must match the plain API: bitwise
+       when the CPU backend ran, within +-2 per channel when a real
+       accelerated backend ran (e.g. Vulkan on lavapipe). */
     for (i = 0; i < backend_count; i++) {
         char label[128];
 
@@ -138,12 +171,19 @@ int main(void)
             }
 
             status = fc_accel_resize(src, 13u, 9u, filters[f], backends[i], &got, &used);
-            snprintf(label, sizeof(label), "accel resize %s (%s) succeeds, backend_used=CPU",
+            snprintf(label, sizeof(label),
+                     "accel resize %s (%s) succeeds, backend_used CPU-or-requested",
                      filter_labels[f], backend_labels[i]);
-            check(status == FC_OK && got != NULL && used == FC_DEVICE_CPU, label);
-            snprintf(label, sizeof(label), "accel resize %s (%s) bitwise equals plain resize",
+            check(status == FC_OK && got != NULL &&
+                      (used == FC_DEVICE_CPU || used == backends[i]),
+                  label);
+            snprintf(label, sizeof(label), "accel resize %s (%s) matches plain resize",
                      filter_labels[f], backend_labels[i]);
-            check(got != NULL && raw_equal(got, expected), label);
+            check(got != NULL &&
+                      (used == FC_DEVICE_CPU ? raw_equal(got, expected)
+                                             : max_channel_diff(got, expected) >= 0 &&
+                                                  max_channel_diff(got, expected) <= 2),
+                  label);
 
             fc_image_destroy(expected);
             fc_image_destroy(got);
@@ -160,12 +200,19 @@ int main(void)
             if (status == FC_OK && expected != NULL) {
                 status = fc_accel_box_blur(src, 2u, backends[i], &got, &used);
                 snprintf(label, sizeof(label),
-                         "accel box blur r2 (%s) succeeds, backend_used=CPU", backend_labels[i]);
-                check(status == FC_OK && got != NULL && used == FC_DEVICE_CPU, label);
-                snprintf(label, sizeof(label),
-                         "accel box blur r2 (%s) bitwise equals plain box blur",
+                         "accel box blur r2 (%s) succeeds, backend_used CPU-or-requested",
                          backend_labels[i]);
-                check(got != NULL && raw_equal(got, expected), label);
+                check(status == FC_OK && got != NULL &&
+                          (used == FC_DEVICE_CPU || used == backends[i]),
+                      label);
+                snprintf(label, sizeof(label),
+                         "accel box blur r2 (%s) matches plain box blur", backend_labels[i]);
+                check(got != NULL &&
+                          (used == FC_DEVICE_CPU
+                               ? raw_equal(got, expected)
+                               : max_channel_diff(got, expected) >= 0 &&
+                                     max_channel_diff(got, expected) <= 2),
+                      label);
             }
             fc_image_destroy(expected);
             fc_image_destroy(got);

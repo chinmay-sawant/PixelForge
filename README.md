@@ -19,10 +19,11 @@ filters, transforms and color (`fc_filter.h`, `fc_transform.h`,
 
 ## Status
 
-Phases 1 to 5, 7 (audio) and 10 (API/CLI/bindings) are complete.
-Phase 6 (multithreading), Phase 8 (video) and Phase 11 (security) are
-nearly done; Phase 9 (GPU) has backend entry implementations but none
-verified on target hardware yet: 105 of 130 checklist tasks are done.
+Phases 1 to 5, 7 (audio), 8 (video) and 10 (API/CLI/bindings) are complete.
+Phase 6 (multithreading) and Phase 11 (security) are nearly done;
+Phase 9 (GPU) has a Vulkan compute path verified on Lavapipe (software
+Vulkan) with the other backends compile-checked only: 110 of 130
+checklist tasks are done.
 `plans/README.md` is the source to check for the current phase and task
 counts, and for the last verified build results.
 
@@ -46,13 +47,17 @@ Known limits in the current code:
   detected, and PNS noise is not bit-exact. See
   `docs/MP3_AAC_EVALUATION.md`.
 - Video is decode-limited: no H.264/H.265/VP8/VP9/AV1 encoders (transcode
-  output is MJPEG AVI only). H.264 frame decode covers intra CAVLC
-  I-slices and no-deblocking 4x4 CABAC I-slices; H.265/VP8/VP9/AV1 are
+  output is MJPEG AVI only). H.264 frame decode covers intra CAVLC and
+  4x4 CABAC I-slices, including deblocking-enabled pictures; P/B slices
+  and 8x8 transform return `FC_ERR_UNSUPPORTED`. H.265/VP8/VP9/AV1 are
   header probes, not decoders.
 - GPU support sits behind `FC_ENABLE_GPU` (off by default) with entry
-  implementations for every backend, but none is verified on target
-  hardware: accelerated `supports_*` flags stay 0 and every accelerated
-  request falls back to CPU. See `docs/GPU_EVALUATION.md`.
+  implementations for every backend. The Vulkan compute path is verified
+  on Lavapipe (software Vulkan) with `backend_used=vulkan` and maxdiff 0
+  against CPU; enumeration still reports `supports_compute=0`, and the
+  other backends (Metal, D3D12, VA-API, D3D11VA, VideoToolbox,
+  MediaCodec) are compile-checked or probed only, so their requests fall
+  back to CPU. See `docs/GPU_VULKAN_KERNELS.md`.
 
 ## Layout
 
@@ -205,11 +210,11 @@ With no arguments it writes `out.png` in the current directory.
 The checklists live in `plans/`.
 
 - Phase 7, audio engine (done). PCM buffers, WAV, resampling, mixing, FFT, FLAC decoding, MP3/AAC decoding evaluation.
-- Phase 8, video engine (mostly done). Containers, frame model, codec evaluation, extraction.
-- Phase 9, GPU acceleration (partial). Backend interface, fallback and entry implementations landed; none verified on target hardware yet.
+- Phase 8, video engine (done). Containers, frame model, codec evaluation, extraction.
+- Phase 9, GPU acceleration (partial). Backend interface, fallback and entry implementations landed; Vulkan verified on Lavapipe, other backends compile-checked only.
 - Phase 10, public API and CLI (done). C ABI frozen in `docs/ABI.md`, CLI finished, bindings, man page, completions.
 - Phase 11, security and reliability (nearly done). Fuzz in CI, sanitizer CI, overflow audit, allocation ceilings, leak checks, corpus and disclosure docs; see `docs/SECURITY.md`.
-- Phase 12, benchmarking and release (preparation). Reproducible harness hardened (`docs/BENCHMARKING.md`); benchmarks deferred to the final pass, releases not yet cut.
+- Phase 12, benchmarking and release (preparation). Reproducible harness hardened (`docs/BENCHMARKING.md`); thread-scaling, FFmpeg-throughput, and lavapipe GPU numbers measured into component docs, no consolidated baseline yet, releases not yet cut.
 
 The rules in `plans/README.md` apply to every phase. No known leaks, no
 sanitizer failures, no performance claim without a reproducible benchmark,

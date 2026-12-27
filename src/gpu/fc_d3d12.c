@@ -1,302 +1,1062 @@
 #include "fc_accel_internal.h"
+#include "framecore/fc_error.h"
+#include "framecore/fc_image.h"
+#include "framecore/fc_transform.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 /*
- * D3D12 backend entries. Status: probe only, no kernels yet.
+ * D3D12 backend entries: fc_gpu_d3d12_resize / fc_gpu_d3d12_box_blur.
  *
- * On Windows with FC_GPU_ENABLED the entries run a real probe first
- * (dxgi.dll factory, first adapter by EnumAdapters1, then a
- * D3D12CreateDevice attempt), release every COM object, and still
- * return FC_ERR_UNSUPPORTED. The probe result changes nothing today.
- * Everywhere else the entries return FC_ERR_UNSUPPORTED directly.
+ * On Windows with FC_GPU_ENABLED the entries run a real D3D12 compute
+ * path: DXGI factory and first non-software adapter, an 11_0 device,
+ * a compute queue/allocator/list, a root signature (SRV table for the
+ * source buffer, UAV table for the destination buffer, and five root
+ * constants for the dimensions plus mode/radius), runtime-compiled
+ * HLSL (cs_5_0), a compute pipeline, upload via a staging buffer into
+ * DEFAULT-heap buffers, an 8x8 dispatch, and readback through a
+ * READBACK-heap buffer into a fresh RGBA32 fc_image_t.
  *
- * FC_ERR_UNSUPPORTED is the fallback signal fc_accel.c expects, so
- * these stubs do not validate arguments. The CPU fallback validates
- * and reports the plain API error codes.
+ * Status: compile-verified only. The _WIN32 branch cross-compiles
+ * clean under MinGW-w64 with the project's -Werror settings (see
+ * docs/GPU_D3D12.md), but it has never run on Windows hardware or
+ * under MSVC. Treat it as written and type-checked, not as proven.
  *
- * TODO(kernel): build the real path behind this probe.
- *   1. Create device, command queue, allocator, and command list.
- *   2. Create a descriptor heap and a root signature.
- *   3. Compile embedded HLSL at runtime with D3DCompile from
- *      d3dcompiler_47.dll, then create the compute pipeline state.
- *   4. Upload the source pixels into a GPU buffer, bind constants
- *      (size, filter or radius), and Dispatch.
- *   5. Copy the result into a new fc_image_t and signal a fence.
- *   6. Release every COM object on every path, in reverse order.
- * Reuse the resize and box blur math from the Vulkan backend (G1).
- * Argument validation moves here with the kernel.
+ * No link dependency on dxgi.lib, d3d12.lib, or d3dcompiler.lib: the
+ * library `framecore` is a static lib and neither the build nor its
+ * consumers link those import libraries. Like the wave-5 probe, this
+ * file loads dxgi.dll, d3d12.dll, and d3dcompiler_47.dll with
+ * LoadLibraryW and resolves CreateDXGIFactory1, D3D12CreateDevice,
+ * D3D12SerializeRootSignature, and D3DCompile with GetProcAddress.
+ * Under _WIN32 it includes the real SDK headers (<windows.h>,
+ * <dxgi1_6.h>, <d3d12.h>, <d3dcompiler.h>), so every interface call
+ * goes through the header vtables, and the resolved function pointers
+ * use header types (PFN_D3D12_CREATE_DEVICE and pD3DCompile come from
+ * the headers; the other two typedefs below spell the header
+ * signatures with header types). INITGUID is defined before the SDK
+ * headers so this translation unit defines the IID_* constants the
+ * headers would otherwise leave as externs for a GUID library to
+ * provide, which keeps the no-link-dependency rule intact without
+ * hand-copied GUID values.
+ *
+ * Error mapping decision: every D3D12, DXGI, D3DCompile, resource,
+ * fence, or mapping failure maps to FC_ERR_UNSUPPORTED, never to
+ * FC_ERR_INTERNAL. fc_accel.c treats a non-UNSUPPORTED backend status
+ * as a hard error and does not fall back, so a driver quirk or a
+ * kernel bug would otherwise fail the whole operation. This backend
+ * is opportunistic acceleration only; returning UNSUPPORTED lets the
+ * CPU path produce the correct result (and the correct plain-API
+ * error for invalid arguments). Argument validation that mirrors the
+ * plain CPU APIs (NULL image, zero size, bad stride, bad filter,
+ * radius over 1024) still returns FC_ERR_INVALID_ARG before any
+ * D3D12 object exists, exactly as the Metal backend does.
+ *
+ * Input contract of the real path: RGBA32 only, like the Metal
+ * backend. fc_accel.c passes the caller's image through without
+ * conversion, so any other format returns FC_ERR_UNSUPPORTED here
+ * and the CPU path handles it. Lanczos also returns
+ * FC_ERR_UNSUPPORTED (no kernel). Resize kernels cover nearest,
+ * bilinear, and bicubic with the CPU weight math from
+ * src/simd/fc_k_resize.h (centre, support widening on downscale,
+ * edge clamp, renormalisation; the direct 2D product form mirrors
+ * the Metal kernel, in float where the CPU uses double, so results
+ * sit inside the documented +-2 per-channel tolerance). Extreme
+ * downscales whose direct tap product would exceed
+ * FC_D3D12_MAX_RESIZE_TAPS fall back to CPU. The box blur kernel is
+ * the direct (2r+1)^2 form, capped at radius 128 on the host side;
+ * larger radii fall back to the CPU separable kernel.
+ *
+ * Per-call setup cost is accepted for now: the device, queue, root
+ * signature, shader compile, and pipeline are created and released
+ * on every call, with no caching. Caching them later needs a
+ * thread-safety plan, since fc_accel entries can run on any thread.
+ *
+ * Everywhere else (not _WIN32, or FC_GPU_ENABLED undefined) the
+ * entries are the old stubs: *out is nulled when non-NULL and
+ * FC_ERR_UNSUPPORTED is returned, so fc_accel falls back to CPU,
+ * which validates arguments and reports the plain API codes.
  */
 
 #if defined(FC_GPU_ENABLED) && defined(_WIN32)
 
+#define INITGUID
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <dxgi1_6.h>
+#include <d3d12.h>
+#include <d3dcompiler.h>
 
-/* Minimal COM declarations. Only the vtable slots called here are
-   typed. The rest are void pointer placeholders that keep the slot
-   offsets right. No d3d12.h or dxgi.h dependency, so this file
-   syntax checks with any Windows C compiler. Slot numbers count
-   from 0 and follow the published interface inheritance order:
-   IUnknown (0 to 2), IDXGIObject (3 to 6), then each derived
-   interface in declaration order. GUID values were checked against
-   the mingw-w64 dxgi.h and d3d12.h headers. */
-typedef struct {
-    uint32_t data1;
-    uint16_t data2;
-    uint16_t data3;
-    uint8_t data4[8];
-} fc_d3d12_guid_t;
+/* Header signatures for the entry points resolved by name at runtime.
+   PFN_D3D12_CREATE_DEVICE and pD3DCompile come from the headers; the
+   other two spell the header prototypes with header types. */
+typedef HRESULT(WINAPI *fc_d3d12_create_dxgi_factory1_fn)(REFIID riid, void **factory_out);
+typedef HRESULT(WINAPI *fc_d3d12_serialize_root_signature_fn)(
+    const D3D12_ROOT_SIGNATURE_DESC *root_signature_desc, D3D_ROOT_SIGNATURE_VERSION version,
+    ID3DBlob **blob, ID3DBlob **error_blob);
 
-typedef HRESULT(WINAPI *fc_d3d12_create_dxgi_factory1_fn)(const void *riid,
-                                                          void **factory_out);
-typedef HRESULT(WINAPI *fc_d3d12_create_device_fn)(void *adapter,
-                                                   uint32_t feature_level,
-                                                   const void *riid,
-                                                   void **device_out);
-typedef HRESULT(WINAPI *fc_dxgi_enum_adapters1_fn)(void *self,
-                                                   uint32_t adapter_index,
-                                                   void **adapter_out);
-typedef ULONG(WINAPI *fc_d3d12_release_fn)(void *self);
-
-/* DXGI_ADAPTER_DESC1 prefix: the driver writes the full struct
-   (312 bytes on current SDKs) through this pointer, so callers back
-   it with oversized storage and read only this prefix. */
-typedef struct {
-    WCHAR description[128];
-    uint32_t vendor_id;
-    uint32_t device_id;
-} fc_dxgi_adapter_desc1_prefix_t;
-
-typedef union {
-    fc_dxgi_adapter_desc1_prefix_t prefix;
-    uint64_t alignment;
-    unsigned char bytes[8192];
-} fc_dxgi_adapter_desc1_storage_t;
-
-typedef HRESULT(WINAPI *fc_dxgi_adapter_get_desc1_fn)(
-    void *self, fc_dxgi_adapter_desc1_prefix_t *desc);
-
-/* IDXGIFactory1 vtable. EnumAdapters1 sits at slot 12: 3 slots of
-   IUnknown, 4 of IDXGIObject, and 5 of IDXGIFactory come before it. */
-typedef struct {
-    void *query_interface;           /* 0: IUnknown */
-    void *add_ref;                   /* 1: IUnknown */
-    fc_d3d12_release_fn release;     /* 2: IUnknown */
-    void *set_private_data;          /* 3: IDXGIObject */
-    void *set_private_data_interface; /* 4: IDXGIObject */
-    void *get_private_data;          /* 5: IDXGIObject */
-    void *get_parent;                /* 6: IDXGIObject */
-    void *enum_adapters;             /* 7: IDXGIFactory */
-    void *make_window_association;   /* 8: IDXGIFactory */
-    void *get_window_association;    /* 9: IDXGIFactory */
-    void *create_swap_chain;         /* 10: IDXGIFactory */
-    void *create_software_adapter;   /* 11: IDXGIFactory */
-    fc_dxgi_enum_adapters1_fn enum_adapters1; /* 12: IDXGIFactory1 */
-    void *is_current;                /* 13: IDXGIFactory1 */
-} fc_dxgi_factory1_vtbl_t;
-
-typedef struct {
-    const fc_dxgi_factory1_vtbl_t *vtbl;
-} fc_dxgi_factory1_t;
-
-/* IDXGIAdapter1 vtable. GetDesc1 sits at slot 10. */
-typedef struct {
-    void *query_interface;            /* 0: IUnknown */
-    void *add_ref;                    /* 1: IUnknown */
-    fc_d3d12_release_fn release;      /* 2: IUnknown */
-    void *set_private_data;           /* 3: IDXGIObject */
-    void *set_private_data_interface; /* 4: IDXGIObject */
-    void *get_private_data;           /* 5: IDXGIObject */
-    void *get_parent;                 /* 6: IDXGIObject */
-    void *enum_outputs;               /* 7: IDXGIAdapter */
-    void *get_desc;                   /* 8: IDXGIAdapter */
-    void *check_interface_support;    /* 9: IDXGIAdapter */
-    fc_dxgi_adapter_get_desc1_fn get_desc1; /* 10: IDXGIAdapter1 */
-} fc_dxgi_adapter1_vtbl_t;
-
-typedef struct {
-    const fc_dxgi_adapter1_vtbl_t *vtbl;
-} fc_dxgi_adapter1_t;
-
-/* ID3D12Device vtable prefix. Only Release (slot 2) is called, so
-   only the first three slots are modelled. */
-typedef struct {
-    void *query_interface;       /* 0: IUnknown */
-    void *add_ref;               /* 1: IUnknown */
-    fc_d3d12_release_fn release; /* 2: IUnknown */
-} fc_d3d12_device_vtbl_t;
-
-typedef struct {
-    const fc_d3d12_device_vtbl_t *vtbl;
-} fc_d3d12_device_t;
-
-/* IID_IDXGIFactory1 and IID_ID3D12Device, from the SDK headers. */
-static const fc_d3d12_guid_t fc_d3d12_iid_factory1 = {
-    0x770aae78u, 0xf26fu, 0x4dbau,
-    {0xa8u, 0x29u, 0x25u, 0x3cu, 0x83u, 0xd1u, 0xb3u, 0x87u}};
-static const fc_d3d12_guid_t fc_d3d12_iid_device = {
-    0x189819f1u, 0x1db6u, 0x4b57u,
-    {0xbeu, 0x54u, 0x18u, 0x21u, 0x33u, 0x9bu, 0x85u, 0xf7u}};
-
-#define FC_D3D12_FEATURE_LEVEL_11_0 0xb000u /* D3D_FEATURE_LEVEL_11_0 */
-
-/* memcpy avoids the pedantic object to function pointer conversion. */
-static int fc_d3d12_load_proc(void *handle, const char *name, void *out,
-                              size_t out_size)
+/* memcpy keeps the FARPROC-to-function-pointer step free of the
+   pedantic object-to-function pointer conversion warning. */
+static int fc_d3d12_load_proc(HMODULE module, const char *name, void *out, size_t out_size)
 {
-    FARPROC proc = GetProcAddress((HMODULE)handle, name);
-    size_t copy = 0;
+    FARPROC proc = NULL;
 
-    if (proc == NULL || out == NULL) {
+    if (module == NULL || name == NULL || out == NULL || out_size < sizeof(proc)) {
         return 0;
     }
-    copy = out_size < sizeof(proc) ? out_size : sizeof(proc);
-    if (copy == 0) {
+    proc = GetProcAddress(module, name);
+    if (proc == NULL) {
         return 0;
     }
-    memcpy(out, &proc, copy);
+    (void)memcpy(out, &proc, sizeof(proc));
     return 1;
 }
 
-/* Release through the shared IUnknown slot 2 layout. Safe on NULL. */
-static ULONG fc_d3d12_com_release(void *object)
+/* ID3DBlob and descriptor-heap handle getters go through the vtbl
+   directly. The ID3DBlob_* macros do not exist in the MinGW C
+   headers (MinGW typedefs ID3DBlob to ID3D10Blob), and the heap
+   handle getters return aggregates, which both header sets model in
+   C with a hidden out-parameter slot instead of a usable macro. The
+   vtbl member names and the out-parameter form are the same in the
+   MinGW and Microsoft SDK C headers. */
+static void fc_d3d12_blob_release(ID3DBlob *blob)
 {
-    void **vtbl = NULL;
-    fc_d3d12_release_fn release = NULL;
-    size_t copy = 0;
-
-    if (object == NULL) {
-        return 0;
+    if (blob != NULL) {
+        (void)blob->lpVtbl->Release(blob);
     }
-    memcpy(&vtbl, object, sizeof(vtbl));
-    if (vtbl == NULL) {
-        return 0;
-    }
-    copy = sizeof(release) < sizeof(vtbl[2]) ? sizeof(release) : sizeof(vtbl[2]);
-    if (copy > 0) {
-        memcpy(&release, &vtbl[2], copy);
-    }
-    if (release == NULL) {
-        return 0;
-    }
-    return release(object);
 }
 
-/* Returns 1 when adapter 0 enumerates and D3D12CreateDevice succeeds
-   on it. Copies the adapter description into name_out lossily (wide
-   characters above 127 become '?') when name_out is large enough.
-   Every failure path releases what it acquired and frees both
-   libraries. The name stays inside this file; the entries that call
-   this probe discard it. */
-static int fc_d3d12_probe(char *name_out, size_t name_cap)
+static const void *fc_d3d12_blob_data(ID3DBlob *blob)
 {
-    HMODULE dxgi = NULL;
-    HMODULE d3d12 = NULL;
-    fc_dxgi_factory1_t *factory = NULL;
-    fc_dxgi_adapter1_t *adapter = NULL;
-    fc_d3d12_device_t *device = NULL;
-    fc_d3d12_create_dxgi_factory1_fn create_factory = NULL;
-    fc_d3d12_create_device_fn create_device = NULL;
-    fc_dxgi_adapter_desc1_storage_t storage;
-    HRESULT hr = 0;
-    int present = 0;
-    size_t i = 0;
+    return blob->lpVtbl->GetBufferPointer(blob);
+}
 
-    if (name_out != NULL && name_cap > 0) {
-        memset(name_out, 0, name_cap);
+static SIZE_T fc_d3d12_blob_size(ID3DBlob *blob)
+{
+    return blob->lpVtbl->GetBufferSize(blob);
+}
+
+static D3D12_CPU_DESCRIPTOR_HANDLE fc_d3d12_heap_cpu_handle(ID3D12DescriptorHeap *heap)
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE handle;
+
+    memset(&handle, 0, sizeof(handle));
+    (void)heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &handle);
+    return handle;
+}
+
+static D3D12_GPU_DESCRIPTOR_HANDLE fc_d3d12_heap_gpu_handle(ID3D12DescriptorHeap *heap)
+{
+    D3D12_GPU_DESCRIPTOR_HANDLE handle;
+
+    memset(&handle, 0, sizeof(handle));
+    (void)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, &handle);
+    return handle;
+}
+
+/* One committed buffer. heap_type selects UPLOAD, DEFAULT, or
+   READBACK; flags carries ALLOW_UNORDERED_ACCESS for the UAV buffer.
+   The struct fills are plain memset-plus-assign to match the rest of
+   the gpu/ backends. */
+static HRESULT fc_d3d12_create_buffer(ID3D12Device *device, size_t bytes,
+                                      D3D12_HEAP_TYPE heap_type, D3D12_RESOURCE_FLAGS flags,
+                                      D3D12_RESOURCE_STATES initial_state,
+                                      ID3D12Resource **resource_out)
+{
+    D3D12_HEAP_PROPERTIES heap_properties;
+    D3D12_RESOURCE_DESC resource_desc;
+
+    if (device == NULL || resource_out == NULL) {
+        return E_INVALIDARG;
+    }
+    *resource_out = NULL;
+
+    memset(&heap_properties, 0, sizeof(heap_properties));
+    heap_properties.Type = heap_type;
+    heap_properties.CreationNodeMask = 1u;
+    heap_properties.VisibleNodeMask = 1u;
+
+    memset(&resource_desc, 0, sizeof(resource_desc));
+    resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    resource_desc.Width = (UINT64)bytes;
+    resource_desc.Height = 1u;
+    resource_desc.DepthOrArraySize = 1u;
+    resource_desc.MipLevels = 1u;
+    resource_desc.Format = DXGI_FORMAT_UNKNOWN;
+    resource_desc.SampleDesc.Count = 1u;
+    resource_desc.SampleDesc.Quality = 0u;
+    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    resource_desc.Flags = flags;
+
+    return ID3D12Device_CreateCommittedResource(device, &heap_properties,
+                                                D3D12_HEAP_FLAG_NONE, &resource_desc,
+                                                initial_state, NULL, &IID_ID3D12Resource,
+                                                (void **)resource_out);
+}
+
+/* Factory, first non-software adapter that yields an 11_0 device.
+   On failure the factory may be non-NULL (the caller owns it and
+   releases it in cleanup); adapter and device stay NULL unless the
+   call succeeded. */
+static HRESULT fc_d3d12_acquire_device(fc_d3d12_create_dxgi_factory1_fn create_factory,
+                                       PFN_D3D12_CREATE_DEVICE create_device,
+                                       IDXGIFactory1 **factory_out, IDXGIAdapter1 **adapter_out,
+                                       ID3D12Device **device_out)
+{
+    HRESULT hr = E_FAIL;
+    UINT index = 0u;
+
+    if (create_factory == NULL || create_device == NULL || factory_out == NULL ||
+        adapter_out == NULL || device_out == NULL) {
+        return E_INVALIDARG;
+    }
+    *factory_out = NULL;
+    *adapter_out = NULL;
+    *device_out = NULL;
+
+    hr = create_factory(&IID_IDXGIFactory1, (void **)factory_out);
+    if (FAILED(hr) || *factory_out == NULL) {
+        return FAILED(hr) ? hr : E_FAIL;
     }
 
-    dxgi = LoadLibraryA("dxgi.dll");
-    if (dxgi == NULL) {
-        return 0;
-    }
-    if (!fc_d3d12_load_proc((void *)dxgi, "CreateDXGIFactory1",
-                            &create_factory, sizeof(create_factory))) {
-        goto cleanup;
-    }
+    for (index = 0u;; index++) {
+        IDXGIAdapter1 *adapter = NULL;
+        DXGI_ADAPTER_DESC1 desc;
 
-    hr = create_factory(&fc_d3d12_iid_factory1, (void **)&factory);
-    if (FAILED(hr) || factory == NULL || factory->vtbl == NULL ||
-        factory->vtbl->enum_adapters1 == NULL) {
-        goto cleanup;
-    }
-
-    hr = factory->vtbl->enum_adapters1((void *)factory, 0u, (void **)&adapter);
-    if (FAILED(hr) || adapter == NULL || adapter->vtbl == NULL) {
-        goto cleanup;
-    }
-
-    /* A failed description read only loses the name. Device creation
-       below is what gates the probe result. */
-    memset(&storage, 0, sizeof(storage));
-    hr = 0;
-    if (adapter->vtbl->get_desc1 != NULL) {
-        hr = adapter->vtbl->get_desc1((void *)adapter, &storage.prefix);
-    }
-    if (!FAILED(hr) && name_out != NULL && name_cap > 0) {
-        while (i < 128u && storage.prefix.description[i] != 0 && i + 1 < name_cap) {
-            WCHAR wc = storage.prefix.description[i];
-
-            name_out[i] = (char)(wc < 128u ? wc : (WCHAR)'?');
-            i++;
+        hr = IDXGIFactory1_EnumAdapters1(*factory_out, index, &adapter);
+        if (FAILED(hr) || adapter == NULL) {
+            break;
         }
-        name_out[i] = '\0';
+        memset(&desc, 0, sizeof(desc));
+        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        if (SUCCEEDED(hr) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+            (void)IDXGIAdapter1_Release(adapter);
+            continue;
+        }
+        hr = create_device((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
+                           (void **)device_out);
+        if (SUCCEEDED(hr) && *device_out != NULL) {
+            *adapter_out = adapter;
+            return S_OK;
+        }
+        *device_out = NULL;
+        (void)IDXGIAdapter1_Release(adapter);
+    }
+    return FAILED(hr) ? hr : E_FAIL;
+}
+
+/* Compile one embedded HLSL source with cs_5_0 and entry point main.
+   The error blob is released on every path; the shader blob is only
+   handed out on success. */
+static HRESULT fc_d3d12_compile_shader(pD3DCompile compile, const char *source,
+                                       ID3DBlob **shader_out)
+{
+    ID3DBlob *shader = NULL;
+    ID3DBlob *errors = NULL;
+    HRESULT hr = E_FAIL;
+
+    if (compile == NULL || source == NULL || shader_out == NULL) {
+        return E_INVALIDARG;
+    }
+    *shader_out = NULL;
+
+    hr = compile(source, (SIZE_T)strlen(source), NULL, NULL, NULL, "main", "cs_5_0", 0u, 0u,
+                 &shader, &errors);
+    if (errors != NULL) {
+        fc_d3d12_blob_release(errors);
+    }
+    if (FAILED(hr) || shader == NULL) {
+        if (shader != NULL) {
+            fc_d3d12_blob_release(shader);
+        }
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    *shader_out = shader;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Embedded HLSL kernels.                                             */
+/*                                                                    */
+/* Pixels travel as packed uint32 with the little-endian RGBA byte    */
+/* order of fc_pixel_t (r in bits 0..7, g 8..15, b 16..23, a          */
+/* 24..31); StructuredBuffer<uint> with a 4-byte stride carries that  */
+/* layout directly. Root signature: parameter 0 = SRV table (t0     */
+/* source), parameter 1 = UAV table (u0 destination), parameter 2 =   */
+/* 32-bit root constants (b0) holding the five uint32 params below.   */
+/*                                                                    */
+/* Resize math mirrors the CPU reference (src/simd/fc_k_resize.h):    */
+/* centre = (dst + 0.5) * (src_len / dst_len) - 0.5 per axis,         */
+/* support = max(scale, 1), taps over [ceil(centre - radius),         */
+/* floor(centre + radius)] with radius = base * support (base 1 for   */
+/* bilinear, 2 for bicubic), edge indices clamped (replicated),       */
+/* weights renormalised by their sum -- per axis in the CPU, here as  */
+/* the equivalent separable 2D product wx*wy, the same form the       */
+/* Metal kernel uses. Mode 0 is nearest, 1 bilinear, 2 bicubic.       */
+/* The blur kernel reads the fifth param as its radius instead.       */
+/* ------------------------------------------------------------------ */
+
+static const char fc_d3d12_resize_source[] =
+    "cbuffer Params : register(b0) {\n"
+    "    uint src_w;\n"
+    "    uint src_h;\n"
+    "    uint dst_w;\n"
+    "    uint dst_h;\n"
+    "    uint mode;\n"
+    "};\n"
+    "StructuredBuffer<uint> Input : register(t0);\n"
+    "RWStructuredBuffer<uint> Output : register(u0);\n"
+    "static float4 unpack_px(uint p) {\n"
+    "    return float4(float(p & 0xffu), float((p >> 8u) & 0xffu),\n"
+    "                  float((p >> 16u) & 0xffu), float((p >> 24u) & 0xffu));\n"
+    "}\n"
+    "static uint pack_px(float4 c) {\n"
+    "    uint r = uint(clamp(c.r + 0.5f, 0.0f, 255.0f));\n"
+    "    uint g = uint(clamp(c.g + 0.5f, 0.0f, 255.0f));\n"
+    "    uint b = uint(clamp(c.b + 0.5f, 0.0f, 255.0f));\n"
+    "    uint a = uint(clamp(c.a + 0.5f, 0.0f, 255.0f));\n"
+    "    return r | (g << 8u) | (b << 16u) | (a << 24u);\n"
+    "}\n"
+    "static float eval_kernel(uint kern_mode, float x) {\n"
+    "    float ax = abs(x);\n"
+    "    if (kern_mode == 2u) {\n"
+    "        float a = -0.5f;\n"
+    "        if (ax < 1.0f) { return ((a + 2.0f) * ax - (a + 3.0f)) * ax * ax + 1.0f; }\n"
+    "        if (ax < 2.0f) { return a * (((ax - 5.0f) * ax + 8.0f) * ax - 4.0f); }\n"
+    "        return 0.0f;\n"
+    "    }\n"
+    "    if (ax >= 1.0f) { return 0.0f; }\n"
+    "    return 1.0f - ax;\n"
+    "}\n"
+    "[numthreads(8, 8, 1)]\n"
+    "void main(uint2 gid : SV_DispatchThreadID) {\n"
+    "    if (gid.x >= dst_w || gid.y >= dst_h) { return; }\n"
+    "    float scale_x = float(src_w) / float(dst_w);\n"
+    "    float scale_y = float(src_h) / float(dst_h);\n"
+    "    float cx = (float(gid.x) + 0.5f) * scale_x - 0.5f;\n"
+    "    float cy = (float(gid.y) + 0.5f) * scale_y - 0.5f;\n"
+    "    if (mode == 0u) {\n"
+    "        int sx = clamp(int(floor(cx + 0.5f)), 0, int(src_w) - 1);\n"
+    "        int sy = clamp(int(floor(cy + 0.5f)), 0, int(src_h) - 1);\n"
+    "        Output[gid.y * dst_w + gid.x] = Input[uint(sy) * src_w + uint(sx)];\n"
+    "        return;\n"
+    "    }\n"
+    "    float support_x = max(scale_x, 1.0f);\n"
+    "    float support_y = max(scale_y, 1.0f);\n"
+    "    float base_radius = (mode == 2u) ? 2.0f : 1.0f;\n"
+    "    float radius_x = base_radius * support_x;\n"
+    "    float radius_y = base_radius * support_y;\n"
+    "    int x_first = int(ceil(cx - radius_x));\n"
+    "    int x_last = int(floor(cx + radius_x));\n"
+    "    int y_first = int(ceil(cy - radius_y));\n"
+    "    int y_last = int(floor(cy + radius_y));\n"
+    "    float4 acc = float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+    "    float wsum = 0.0f;\n"
+    "    for (int sy = y_first; sy <= y_last; sy++) {\n"
+    "        float wy = eval_kernel(mode, (float(sy) - cy) / support_y);\n"
+    "        if (wy == 0.0f) { continue; }\n"
+    "        int yy = clamp(sy, 0, int(src_h) - 1);\n"
+    "        for (int sx = x_first; sx <= x_last; sx++) {\n"
+    "            float wx = eval_kernel(mode, (float(sx) - cx) / support_x);\n"
+    "            if (wx == 0.0f) { continue; }\n"
+    "            int xx = clamp(sx, 0, int(src_w) - 1);\n"
+    "            float w = wx * wy;\n"
+    "            acc += unpack_px(Input[uint(yy) * src_w + uint(xx)]) * w;\n"
+    "            wsum += w;\n"
+    "        }\n"
+    "    }\n"
+    "    if (abs(wsum) < 1e-12f) {\n"
+    "        int sx = clamp(int(floor(cx + 0.5f)), 0, int(src_w) - 1);\n"
+    "        int sy = clamp(int(floor(cy + 0.5f)), 0, int(src_h) - 1);\n"
+    "        Output[gid.y * dst_w + gid.x] = Input[uint(sy) * src_w + uint(sx)];\n"
+    "        return;\n"
+    "    }\n"
+    "    Output[gid.y * dst_w + gid.x] = pack_px(acc / wsum);\n"
+    "}\n";
+
+/* Box blur: direct (2r+1)^2 neighbourhood sum per output pixel,
+ * edge coordinates clamped (replication), single final rounding
+ * (sum + count/2) / count, the same rule the Metal kernel uses. The
+ * CPU kernel is separable with a rounded intermediate, so this form
+ * can differ by 1 LSB per channel, inside the +-2 tolerance the
+ * fc_accel contract allows. The host refuses radius > 128. Here the
+ * fifth cbuffer field (mode) carries the radius. */
+static const char fc_d3d12_box_blur_source[] =
+    "cbuffer Params : register(b0) {\n"
+    "    uint src_w;\n"
+    "    uint src_h;\n"
+    "    uint dst_w;\n"
+    "    uint dst_h;\n"
+    "    uint mode;\n"
+    "};\n"
+    "StructuredBuffer<uint> Input : register(t0);\n"
+    "RWStructuredBuffer<uint> Output : register(u0);\n"
+    "[numthreads(8, 8, 1)]\n"
+    "void main(uint2 gid : SV_DispatchThreadID) {\n"
+    "    if (gid.x >= src_w || gid.y >= src_h) { return; }\n"
+    "    int rad = int(mode);\n"
+    "    uint rsum = 0u;\n"
+    "    uint gsum = 0u;\n"
+    "    uint bsum = 0u;\n"
+    "    uint asum = 0u;\n"
+    "    for (int dy = -rad; dy <= rad; dy++) {\n"
+    "        int yy = clamp(int(gid.y) + dy, 0, int(src_h) - 1);\n"
+    "        for (int dx = -rad; dx <= rad; dx++) {\n"
+    "            int xx = clamp(int(gid.x) + dx, 0, int(src_w) - 1);\n"
+    "            uint px = Input[uint(yy) * src_w + uint(xx)];\n"
+    "            rsum += px & 0xffu;\n"
+    "            gsum += (px >> 8u) & 0xffu;\n"
+    "            bsum += (px >> 16u) & 0xffu;\n"
+    "            asum += (px >> 24u) & 0xffu;\n"
+    "        }\n"
+    "    }\n"
+    "    uint count = (2u * mode + 1u) * (2u * mode + 1u);\n"
+    "    uint half = count / 2u;\n"
+    "    uint r = (rsum + half) / count;\n"
+    "    uint g = (gsum + half) / count;\n"
+    "    uint b = (bsum + half) / count;\n"
+    "    uint a = (asum + half) / count;\n"
+    "    Output[gid.y * src_w + gid.x] = r | (g << 8u) | (b << 16u) | (a << 24u);\n"
+    "}\n";
+
+/* Must match cbuffer Params in both HLSL sources above. mode is the
+   resize kernel id (0 nearest, 1 bilinear, 2 bicubic) for resize and
+   the radius for box blur. */
+typedef struct {
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    uint32_t mode;
+} fc_d3d12_params_t;
+
+/* Largest direct 2D tap product the resize kernel will run. Extreme
+   downscales would need far more taps per pixel in this form, where
+   the CPU separable passes stay linear; those fall back to CPU. */
+#define FC_D3D12_MAX_RESIZE_TAPS 4096.0
+/* Direct blur cost grows as (2r+1)^2 per pixel; beyond this radius
+   the CPU kernel is the better implementation. */
+#define FC_D3D12_MAX_BOX_RADIUS 128u
+#define FC_D3D12_THREADGROUP 8u
+#define FC_D3D12_PARAM_COUNT 5u
+
+/* RGBA32-only input gate shared by both entries, mirroring the Metal
+   backend: structurally invalid images are FC_ERR_INVALID_ARG
+   (matching the plain CPU APIs), any other format is
+   FC_ERR_UNSUPPORTED so the caller runs its CPU path. */
+static fc_status_t fc_d3d12_validate_rgba_src(const fc_image_t *src)
+{
+    if (src == NULL || src->data == NULL || src->width == 0u || src->height == 0u) {
+        return FC_ERR_INVALID_ARG;
+    }
+    if (src->format != FC_PIXFMT_RGBA32) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    if ((uint64_t)src->stride < (uint64_t)src->width * 4u) {
+        return FC_ERR_INVALID_ARG;
+    }
+    return FC_OK;
+}
+
+/* One full D3D12 run: libraries -> factory/device -> queue, allocator,
+ * list, fence -> shader compile -> root signature -> pipeline ->
+ * buffers and views -> upload copy -> dispatch -> fence wait ->
+ * readback copy into dst (already created at the output size).
+ *
+ * Every D3D12/DXGI/D3DCompile failure maps to FC_ERR_UNSUPPORTED (the
+ * status initialiser); dst is only written on FC_OK. All COM objects
+ * are released in reverse creation order and the DLL handles freed
+ * last, on every path. The one exception: if ExecuteCommandLists has
+ * run but the fence wait did not complete, the library handles are
+ * deliberately leaked, because the pending GPU work still holds COM
+ * references whose code lives in those DLLs. */
+static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
+                                     const char *hlsl_source, const fc_d3d12_params_t *params)
+{
+    fc_status_t status = FC_ERR_UNSUPPORTED;
+    HMODULE dxgi_module = NULL;
+    HMODULE d3d12_module = NULL;
+    HMODULE compiler_module = NULL;
+    fc_d3d12_create_dxgi_factory1_fn create_factory = NULL;
+    PFN_D3D12_CREATE_DEVICE create_device_fn = NULL;
+    fc_d3d12_serialize_root_signature_fn serialize_root = NULL;
+    pD3DCompile compile_fn = NULL;
+    IDXGIFactory1 *factory = NULL;
+    IDXGIAdapter1 *adapter = NULL;
+    ID3D12Device *device = NULL;
+    ID3D12CommandQueue *queue = NULL;
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    ID3D12Fence *fence = NULL;
+    HANDLE event = NULL;
+    ID3DBlob *shader_blob = NULL;
+    ID3DBlob *root_blob = NULL;
+    ID3DBlob *root_error = NULL;
+    ID3D12RootSignature *root_signature = NULL;
+    ID3D12PipelineState *pipeline = NULL;
+    ID3D12Resource *upload = NULL;
+    ID3D12Resource *src_buffer = NULL;
+    ID3D12Resource *dst_buffer = NULL;
+    ID3D12Resource *readback = NULL;
+    ID3D12DescriptorHeap *heap = NULL;
+    uint64_t src_pixels = 0u;
+    uint64_t dst_pixels = 0u;
+    size_t src_packed_row = 0u;
+    size_t dst_packed_row = 0u;
+    size_t src_bytes = 0u;
+    size_t dst_bytes = 0u;
+    HRESULT hr = E_FAIL;
+    UINT descriptor_increment = 0u;
+    int submitted = 0;
+    uint32_t y = 0u;
+
+    if (src == NULL || dst == NULL || hlsl_source == NULL || params == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    src_pixels = (uint64_t)src->width * (uint64_t)src->height;
+    dst_pixels = (uint64_t)dst->width * (uint64_t)dst->height;
+    if (src_pixels > (uint64_t)UINT32_MAX || dst_pixels > (uint64_t)UINT32_MAX) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    if (src_pixels > (uint64_t)SIZE_MAX / 4u || dst_pixels > (uint64_t)SIZE_MAX / 4u) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    if ((uint64_t)dst->stride < (uint64_t)dst->width * 4u) {
+        return FC_ERR_INVALID_ARG;
+    }
+    src_packed_row = (size_t)src->width * 4u;
+    dst_packed_row = (size_t)dst->width * 4u;
+    src_bytes = (size_t)src_pixels * 4u;
+    dst_bytes = (size_t)dst_pixels * 4u;
+
+    dxgi_module = LoadLibraryW(L"dxgi.dll");
+    d3d12_module = LoadLibraryW(L"d3d12.dll");
+    compiler_module = LoadLibraryW(L"d3dcompiler_47.dll");
+    if (dxgi_module == NULL || d3d12_module == NULL || compiler_module == NULL) {
+        goto done;
+    }
+    if (!fc_d3d12_load_proc(dxgi_module, "CreateDXGIFactory1", &create_factory,
+                            sizeof(create_factory)) ||
+        !fc_d3d12_load_proc(d3d12_module, "D3D12CreateDevice", &create_device_fn,
+                            sizeof(create_device_fn)) ||
+        !fc_d3d12_load_proc(d3d12_module, "D3D12SerializeRootSignature", &serialize_root,
+                            sizeof(serialize_root)) ||
+        !fc_d3d12_load_proc(compiler_module, "D3DCompile", &compile_fn, sizeof(compile_fn))) {
+        goto done;
     }
 
-    d3d12 = LoadLibraryA("d3d12.dll");
-    if (d3d12 == NULL) {
-        goto cleanup;
-    }
-    if (!fc_d3d12_load_proc((void *)d3d12, "D3D12CreateDevice",
-                            &create_device, sizeof(create_device))) {
-        goto cleanup;
-    }
-
-    hr = create_device((void *)adapter, FC_D3D12_FEATURE_LEVEL_11_0,
-                       &fc_d3d12_iid_device, (void **)&device);
+    hr = fc_d3d12_acquire_device(create_factory, create_device_fn, &factory, &adapter, &device);
     if (FAILED(hr) || device == NULL) {
-        goto cleanup;
+        goto done;
     }
 
-    present = 1;
+    {
+        D3D12_COMMAND_QUEUE_DESC queue_desc;
 
-cleanup:
+        memset(&queue_desc, 0, sizeof(queue_desc));
+        queue_desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+        queue_desc.NodeMask = 0u;
+        hr = ID3D12Device_CreateCommandQueue(device, &queue_desc, &IID_ID3D12CommandQueue,
+                                             (void **)&queue);
+        if (FAILED(hr) || queue == NULL) {
+            goto done;
+        }
+    }
+    hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                                             &IID_ID3D12CommandAllocator, (void **)&allocator);
+    if (FAILED(hr) || allocator == NULL) {
+        goto done;
+    }
+    hr = ID3D12Device_CreateCommandList(device, 0u, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator,
+                                        NULL, &IID_ID3D12GraphicsCommandList, (void **)&list);
+    if (FAILED(hr) || list == NULL) {
+        goto done;
+    }
+    hr = ID3D12Device_CreateFence(device, (UINT64)0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
+                                  (void **)&fence);
+    if (FAILED(hr) || fence == NULL) {
+        goto done;
+    }
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (event == NULL) {
+        goto done;
+    }
+
+    hr = fc_d3d12_compile_shader(compile_fn, hlsl_source, &shader_blob);
+    if (FAILED(hr) || shader_blob == NULL) {
+        goto done;
+    }
+
+    {
+        D3D12_DESCRIPTOR_RANGE srv_range;
+        D3D12_DESCRIPTOR_RANGE uav_range;
+        D3D12_ROOT_PARAMETER root_params[3];
+        D3D12_ROOT_SIGNATURE_DESC root_desc;
+
+        memset(&srv_range, 0, sizeof(srv_range));
+        srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srv_range.NumDescriptors = 1u;
+        srv_range.BaseShaderRegister = 0u;
+        srv_range.RegisterSpace = 0u;
+        srv_range.OffsetInDescriptorsFromTableStart = 0u;
+
+        memset(&uav_range, 0, sizeof(uav_range));
+        uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uav_range.NumDescriptors = 1u;
+        uav_range.BaseShaderRegister = 0u;
+        uav_range.RegisterSpace = 0u;
+        uav_range.OffsetInDescriptorsFromTableStart = 0u;
+
+        memset(&root_params[0], 0, sizeof(root_params[0]));
+        root_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        root_params[0].DescriptorTable.NumDescriptorRanges = 1u;
+        root_params[0].DescriptorTable.pDescriptorRanges = &srv_range;
+        root_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        memset(&root_params[1], 0, sizeof(root_params[1]));
+        root_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        root_params[1].DescriptorTable.NumDescriptorRanges = 1u;
+        root_params[1].DescriptorTable.pDescriptorRanges = &uav_range;
+        root_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        memset(&root_params[2], 0, sizeof(root_params[2]));
+        root_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        root_params[2].Constants.ShaderRegister = 0u;
+        root_params[2].Constants.RegisterSpace = 0u;
+        root_params[2].Constants.Num32BitValues = FC_D3D12_PARAM_COUNT;
+        root_params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        memset(&root_desc, 0, sizeof(root_desc));
+        root_desc.NumParameters = 3u;
+        root_desc.pParameters = root_params;
+        root_desc.NumStaticSamplers = 0u;
+        root_desc.pStaticSamplers = NULL;
+        root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        hr = serialize_root(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &root_blob, &root_error);
+        if (root_error != NULL) {
+            fc_d3d12_blob_release(root_error);
+            root_error = NULL;
+        }
+        if (FAILED(hr) || root_blob == NULL) {
+            goto done;
+        }
+    }
+    hr = ID3D12Device_CreateRootSignature(device, 0u, fc_d3d12_blob_data(root_blob),
+                                          fc_d3d12_blob_size(root_blob),
+                                          &IID_ID3D12RootSignature, (void **)&root_signature);
+    if (FAILED(hr) || root_signature == NULL) {
+        goto done;
+    }
+
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc;
+
+        memset(&pipeline_desc, 0, sizeof(pipeline_desc));
+        pipeline_desc.pRootSignature = root_signature;
+        pipeline_desc.CS.pShaderBytecode = fc_d3d12_blob_data(shader_blob);
+        pipeline_desc.CS.BytecodeLength = fc_d3d12_blob_size(shader_blob);
+        pipeline_desc.NodeMask = 0u;
+        pipeline_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+        hr = ID3D12Device_CreateComputePipelineState(device, &pipeline_desc,
+                                                     &IID_ID3D12PipelineState, (void **)&pipeline);
+        if (FAILED(hr) || pipeline == NULL) {
+            goto done;
+        }
+    }
+
+    hr = fc_d3d12_create_buffer(device, src_bytes, D3D12_HEAP_TYPE_UPLOAD,
+                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                &upload);
+    if (FAILED(hr) || upload == NULL) {
+        goto done;
+    }
+    hr = fc_d3d12_create_buffer(device, src_bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+                                &src_buffer);
+    if (FAILED(hr) || src_buffer == NULL) {
+        goto done;
+    }
+    hr = fc_d3d12_create_buffer(device, dst_bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COMMON, &dst_buffer);
+    if (FAILED(hr) || dst_buffer == NULL) {
+        goto done;
+    }
+    hr = fc_d3d12_create_buffer(device, dst_bytes, D3D12_HEAP_TYPE_READBACK,
+                                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+                                &readback);
+    if (FAILED(hr) || readback == NULL) {
+        goto done;
+    }
+
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+        D3D12_CPU_DESCRIPTOR_HANDLE srv_handle;
+        D3D12_CPU_DESCRIPTOR_HANDLE uav_handle;
+
+        memset(&heap_desc, 0, sizeof(heap_desc));
+        heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heap_desc.NumDescriptors = 2u;
+        heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        heap_desc.NodeMask = 0u;
+        hr = ID3D12Device_CreateDescriptorHeap(device, &heap_desc, &IID_ID3D12DescriptorHeap,
+                                               (void **)&heap);
+        if (FAILED(hr) || heap == NULL) {
+            goto done;
+        }
+
+        memset(&srv_desc, 0, sizeof(srv_desc));
+        srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+        srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv_desc.Buffer.FirstElement = 0u;
+        srv_desc.Buffer.NumElements = (UINT)src_pixels;
+        srv_desc.Buffer.StructureByteStride = 4u;
+        srv_desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+
+        memset(&uav_desc, 0, sizeof(uav_desc));
+        uav_desc.Format = DXGI_FORMAT_UNKNOWN;
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav_desc.Buffer.FirstElement = 0u;
+        uav_desc.Buffer.NumElements = (UINT)dst_pixels;
+        uav_desc.Buffer.StructureByteStride = 4u;
+        uav_desc.Buffer.CounterOffsetInBytes = 0u;
+        uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+
+        srv_handle = fc_d3d12_heap_cpu_handle(heap);
+        descriptor_increment = ID3D12Device_GetDescriptorHandleIncrementSize(
+            device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (descriptor_increment == 0u) {
+            goto done;
+        }
+        uav_handle = srv_handle;
+        uav_handle.ptr += (SIZE_T)descriptor_increment;
+        ID3D12Device_CreateShaderResourceView(device, src_buffer, &srv_desc, srv_handle);
+        ID3D12Device_CreateUnorderedAccessView(device, dst_buffer, NULL, &uav_desc, uav_handle);
+    }
+
+    /* Stage the packed source rows into the upload buffer. */
+    {
+        void *mapped = NULL;
+
+        hr = ID3D12Resource_Map(upload, 0u, NULL, &mapped);
+        if (FAILED(hr) || mapped == NULL) {
+            goto done;
+        }
+        for (y = 0u; y < src->height; y++) {
+            (void)memcpy((uint8_t *)mapped + (size_t)y * src_packed_row,
+                         src->data + (size_t)y * src->stride, src_packed_row);
+        }
+        ID3D12Resource_Unmap(upload, 0u, NULL);
+    }
+
+    /* Freshly created lists may be open or closed depending on the
+       runtime; Close (ignored if already closed) then Reset covers
+       both, and a Reset failure falls back via UNSUPPORTED. */
+    (void)ID3D12GraphicsCommandList_Close(list);
+    hr = ID3D12GraphicsCommandList_Reset(list, allocator, NULL);
+    if (FAILED(hr)) {
+        goto done;
+    }
+
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, src_buffer, (UINT64)0, upload, (UINT64)0,
+                                               (UINT64)src_bytes);
+    {
+        D3D12_RESOURCE_BARRIER barriers[2];
+
+        memset(&barriers[0], 0, sizeof(barriers[0]));
+        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barriers[0].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barriers[0].Transition.pResource = src_buffer;
+        barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+        memset(&barriers[1], 0, sizeof(barriers[1]));
+        barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barriers[1].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barriers[1].Transition.pResource = dst_buffer;
+        barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 2u, barriers);
+    }
+
+    ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(list, root_signature);
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE heap_handle =
+            fc_d3d12_heap_gpu_handle(heap);
+
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1u, &heap);
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 0u, heap_handle);
+        heap_handle.ptr += (UINT64)descriptor_increment;
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 1u, heap_handle);
+    }
+    ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, 2u, FC_D3D12_PARAM_COUNT, params,
+                                                           0u);
+    ID3D12GraphicsCommandList_Dispatch(
+        list, (dst->width + FC_D3D12_THREADGROUP - 1u) / FC_D3D12_THREADGROUP,
+        (dst->height + FC_D3D12_THREADGROUP - 1u) / FC_D3D12_THREADGROUP, 1u);
+
+    {
+        D3D12_RESOURCE_BARRIER barrier;
+
+        memset(&barrier, 0, sizeof(barrier));
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barrier.Transition.pResource = dst_buffer;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1u, &barrier);
+    }
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, (UINT64)0, dst_buffer,
+                                               (UINT64)0, (UINT64)dst_bytes);
+
+    hr = ID3D12GraphicsCommandList_Close(list);
+    if (FAILED(hr)) {
+        goto done;
+    }
+    ID3D12CommandQueue_ExecuteCommandLists(queue, 1u, (ID3D12CommandList *const *)&list);
+    submitted = 1;
+    hr = ID3D12CommandQueue_Signal(queue, fence, (UINT64)1);
+    if (FAILED(hr)) {
+        goto done;
+    }
+    while (ID3D12Fence_GetCompletedValue(fence) < (UINT64)1) {
+        DWORD wait_result = WAIT_FAILED;
+
+        hr = ID3D12Fence_SetEventOnCompletion(fence, (UINT64)1, event);
+        if (FAILED(hr)) {
+            goto done;
+        }
+        wait_result = WaitForSingleObject(event, INFINITE);
+        if (wait_result != WAIT_OBJECT_0) {
+            goto done;
+        }
+    }
+    submitted = 0;
+
+    {
+        void *mapped = NULL;
+
+        hr = ID3D12Resource_Map(readback, 0u, NULL, &mapped);
+        if (FAILED(hr) || mapped == NULL) {
+            goto done;
+        }
+        for (y = 0u; y < dst->height; y++) {
+            (void)memcpy(dst->data + (size_t)y * dst->stride,
+                         (const uint8_t *)mapped + (size_t)y * dst_packed_row, dst_packed_row);
+        }
+        ID3D12Resource_Unmap(readback, 0u, NULL);
+    }
+    status = FC_OK;
+
+done:
+    if (pipeline != NULL) {
+        (void)ID3D12PipelineState_Release(pipeline);
+    }
+    if (root_signature != NULL) {
+        (void)ID3D12RootSignature_Release(root_signature);
+    }
+    if (shader_blob != NULL) {
+        fc_d3d12_blob_release(shader_blob);
+    }
+    if (root_blob != NULL) {
+        fc_d3d12_blob_release(root_blob);
+    }
+    if (root_error != NULL) {
+        fc_d3d12_blob_release(root_error);
+    }
+    if (heap != NULL) {
+        (void)ID3D12DescriptorHeap_Release(heap);
+    }
+    if (fence != NULL) {
+        (void)ID3D12Fence_Release(fence);
+    }
+    if (list != NULL) {
+        (void)ID3D12GraphicsCommandList_Release(list);
+    }
+    if (allocator != NULL) {
+        (void)ID3D12CommandAllocator_Release(allocator);
+    }
+    if (queue != NULL) {
+        (void)ID3D12CommandQueue_Release(queue);
+    }
+    if (readback != NULL) {
+        (void)ID3D12Resource_Release(readback);
+    }
+    if (dst_buffer != NULL) {
+        (void)ID3D12Resource_Release(dst_buffer);
+    }
+    if (src_buffer != NULL) {
+        (void)ID3D12Resource_Release(src_buffer);
+    }
+    if (upload != NULL) {
+        (void)ID3D12Resource_Release(upload);
+    }
     if (device != NULL) {
-        (void)fc_d3d12_com_release((void *)device);
+        (void)ID3D12Device_Release(device);
     }
     if (adapter != NULL) {
-        (void)fc_d3d12_com_release((void *)adapter);
+        (void)IDXGIAdapter1_Release(adapter);
     }
     if (factory != NULL) {
-        (void)fc_d3d12_com_release((void *)factory);
+        (void)IDXGIFactory1_Release(factory);
     }
-    if (d3d12 != NULL) {
-        (void)FreeLibrary(d3d12);
+    if (event != NULL) {
+        (void)CloseHandle(event);
     }
-    if (dxgi != NULL) {
-        (void)FreeLibrary(dxgi);
+    /* A still-pending submission keeps COM references into these
+       DLLs; leak the handles rather than unload code under it. */
+    if (!submitted) {
+        if (compiler_module != NULL) {
+            (void)FreeLibrary(compiler_module);
+        }
+        if (d3d12_module != NULL) {
+            (void)FreeLibrary(d3d12_module);
+        }
+        if (dxgi_module != NULL) {
+            (void)FreeLibrary(dxgi_module);
+        }
     }
-    return present;
+    return status;
 }
 
-static void fc_d3d12_probe_discard(void)
+fc_status_t fc_gpu_d3d12_resize(const fc_image_t *src, uint32_t width, uint32_t height,
+                                fc_resize_filter_t filter, fc_image_t **out)
 {
-    char adapter_name[64];
+    fc_status_t status;
+    fc_d3d12_params_t params;
+    fc_image_t *dst = NULL;
 
-    memset(adapter_name, 0, sizeof(adapter_name));
-    (void)fc_d3d12_probe(adapter_name, sizeof(adapter_name));
+    if (out == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    *out = NULL;
+
+    status = fc_d3d12_validate_rgba_src(src);
+    if (status != FC_OK) {
+        return status;
+    }
+    if (filter == FC_RESIZE_LANCZOS) {
+        return FC_ERR_UNSUPPORTED; /* no D3D12 kernel: CPU fallback */
+    }
+    if (filter != FC_RESIZE_NEAREST && filter != FC_RESIZE_BILINEAR &&
+        filter != FC_RESIZE_BICUBIC) {
+        return FC_ERR_INVALID_ARG;
+    }
+    status = fc_image_validate_dimensions(width, height);
+    if (status != FC_OK) {
+        return status;
+    }
+
+    memset(&params, 0, sizeof(params));
+    params.src_w = src->width;
+    params.src_h = src->height;
+    params.dst_w = width;
+    params.dst_h = height;
+    params.mode = filter == FC_RESIZE_NEAREST ? 0u : (filter == FC_RESIZE_BILINEAR ? 1u : 2u);
+
+    if (params.mode != 0u) {
+        /* Guard the direct 2D tap loop, as the Metal backend does. */
+        double base_radius = params.mode == 2u ? 2.0 : 1.0;
+        double scale_x = (double)src->width / (double)width;
+        double scale_y = (double)src->height / (double)height;
+        double support_x = scale_x > 1.0 ? scale_x : 1.0;
+        double support_y = scale_y > 1.0 ? scale_y : 1.0;
+        double taps =
+            (2.0 * base_radius * support_x + 1.0) * (2.0 * base_radius * support_y + 1.0);
+
+        if (taps > FC_D3D12_MAX_RESIZE_TAPS) {
+            return FC_ERR_UNSUPPORTED;
+        }
+    }
+
+    status = fc_image_create(width, height, FC_PIXFMT_RGBA32, &dst);
+    if (status != FC_OK) {
+        return status;
+    }
+    status = fc_d3d12_run_rgba(src, dst, fc_d3d12_resize_source, &params);
+    if (status != FC_OK) {
+        fc_image_destroy(dst);
+        return status;
+    }
+    *out = dst;
+    return FC_OK;
 }
 
-#endif /* defined(FC_GPU_ENABLED) && defined(_WIN32) */
+fc_status_t fc_gpu_d3d12_box_blur(const fc_image_t *src, uint32_t radius, fc_image_t **out)
+{
+    fc_status_t status;
+    fc_d3d12_params_t params;
+    fc_image_t *dst = NULL;
 
-fc_status_t fc_gpu_d3d12_resize(const fc_image_t *src, uint32_t width,
-                                uint32_t height, fc_resize_filter_t filter,
-                                fc_image_t **out)
+    if (out == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    *out = NULL;
+
+    status = fc_d3d12_validate_rgba_src(src);
+    if (status != FC_OK) {
+        return status;
+    }
+    if (radius > 1024u) {
+        return FC_ERR_INVALID_ARG; /* same bound as fc_image_box_blur */
+    }
+    if (radius == 0u) {
+        return fc_image_clone(src, out);
+    }
+    if (radius > FC_D3D12_MAX_BOX_RADIUS) {
+        return FC_ERR_UNSUPPORTED; /* direct kernel too slow: CPU fallback */
+    }
+
+    status = fc_image_create(src->width, src->height, FC_PIXFMT_RGBA32, &dst);
+    if (status != FC_OK) {
+        return status;
+    }
+    memset(&params, 0, sizeof(params));
+    params.src_w = src->width;
+    params.src_h = src->height;
+    params.dst_w = src->width;
+    params.dst_h = src->height;
+    params.mode = radius;
+    status = fc_d3d12_run_rgba(src, dst, fc_d3d12_box_blur_source, &params);
+    if (status != FC_OK) {
+        fc_image_destroy(dst);
+        return status;
+    }
+    *out = dst;
+    return FC_OK;
+}
+
+#else /* !(defined(FC_GPU_ENABLED) && defined(_WIN32)) */
+
+/* Stub TU (all non-Windows hosts and Windows builds without
+ * FC_GPU_ENABLED): the symbols exist so the dispatch layer links
+ * everywhere, and each entry reports FC_ERR_UNSUPPORTED with *out
+ * nulled when possible, which fc_accel treats as CPU fallback. No
+ * argument validation happens here; the CPU path validates and
+ * reports the plain API codes. */
+
+fc_status_t fc_gpu_d3d12_resize(const fc_image_t *src, uint32_t width, uint32_t height,
+                                fc_resize_filter_t filter, fc_image_t **out)
 {
     (void)src;
     (void)width;
@@ -305,32 +1065,17 @@ fc_status_t fc_gpu_d3d12_resize(const fc_image_t *src, uint32_t width,
     if (out != NULL) {
         *out = NULL;
     }
-
-#if defined(FC_GPU_ENABLED) && defined(_WIN32)
-    /* Real probe, no kernel. The result is discarded on purpose.
-       TODO(kernel): replace this call with the steps in the file
-       header comment, reusing the Vulkan resize math. */
-    fc_d3d12_probe_discard();
-#endif
-
     return FC_ERR_UNSUPPORTED;
 }
 
-fc_status_t fc_gpu_d3d12_box_blur(const fc_image_t *src, uint32_t radius,
-                                  fc_image_t **out)
+fc_status_t fc_gpu_d3d12_box_blur(const fc_image_t *src, uint32_t radius, fc_image_t **out)
 {
     (void)src;
     (void)radius;
     if (out != NULL) {
         *out = NULL;
     }
-
-#if defined(FC_GPU_ENABLED) && defined(_WIN32)
-    /* Real probe, no kernel. The result is discarded on purpose.
-       TODO(kernel): replace this call with the steps in the file
-       header comment, reusing the Vulkan box blur math. */
-    fc_d3d12_probe_discard();
-#endif
-
     return FC_ERR_UNSUPPORTED;
 }
+
+#endif /* defined(FC_GPU_ENABLED) && defined(_WIN32) */

@@ -39,6 +39,7 @@ const (
 	StatusBounds        Status = Status(C.FC_ERR_BOUNDS)
 	StatusNotFound      Status = Status(C.FC_ERR_NOT_FOUND)
 	StatusInternal      Status = Status(C.FC_ERR_INTERNAL)
+	StatusCanceled      Status = Status(C.FC_ERR_CANCELED)
 )
 
 // Error returns the C string for the status via fc_status_str.

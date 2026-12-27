@@ -610,7 +610,7 @@ static fc_status_t flac_decode_residual(flac_br_t *br, uint32_t blocksize, uint3
     }
     partition_order = (uint32_t)po64;
     npartitions = 1u << partition_order;
-    if (npartitions == 0u || (blocksize % npartitions) != 0u) {
+    if ((blocksize % npartitions) != 0u) {
         return FC_ERR_INVALID_FORMAT;
     }
     base = blocksize >> partition_order;
@@ -1027,7 +1027,7 @@ static fc_status_t flac_decode_frame(flac_br_t *br, const flac_stream_t *info,
         blocksize = (info->max_blocksize != 0u) ? info->max_blocksize : info->min_blocksize;
     } else if (bs_code == 1u) {
         blocksize = 192u;
-    } else if (bs_code >= 2u && bs_code <= 5u) {
+    } else if (bs_code <= 5u) {
         blocksize = 144u * (1u << (uint32_t)bs_code);
     } else if (has_uncommon_bs) {
         blocksize = (uint32_t)uncommon_bs + 1u;
