@@ -1,0 +1,215 @@
+# VA-API backend
+
+## Status
+
+`src/gpu/fc_vaapi.c` provides `fc_gpu_vaapi_decode_frame()` on Linux
+when `FC_GPU_ENABLED` is defined, and a stub that returns
+`FC_ERR_UNSUPPORTED` otherwise. No va.h is needed at build time. The
+file declares the VA-API types and structs it needs locally and
+resolves libva symbols with `dlopen("libva.so.2")` and
+`dlopen("libva-drm.so.2")` at runtime.
+
+The decode scope is narrow. One call decodes one progressive,
+non-separate-plane, 8-bit 4:2:0 H.264 IDR picture made of I slices.
+P and B slices, interlaced pictures, signalled scaling lists,
+weighted prediction, FMO, and reference list modifications all return
+`FC_ERR_UNSUPPORTED`. The entry point has no DPB, so every reference
+frame sent to the driver is marked invalid.
+
+This backend has never run on real hardware. The development host has
+no `/dev/dri` node at all, so every call that parses successfully
+stops at the device gate with `FC_ERR_UNSUPPORTED`. The enumeration
+entry in `fc_platform_backends.c` reports VA-API absent without a
+render node, and `supports_video_decode` stays 0. Flipping either one
+waits for a hardware run.
+
+## What the code does
+
+1. Collect NAL units from an AVCC sample plus an avcC
+   `codec_private`, or from an Annex B sample.
+2. Parse the SPS, the PPS it references, and every slice header.
+   Parse failures return `FC_ERR_UNSUPPORTED`.
+3. Open `/dev/dri/renderD128`. Absence returns
+   `FC_ERR_UNSUPPORTED` before any library is loaded.
+4. Load libva and libva-drm, resolve symbols, call
+   `vaGetDisplayDRM` and `vaInitialize`.
+5. Pick a profile. The SPS `profile_idc` sets a preference order,
+   then `vaQueryConfigProfiles` filters it to profiles the driver
+   offers, `vaQueryConfigEntrypoints` (when resolved) requires
+   `VAEntrypointVLD`, and `vaGetConfigAttributes` must report
+   `VA_RT_FORMAT_YUV420` for the RTFormat attribute. An attribute the
+   driver does not support comes back as `VA_ATTRIB_NOT_SUPPORTED`
+   and never qualifies. If no profile qualifies, the call returns
+   `FC_ERR_UNSUPPORTED` instead of creating a config in the wrong
+   format.
+6. Create one config, one YUV420 surface, and one context. Build the
+   picture, IQ matrix (flat 16 lists, which is the spec inference
+   when no scaling lists are signalled), slice parameter, and slice
+   data buffers. Slice data keeps emulation prevention bytes
+   verbatim, with start codes or length prefixes stripped, and
+   `slice_data_bit_offset` counts bits from the NAL header byte
+   through the slice header in the stripped stream.
+7. Submit with `vaBeginPicture`, `vaRenderPicture`, `vaEndPicture`,
+   and `vaSyncSurface`. That last call has no timeout. It blocks
+   until the driver finishes the picture or returns an error, so a
+   hung GPU or driver hangs the caller indefinitely. This is an
+   accepted risk, shared with other VA-API decoders that call
+   `vaSyncSurface`. The libva 2.14 headers also declare
+   `vaSyncSurface2` with a nanosecond timeout and a
+   `VA_STATUS_ERROR_TIMEDOUT` result. It is optional in older libva
+   builds, and this code has no hardware to validate a timeout
+   budget against, so adopting it waits for the hardware wave below.
+8. Export the surface. `vaDeriveImage` is tried first. If it fails,
+   the fallback picks an NV12, I420, or YV12 format via
+   `vaQueryImageFormats`, then uses `vaCreateImage` and `vaGetImage`.
+   Planes are read through `VAImage.pitches` and `VAImage.offsets`,
+   then converted to RGB24 on the CPU (BT.601 limited range by
+   default, BT.709 when the SPS VUI says `matrix_coeffs` is 1, full
+   range when `video_full_range_flag` is 1).
+
+## Wave 6 and 7 history
+
+Wave 6 landed the full picture submission path described above. It
+fixed the profile and entrypoint enum values, which wave 5 had off by
+one, and replaced the stub SPS reader with real SPS, PPS, and slice
+header parsers.
+
+Wave 7 corrected the `VAImage` mirror (the real struct has no data
+pointer; planes are reached by mapping `VAImage.buf`), fixed the
+deblocking alpha and beta offset handling so the signalled div2
+values reach the slice parameters verbatim, and merged a duplicated
+condition in the slice header parser that cppcheck flagged. The
+wave 7 tests cover reference list modification rejection, a B slice
+override past 31, and the alpha/beta values.
+
+## Wave 9 audit
+
+Wave 9 was a completeness pass, not new decode scope. Findings and
+fixes, all in `src/gpu/fc_vaapi.c`:
+
+- Struct mirrors. A throwaway program in `/tmp` included the real
+  libva 2.14 `va.h` (extracted from `libva-dev_2.14.0-1_amd64.deb`
+  under `/tmp/va-headers3`) and `fc_vaapi.c` in one translation unit,
+  then compared every mirrored struct field by field:
+  `VAConfigAttrib`, `VAImageFormat`, `VAImage`, `VAPictureH264`,
+  `VAPictureParameterBufferH264`, `VAIQMatrixBufferH264`,
+  `VASliceParameterBufferBase`, and `VASliceParameterBufferH264`.
+  It used `_Static_assert` on each offset and size and printed both
+  sides at runtime. All 96 checks matched, including the bitfield
+  order in `seq_fields` and `pic_fields` (verified by setting every
+  named bitfield to all ones on the real struct and comparing
+  against the mirror's shift-built value) and the enum values for
+  profiles, `VAEntrypointVLD`, buffer types, and the NV12, I420, and
+  YV12 fourccs. No layout fix was needed. One signature nit was
+  fixed anyway: `vaInitialize` takes `int *` version outputs in
+  va.h, and the local typedef now says so.
+- Profile selection. The old code queried profiles into a fixed
+  64 entry stack array. va.h requires room for at least
+  `vaMaxNumProfiles()` entries, so the array is now heap allocated
+  with a capacity from that call when it resolves, clamped between
+  64 and 1024 entries. Selection also resolves
+  `vaQueryConfigEntrypoints` when present and requires
+  `VAEntrypointVLD`, instead of relying on the attribute query
+  alone to filter out encode-only profiles. The RTFormat check now
+  also rejects `VA_ATTRIB_NOT_SUPPORTED` explicitly.
+- Surface export. The fallback format query had the same fixed
+  capacity problem: it could pass a 64 entry array to a driver
+  reporting more formats. Capacity now honours
+  `vaMaxNumImageFormats` up to the same clamp. Plane validation now
+  requires `num_planes` to be at most 3 (the va.h cap), requires
+  each chroma pitch to cover the bytes one chroma row touches (two
+  bytes per sample for NV12, one for I420 and YV12, rounded up for
+  odd widths), and sizes the NV12 chroma plane with that rounded
+  row width instead of the raw picture width. The Y plane pitch and
+  the `data_size` bounds check were already there.
+- Error paths. Reading every failure path against its matching
+  destroy turned up one leak: if `vaInitialize` failed, the
+  `initialized` flag was still 0, so teardown skipped `vaTerminate`
+  and dlclosed the handles while libva still owned the display that
+  `vaGetDisplayDRM` allocated. The flag is now set before the
+  `vaInitialize` call, so teardown always terminates a display it
+  obtained. Everything else already matched up: config, surface,
+  and context are destroyed in teardown only when their create call
+  succeeded, buffers are destroyed in reverse order on every path
+  past creation, the exported image is destroyed on every path past
+  `vaDeriveImage` or `vaCreateImage` success, and host allocations
+  (NAL views, RBSP copies, packed slice data, slice parameters,
+  format list) are freed on the paths that own them.
+- Static analysis. cppcheck 2.7 (extracted under `/tmp`, run through
+  the user namespace wrapper documented in `docs/STATIC_ANALYSIS.md`)
+  found no error, warning, portability, or performance findings in
+  either config (`FC_GPU_ENABLED` defined or not). The one style
+  finding is `unusedFunction` for `fc_gpu_vaapi_decode_frame` in a
+  single file scan. That is a false positive at this scope: the
+  function is declared in `fc_accel_internal.h` and called from
+  other translation units. clang-tidy 18.1.8 reported zero warnings
+  in both configs. The file has 43 NOLINT lines (42
+  `insecureAPI` suppressions on known-size `memcpy` and `memset`
+  calls, plus one reserved identifier suppression for
+  `_POSIX_C_SOURCE`), up from 41 before wave 9 because the two new
+  optional symbol resolutions follow the same pattern.
+
+## Tests
+
+`tests/test_gpu_vaapi.c` covers argument validation, garbage and
+truncated input, avcC handling, the enumeration entry, and the
+x264 IDR fixture stopping at the device gate. Wave 9 appended five
+parser cases built from hand-made slice headers and verified
+against the parser in a `/tmp` harness first: deblocking
+`disable_deblocking_filter_idc` of 3, `slice_qp_delta` of 26, two
+slices with different `frame_num` values, `first_mb_in_slice` past
+the end of a 128 by 96 picture, and a slice header truncated after
+one byte. All five return `FC_ERR_UNSUPPORTED` with `*out` NULL on
+any host. A repeated-call block checks the tracked allocator's live
+counters do not grow. The struct sizes themselves are guarded at
+compile time by the `_Static_assert` block in `fc_vaapi.c`, so a
+successful build of the test binary is the runtime evidence for
+them.
+
+Run through the locked build (`flock /tmp/framecore-wave4.lock`):
+`fc_gpu_vaapi` passes under AddressSanitizer and UBSan (the `build`
+tree is configured with `FC_SANITIZERS=address,undefined`). There is
+still no `/dev/dri` on this host, so the decode branch past the
+device gate did not run. Creating a fake render node was not
+attempted as a substitute. A container device node without a driver
+behind it fails the same way an absent node does, at `open` or
+`vaGetDisplayDRM`, and would prove nothing about the GPU path.
+
+## Remaining steps for real hardware
+
+1. Run the x264 fixture branch of `test_gpu_vaapi.c` on a host with
+   `/dev/dri/renderD128` and a working i965, iris, or radeonsi
+   driver. Expected result is `FC_OK`, a 128 by 96 RGB24 image, and
+   red-dominant pixels. This validates config creation, buffer
+   submission, `vaSyncSurface`, and both export paths in one pass.
+   Force the fallback export path on at least one driver to cover
+   `vaCreateImage` plus `vaGetImage`, since `vaDeriveImage` support
+   varies by driver.
+2. Decode the same stream through `fc_h264_decode_frame` and compare
+   pixels. The two paths should land on the same samples apart from
+   colour conversion choices, so any large per channel difference
+   points at slice data packing or the `slice_data_bit_offset`
+   convention first.
+3. Try one cropped stream and one odd sized stream. The export loop
+   reads cropped dimensions from the SPS while the surface carries
+   coded dimensions, and odd widths exercise the NV12 chroma row
+   rounding fixed in wave 9.
+4. Confirm the enum and profile preference table against the driver
+   in use, especially constrained baseline (`profile_idc` 66),
+   which prefers `VAProfileH264ConstrainedBaseline` before baseline
+   and main.
+5. Decide on `vaSyncSurface2`. If the hardware wave shows sync can
+   block for a long time under load, resolve the timed variant when
+   present, call it with a budget sized for the frame, retry on
+   `VA_STATUS_ERROR_TIMEDOUT` a bounded number of times, and fall
+   back to `vaSyncSurface` when the symbol or the driver support is
+   missing.
+6. Failure injection on hardware. The teardown paths (failed
+   `vaInitialize`, failed buffer creation part way through, failed
+   export) were audited by reading only. A driver or a fault
+   injection shim that fails one call at a time would confirm no
+   handle leaks. Valgrind on the test binary is the cheap version
+   of this check once a render node exists.
+7. Only after the above passes, set `supports_video_decode` for
+   VA-API in `fc_device.c` and report the backend available in the
+   platform probe on hosts with a render node.

@@ -616,3 +616,290 @@ run still wants a host where the packaged valgrind gets past the
 first `pthread_join`: bare metal Linux or a VM with Ubuntu's
 `valgrind` and `libc6-dbg` installed as a matched pair, per the
 wave 5 commands above.
+
+## Wave 9 final attempt
+
+Wave 9 tried every remaining route in order. No route produced a
+completed helgrind run with lock tracking on this host. The dynamic
+binaries abort at the first join under valgrind 3.26.0 and under the
+newest upstream release, 3.28.1. A 29 line mini reproducer with no
+framecore code aborts the same way, including nested under qemu.
+Musl static binaries do run to completion and print an
+`ERROR SUMMARY`, but helgrind sees no locks in them, so that
+completion proves nothing. It is the wave 6 static dead end again,
+now with musl. Do not tick the Phase 6 helgrind item from wave 9
+either.
+
+| Binary | Route | Completed | Error summary |
+| --- | --- | --- | --- |
+| mini reproducer (dynamic) | valgrind 3.26.0, 3.28.1, qemu nested | no, abort at first join | none, aborted |
+| mini reproducer (musl static) | valgrind 3.26.0 and 3.28.1 | yes, blind (all locksets empty) | 57 errors from 20 contexts |
+| `fc_thread_pool` (dynamic) | valgrind 3.28.1 | no, abort at first join | none, aborted |
+| `fc_thread_pool_pipeline` (dynamic) | valgrind 3.28.1 | no, abort at first pool destroy | none, aborted |
+| `fc_thread_pool_pipeline` (musl static) | valgrind 3.26.0 | yes, blind (all locksets empty) | 535,517 errors from 1,000 contexts |
+
+At the start of wave 9 the wave 5 and 7 artifacts were gone.
+`/tmp` had been cleared, so `/tmp/vgbuild-install` (3.24.0),
+`/tmp/fc-w4-h1`, and `/tmp/mini_pthread.c` no longer existed.
+Everything below was rebuilt fresh. The mini reproducer was
+rewritten to the wave 7 shape: a static mutex, one shared counter,
+four rounds of `pthread_create` and `pthread_join` on a stack
+`pthread_t`, 1,000 locked increments per round. Native it prints
+`counter=4000` and exits 0. Every build and run went through
+`flock /tmp/framecore-wave4.lock`, one at a time, with `-j2` on
+builds. Only `fc_thread_pool` and `fc_thread_pool_pipeline` were
+run as real binaries. The pipeline test now has 88 checks (the
+wave 5 to 7 logs show 51) and the pool test still has 62.
+
+### Attempt 1: newer valgrind from upstream tarballs
+
+Sourceware answered. HTTP 200 for both
+`valgrind-3.26.0.tar.bz2` (17,182,495 bytes) and
+`valgrind-3.25.1.tar.bz2`. The directory listing also showed
+3.27.x and 3.28.x, so 3.28.1 was built as well. Its tarball
+carries a `Last-Modified` date of 12 Dec 2026 and is the newest
+release listed. The `.tar.xz` variants return 404, so the `.tar.bz2`
+files were used.
+
+```
+curl -sS -O https://sourceware.org/pub/valgrind/valgrind-3.26.0.tar.bz2
+tar xf valgrind-3.26.0.tar.bz2
+./configure --prefix=/tmp/vg9-install --enable-only64bit
+make -j2 && make install
+```
+
+The 3.26.0 build and install succeeded, as did the 3.28.1 build to
+`/tmp/vg9-328-install`. The 3.26.0 `NEWS` file lists no fix for
+pthread join registration on glibc 2.34 or later. Its helgrind
+entries cover the `pthread_cond_signal` warning option and prints
+for lock destruction. The 3.28.1 `NEWS` file has no such fix
+either.
+
+Under 3.26.0 the mini aborts at its first join, exit 1, no error
+summary. Log `/tmp/helgrind-w9-mini-326.log`.
+
+```
+Helgrind: hg_main.c:5411 (hg_handle_client_request): Assertion 'found' failed.
+Thread 1: ... at pthread_join_WRK (hg_intercepts.c:588)
+          by pthread_join (hg_intercepts.c:601)
+          by main (mini_pthread.c:24)
+```
+
+Under 3.28.1 the mini aborts identically, exit 1, no error
+summary. The line numbers moved (`hg_main.c:5460`,
+`hg_intercepts.c:594` and `:607`, still `mini_pthread.c:24`). Log
+`/tmp/helgrind-w9-mini-328.log`. Newer valgrind does not fix this
+host. Attempt 1 is closed by the mini both times, so no
+differential test on real binaries was run for this attempt alone.
+Attempt 5 ran both real binaries under 3.28.1 anyway.
+
+### Attempt 2: newer valgrind from apt pockets
+
+There is no newer apt candidate to try. `apt-cache madison
+valgrind` lists one version, `1:3.18.1-1ubuntu2` from jammy main.
+The configured sources are jammy pockets only, plus unrelated
+third party repositories. No noble pocket is configured.
+
+```
+apt-get download valgrind=1:3.22.0-0ubuntu1
+E: Version '1:3.22.0-0ubuntu1' for 'valgrind' was not found
+```
+
+Exit 100, nothing downloaded. That version string was a guess and
+apt has no record of it to download. The noble version number
+would only exist behind a noble pocket, which this host does not
+have, and adding one was out of scope. The jammy 3.18.1 build
+already failed in waves 5 and 7. Attempt 2 is closed.
+
+### Attempt 3: musl static binaries
+
+No `musl-gcc` exists on this host (`which musl-gcc` finds
+nothing). The jammy musl 1.2.2-4 packages were downloaded instead
+(`musl`, `musl-dev`, `musl-tools`, about 1 MB total), extracted to
+`/tmp/musl9/sysroot` with `dpkg-deb -x`, and the extracted
+`musl-gcc.specs` was copied with its absolute `/usr/lib/...` and
+`/usr/include/...` paths rewritten to the sysroot. That gives a
+working musl compiler with no system install.
+
+```
+gcc -g -O0 -pthread -specs /tmp/musl9/musl-gcc.specs -static -o /tmp/mini_musl_static /tmp/mini_pthread.c
+```
+
+The musl static mini is a static EXEC with debug info. Native it
+prints `counter=4000` and exits 0. Under helgrind 3.26.0 it runs
+to completion and prints all of its output. Exit is 99 from
+`--error-exitcode=99`, and the log ends with `ERROR SUMMARY: 57
+errors from 20 contexts (suppressed: 0 from 0)`. Valgrind 3.28.1
+gives the identical summary. Logs `/tmp/helgrind-w9-mini-musl326.log`
+and `/tmp/helgrind-w9-mini-musl328.log`. The wave 9 plan named the
+old 3.24.0 install for this attempt. That install no longer exists
+(`/tmp` was cleared), so the 3.26.0 build from attempt 1 was used,
+with 3.28.1 as a second run.
+
+Completion is the only success here. Every one of the 40 lock
+lines in the mini log reads `Locks held: none`. No thread is ever
+announced as destroyed, although 3 thread creations are announced.
+The counter increments at `mini_pthread.c:12` run under the mutex
+locked at `:11`, and helgrind reports thread 3 against thread 2 on
+`counter` with empty locksets on both sides. It also reports the
+final read at `mini_pthread.c:27` against a worker write at `:12`,
+even though the join at `:24` orders them. Musl internals get
+flagged too (`__thread_list_lock`, `builtin_tls`, `__libc`). The
+pthread functions live inside the static executable, so they never
+pass through helgrind's shared library interceptors. This is the
+wave 6 glibc static result with a different libc. Static linking
+removes the abort by removing everything helgrind intercepts.
+
+The pipeline binary was also built against musl static, through a
+small wrapper script that calls gcc with the rewritten specs, with
+`CMAKE_EXE_LINKER_FLAGS=-static`. Native it passes all 88 checks.
+Under helgrind 3.26.0 it runs to completion, prints every PASS
+line, and exits 99. The log ends with `ERROR SUMMARY: 535517
+errors from 1000 contexts (suppressed: 0 from 0)`. Log
+`/tmp/helgrind-w9-pipeline-musl326.log`, 19,872 lines. Helgrind
+stopped displaying new reports after 1,000 contexts ("More than
+1000 different errors detected. I'm not reporting any more"), and
+its own log warns that final error counts will be inaccurate. All
+1,979 lock lines in the printed reports read `Locks held: none`.
+It announces 42 thread creations and zero destructions.
+
+The sampled reports are the known pool queue family. The first
+pairs a worker read at `src/thread/fc_tpool.c:125` with a submitter
+write at `src/thread/fc_tpool.c:291`, and a worker read at `:132`
+with a submitter write at `:287`, all with empty locksets. In the
+current source those accesses run under the pool mutex, locked at
+`src/thread/fc_tpool.c:242` and unlocked at `:302` on the submit
+side, and locked at `:119`, unlocked at `:151` on the worker side.
+No sampled report survives as a true race. No true race can be
+excluded either, because a real one would print in the same empty
+lockset format, mixed into over half a million errors, most of
+them past the display cap. Attempt 3 produces completion without
+tracking. It does not produce evidence.
+
+### Attempt 4: qemu user mode with valgrind in the guest
+
+`which qemu-x86_64` finds nothing on this host. The jammy
+`qemu-user-static` package (1:6.2+dfsg-2ubuntu6.32, 13.1 MB) was
+downloaded and extracted to `/tmp/qemu9`, with no system install.
+One nested try was made, as planned. The dynamic mini runs
+cleanly under qemu itself (`counter=4000`, exit 0). Valgrind then
+ran inside the guest, with the host root as the guest sysroot
+(`-L /`, so guest glibc is this host's 2.35).
+
+```
+timeout 120 qemu-x86_64-static -L / /tmp/vg9-install/bin/valgrind \
+  --tool=helgrind --error-exitcode=99 \
+  --log-file=/tmp/helgrind-w9-mini-qemu326.log /tmp/mini_pthread
+```
+
+Nested emulation did not fail in some new qemu-specific way.
+Valgrind started normally and the guest helgrind aborted at the
+first join with the same assertion as attempt 1, `hg_main.c:5411`
+in 3.26.0, exit 1, no error summary. Log
+`/tmp/helgrind-w9-mini-qemu326.log`. Wave 7 already covered the
+matched libc 3.20 pair natively, so a different guest glibc from
+an extracted deb would not change the variable that matters here.
+Attempt 4 is closed.
+
+### Attempt 5: both real binaries, plain Debug build
+
+A plain Debug build was made in `/tmp/fc-w9-helgrind` with no
+sanitizers, `-j2`, both targets. Native runs pass: `fc_thread_pool`
+all 62 checks, `fc_thread_pool_pipeline` all 88 checks, both exit
+0. Both were run under valgrind 3.28.1, the newest build from
+attempt 1.
+
+`fc_thread_pool` aborts at the first join in its first test, exit
+1, no race reports before the abort, no error summary. Log
+`/tmp/helgrind-w9-pool-328.log`.
+
+```
+Helgrind: hg_main.c:5460 (hg_handle_client_request): Assertion 'found' failed.
+Thread 1: ... at pthread_join_WRK (hg_intercepts.c:594)
+          by pthread_join (hg_intercepts.c:607)
+          by fc_thread_join (fc_thread_posix.c:96)
+          by test_thread_create_join (test_thread_pool.c:57)
+```
+
+`fc_thread_pool_pipeline` aborts at the first pool destroy, exit
+1, no error summary. Log `/tmp/helgrind-w9-pipeline-328.log`,
+1,972 lines. Before the abort it holds 26 possible data race
+reports, 48 `Locks held: none` lines, and 28 `Bug in libpthread`
+lock reports. That is the wave 5 and wave 7 signature, unchanged.
+The abort stack is `fc_thread_join`
+(`src/thread/fc_thread_posix.c:96`) from `fc_tpool_stop_and_join`
+(`src/thread/fc_tpool.c:109`) from `fc_tpool_destroy`
+(`src/thread/fc_tpool.c:391`) from `test_edges`
+(`tests/test_thread_pool_pipeline.c:147`). The first worker lock
+report is the same impossibility as wave 5. A worker taking the
+fresh pool mutex at `src/thread/fc_tpool.c:119` is told the lock
+is write held by a different thread.
+
+No dynamic run completed on either real binary, so there is no
+new helgrind finding to categorize beyond the families already
+documented in waves 5 to 7. Every report before the abort comes
+from the same broken lock tracking. No file and line from wave 9
+needs a race fix.
+
+### Final verdict and the environment a real run needs
+
+Helgrind cannot complete a meaningful run on this host by any
+route tested across waves 5 to 9. The dynamic route aborts at the
+first `pthread_join` under valgrind 3.18.1, 3.24.0, 3.26.0, and
+3.28.1, with matched and mismatched debuginfo, and nested under
+qemu. The static routes (glibc in wave 6, musl in wave 9) complete
+only because the intercepted pthread entry points are gone, and
+they report everything with empty locksets. The 29 line mini
+reproducer settles the cause for wave 9 as wave 7 did. It needs no
+framecore code and it aborts under every dynamic configuration
+tried. The evidence does not separate the three suspects that
+every test here shares, WSL2, glibc 2.35, and helgrind's join
+registration against both. What it does prove is that no version
+upgrade available from sourceware, no apt pocket, no libc variant,
+no musl build, and no qemu nesting fixes the combination on this
+host.
+
+A tickable run needs a host where the mini passes first. That is
+the gate. Do not run the real binaries until the mini completes
+with `ERROR SUMMARY: 0 errors from 0 contexts` and exit 0. If the
+mini log shows the `hg_main.c` `Assertion 'found'` abort, the
+environment is wrong and no result from it counts.
+
+Concretely, use native Linux on bare metal or in a VM, not WSL2,
+with one of these pairings.
+
+1. Glibc 2.33 or older, where the pthread symbols still live in
+   `libpthread.so.0`, with the distro `valgrind` and `libc6-dbg`
+   installed as a matched pair.
+2. A newer glibc with a distro `valgrind` build that passes the
+   mini gate on that glibc. Wave 9 rules out assuming this. Upstream
+   3.26.0 and 3.28.1 both fail on glibc 2.35 here, so the pairing
+   must be proven by the mini on the target host, not by version
+   numbers.
+
+Then run the wave 5 commands on that host. Build plain Debug in
+`/tmp/fc-helgrind`, run both binaries one at a time with
+`--error-exitcode=99`, and require three things per binary. Test
+stdout ends with the PASS line (62 checks for the pool, 88 for the
+pipeline at HEAD). The log ends with `ERROR SUMMARY: 0 errors
+from 0 contexts`. The exit code is 0. Expect possible false
+positives on the C11 atomic counters from `fc_alloc` and the test
+files, as wave 5 noted, and judge those by access location before
+changing any code.
+
+Do not tick the Phase 6 helgrind item as a clean helgrind run.
+There is still no completed helgrind run with lock tracking on
+either binary, on this host, by any route. The musl static
+completion in wave 9 does not change that, for the wave 6 reason.
+Helgrind saw no locks, printed 535,517 errors, and stopped
+printing reports after 1,000 contexts. A tool in that state cannot
+clear the code, and it cannot be called clean.
+
+The race evidence stands on the two completed clean runs by other
+tools. ThreadSanitizer in wave 2 and DRD in wave 7 both ran the
+full binaries with zero errors. If integration closes the item on
+that evidence, the honest wording is that helgrind itself is
+broken on this host and glibc combination, proven by a 29 line
+mini reproducer across valgrind 3.18.1 through 3.28.1, and that
+TSan plus DRD stand in for it. Ticking it as a helgrind clean run
+would misstate what was run.

@@ -116,6 +116,7 @@ static int fc_pool_grow(fc_pool_t *pool)
            blocks start out free, hence the zeroed bitmap. */
         chunk->in_use_bitmap =
             (uint64_t *)((uint8_t *)chunk + fc_pool_header_bytes());
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(chunk->in_use_bitmap, 0, bitmap_bytes);
         {
             uintptr_t raw_addr = (uintptr_t)chunk + prefix;

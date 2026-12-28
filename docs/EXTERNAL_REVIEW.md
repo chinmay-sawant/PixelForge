@@ -326,11 +326,13 @@ failing the build. A reviewer should say whether they expanded the
 scope past core, memory and thread, and report counts for the scope
 they ran. Section 3 records a `src/core` spot check only.
 
-`cppcheck` with the suppression file at the repo root. The file is
-prepared by a parallel wave 7 agent. It was still absent when this
-package was written, after polling during the self-check in section 3.
-Treat the run below as pending until `cppcheck_suppressions.txt`
-exists in the clone.
+`cppcheck` with the suppression file at the repo root. The file was
+absent when this package was first written in wave 7. It has since
+landed. `cppcheck_suppressions.txt` now sits at the repo root with 84
+entries, and `docs/STATIC_ANALYSIS.md` section 2 records how it was
+generated and section 4 gives the exact sweep command used here. The
+wave 9 presence check is in section 6.2. A reviewer still needs a
+`cppcheck` binary on the review host to run the command below.
 
 ```sh
 cppcheck --enable=warning,style,performance,portability --std=c17 \
@@ -493,7 +495,7 @@ it does not satisfy the zero-warning Phase 11 item by itself.
 
 | Kit step | Why not |
 | --- | --- |
-| `cppcheck` | Not installed on this host, and `cppcheck_suppressions.txt` was absent at the root after polling through this session. The kit command in section 2.5 waits on the suppression file from the parallel agent. |
+| `cppcheck` | Not installed on this host, and `cppcheck_suppressions.txt` was absent at the root after polling through this session. The kit command in section 2.5 waited on the suppression file from the parallel agent. Wave 9 update. The file now exists at the repo root. See section 6.2. |
 | valgrind and helgrind | Valgrind is not installed on this host. `docs/HELGRIND.md` records the broken dynamic pairing and the blind static route on this machine. |
 | Full ctest suite | Integration ran it for this wave. Section 3.1 ran the subset only. |
 | Sanitizer suite | Targeted runs only, per the wave rules. Section 2.2 gives the full script for the reviewer. |
@@ -537,13 +539,13 @@ keeps each source its own numbers.
 | R4 | AVI neighbour timestamp wraps found by reading in `SECURITY_REVIEW` (duration sums, `units_to_us` u64 addition, `bytes_to_us` remainder multiply), plus the `avih_micro` product cast in `OVERFLOW_AUDIT`. Wrong timestamps, one signed overflow shape. | Fixed | `OVERFLOW_AUDIT` rewrote `units_to_us` (`src/video/fc_avi.c:147`), routed `bytes_to_us` through `add_sat_u64` (`:117`, sum at `:191`), saturated both duration sums (`:815`, `:820`) and the `avih_micro` product (`:589`) through `mul_sat_u64`. Three regression cases in `test_avi_timestamp_saturation`, `tests/test_avi_mjpeg.c`. |
 | R5 | MKV Info duration double-to-int64 cast. The test `us <= (double)INT64_MAX` passes `us == 2^63`, because that double is exact, and the cast overflows. `OVERFLOW_AUDIT`, wave 5 fix. | Fixed | Strict `us < 9223372036854775808.0` test, `src/video/fc_mkv.c:1158`. PoC probed `INT64_MIN` before and the unset sentinel after. Regression test `test_duration_double_edge` in `tests/test_mkv.c`. |
 | R6 | H.264 coded plane and grid sizes use plain multiplies. On 32-bit `size_t` the count wraps before `calloc` sees it, which gives an undersized plane that later writes index with coded strides. `SECURITY_REVIEW` by reading, `OVERFLOW_AUDIT` H1. | Fixed for memory safety | Plane and grid counts go through `fc_checked_mul_size` before allocation, `src/video/fc_h264.c:4233` to `:4240` in `OVERFLOW_AUDIT` numbering, `:4568` to `:4576` in `SECURITY_REVIEW2`. Overflow returns `FC_ERR_OVERFLOW` before any allocation. |
-| R7 | H.264 coded size unbounded against cropped size. A stream can claim close to 262144 by 262144 coded pixels and crop to a tiny picture, so decode requests about 2^36 bytes through `calloc` and then `memset` forces the pages in. `SECURITY_REVIEW2` H1 caveat, medium for a service, low for a local CLI. | Open | The checked multiply computes the byte count and nothing compares it against a cap. Fix direction in both sources is to cap the coded pixel product before allocating. `OVERFLOW_AUDIT` wave 6 closes H1 on the wrap and does not record a coded-size cap. |
-| R8 | H.264 crop offsets wrap in uint32 and the wrapped sum defeats the crop check, which turns a wrong picture into an out-of-bounds read shape. `OVERFLOW_AUDIT` H2, strengthening the `SECURITY_REVIEW` reading note. | Partially fixed | Crop sums now accumulate in uint64 and the check rejects sums at or past the coded size (`SECURITY_REVIEW2`, `OVERFLOW_AUDIT` wave 6). What remains is the `cl * 2u` store itself. An operand at or past 2^31 wraps to a small crop and yields a wrong picture, not an out-of-bounds read. Cosmetic residual. Clean fix named in the sources is to reject operands above half the coded dimension or widen the multiply to 64 bits. |
+| R7 | H.264 coded size unbounded against cropped size. A stream can claim close to 262144 by 262144 coded pixels and crop to a tiny picture, so decode requests about 2^36 bytes through `calloc` and then `memset` forces the pages in. `SECURITY_REVIEW2` H1 caveat, medium for a service, low for a local CLI. | Fixed | The checked multiply computes the byte count and nothing compared it against a cap in the wave 6 sources. Fix direction in both sources was to cap the coded pixel product before allocating. Wave 9 update. `src/video/fc_h264.c:4599` now rejects coded pixels past four times the cropped size plus 4,194,304 slack. The recovery note in `docs/SECURITY_REVIEW2.md` records finding 2 closed by that coded versus cropped cap. |
+| R8 | H.264 crop offsets wrap in uint32 and the wrapped sum defeats the crop check, which turns a wrong picture into an out-of-bounds read shape. `OVERFLOW_AUDIT` H2, strengthening the `SECURITY_REVIEW` reading note. | Partially fixed | Crop sums now accumulate in uint64 and the check rejects sums at or past the coded size (`SECURITY_REVIEW2`, `OVERFLOW_AUDIT` wave 6). What remains is the `cl * 2u` store itself. An operand at or past 2^31 wraps to a small crop and yields a wrong picture, not an out-of-bounds read. Cosmetic residual. Clean fix named in the sources is to reject operands above half the coded dimension or widen the multiply to 64 bits. Wave 9 update. The P-decoder leg is bounded now. Wave 8 finding 2 bounds crop operands by `mb_width*8` and `mb_height_map*8` before scaling at `src/video/fc_h264_p.c:747`, sums them in uint64 at `:763`, and runs `fc_image_validate_dimensions` at `:774`. Status VERIFIED for the signed overflow leg in `docs/SECURITY_FIX_TODO.md`. The main decoder store at `src/video/fc_h264.c:919` is still `cl * 2u`, so the cosmetic residual there is unchanged. |
 | R9 | H.264 4x4 inverse transform overflow. Clamped dequant values near 2e9 sum past `INT32_MAX` in int32 in the horizontal pass. Signed overflow, visible under UBSan. `OVERFLOW_AUDIT` H3. | Fixed | Working array and intermediates widened to int64, `fc_h264_idct_add4` at `src/video/fc_h264.c:1673` in `SECURITY_REVIEW2` numbering. DC Hadamard paths stay int32 on inputs bounded at 16384, which the audit argues cannot overflow. |
 | R10 | Plain doubling growth without `fc_checked_mul_size`. Sites in `SECURITY_REVIEW`: MP3 scan table, H.264 NAL list, H.264 slice list, transcode frame array. `OVERFLOW_AUDIT` H4 covers the H.264 pair. | Fixed, except transcode which is safe by argument | MP3 scan growth uses checked multiplies with a 4,000,000 frame ceiling, `src/audio/fc_mp3.c:515`, `:938`, `:943` to `:969`, and the reservoir append uses checked add and doubling at `:2013` (verified in `OVERFLOW_AUDIT`, fixed in tree during that audit). H.264 NAL and slice lists use checked doubling (`SECURITY_REVIEW2` H4, `OVERFLOW_AUDIT` wave 6). Transcode frame array capacity is clamped to the 100,000 frame ceiling, so `OVERFLOW_AUDIT` marks it safe by argument. |
 | R11 | H.264 deblocking step argument swapped between vertical and horizontal edges, plus a missing `<stdlib.h>` include for `abs`. The `fc_h264` test aborted under ASan against that snapshot. `SECURITY_REVIEW2` verdict and finding 1. | Fixed during the review | The owner fixed the swap and the include before the review finished, and the rebuilt test passes. `SECURITY_REVIEW2` records both states because the fix landed mid-review. |
-| R12 | Go binding double close. Copying an `Image` or `AudioBuffer` value copies the C pointer, so two copies can each call `Close` on the same allocation. `SECURITY_REVIEW2` verdict. | Open | No fix is recorded in the four source documents. `plans/phase-11-security-reliability.md` repeats it as a finding of the second review. Section 1.3 asks the external reviewer to rule on whether the binding or the caller owns it. |
-| R13 | PNG inflate runs to the global 512 MiB cap before the exact raster size check rejects the file. A small IHDR with a large IDAT allocates hundreds of megabytes that get thrown away. `SECURITY_REVIEW` reading issue and recommendation 4. | Open | Bounded by the 512 MiB global cap in `src/codec/fc_deflate.c:10`, with the exact check after inflation at `src/codec/fc_png.c:311`. No per-image expected-size cap before inflate is recorded in these sources. `OVERFLOW_AUDIT` verifies the expected size arithmetic and the exact match. It does not record a pre-inflate cap. |
+| R12 | Go binding double close. Copying an `Image` or `AudioBuffer` value copies the C pointer, so two copies can each call `Close` on the same allocation. `SECURITY_REVIEW2` verdict. | Open | No fix is recorded in the four source documents. `plans/phase-11-security-reliability.md` repeats it as a finding of the second review. Section 1.3 asks the external reviewer to rule on whether the binding or the caller owns it. Wave 9 update. The recovery note in `docs/SECURITY_REVIEW2.md` lists this as finding 3 and says it remains a documented misuse only hazard. No fix is recorded in wave 8 either. |
+| R13 | PNG inflate runs to the global 512 MiB cap before the exact raster size check rejects the file. A small IHDR with a large IDAT allocates hundreds of megabytes that get thrown away. `SECURITY_REVIEW` reading issue and recommendation 4. | Fixed | Bounded by the 512 MiB global cap in `src/codec/fc_deflate.c:10`, with the exact check after inflation at `src/codec/fc_png.c:311` in the wave 6 sources. Wave 8 finding 4 adds a pre-inflate bound. `src/codec/fc_png.c:308` computes the expected raw size from the IHDR with checked maths and `:313` calls `fc_zlib_decompress_bounded` with that size. Entry point at `src/codec/fc_deflate.c:632`. PoC peak live bytes fell from 8,396,800 and 33,587,200 to 8,256 and 32,832. Status VERIFIED in `docs/SECURITY_FIX_TODO.md`, PoC verdict in `docs/SECURITY_POC_RESULTS.md` finding 4. |
 | R14 | Whole file readers have no size ceiling. Container, WAV, MP3, PNG, FLAC, BMP and PPM file helpers slurp the whole file before any parser ceiling engages. `SECURITY_REVIEW` by reading, low for a local CLI. | Open | `OVERFLOW_AUDIT` wave 6 verifies the 1 GiB cap on growable buffer growth in `src/memory/fc_buffer.c:49` to `:74`. Neither source records a max-bytes parameter on the file readers. Treat R14 as open until an owner confirms the readers route through the capped buffer. |
 | R15 | Transcode cap counts frames, not bytes. The 100,000 frame check runs after the extra frame decodes, and every decoded frame stays in memory until the AVI write. The count bounds work per frame count and does not bound memory. `SECURITY_REVIEW` by reading, and appendix claim 18. | Open | Count check at `src/video/fc_video_pipeline.c:296` in `SECURITY_REVIEW` numbering. `OVERFLOW_AUDIT` clears the frame array doubling by the capacity clamp (R10). No source records a byte bound or a check before decode for this path. |
 | R16 | Video stream dimensions in container info are not ceiling checked. MP4 takes 16-bit sample entry fields raw, MKV checks only that dimensions fit uint32, AVI takes strf and avih raw. No open path allocates from them. `SECURITY_REVIEW` by reading, low. | Open | Risk sits with callers who trust info fields and allocate or divide by them. `SECURITY_REVIEW` asks for one sentence in the `docs/SECURITY.md` handling rules. No fix recorded in these sources. |
@@ -554,13 +556,72 @@ keeps each source its own numbers.
 | R21 | FLAC encoder frame count cast. On a 32-bit `size_t` build, a hand-built buffer with frames between 2^32 and 2^36 truncates in the `(size_t)buf->frames` cast, the expected size wraps small, and a matching `data_size` passes validation before the MD5 pass reads past the data. `OVERFLOW_AUDIT` wave 6 fix. | Fixed | Guard rejects `frames > (size_t)-1` before the cast, `src/audio/fc_flac_encode.c:1306` to `:1308`. Regression case with `frames = 4294967296` in `test_errors`, `tests/test_flac_encode.c`. |
 | R22 | Vulkan driver-supplied count multiplied in plain `size_t` for queue family and physical device arrays. A hostile or broken driver controls the count in principle. Wraps on 32-bit past roughly a hundred million families. `OVERFLOW_AUDIT` wave 6 report-only item for G1. | Open | Reported only in the audit. The audit suggests a checked multiply. No fix recorded in these sources. GPU hardware paths are out of scope per section 1.3, so this row needs a code reading verdict, not a hardware run. |
 | R23 | Vulkan source validation checks dimensions are nonzero but does not run `fc_image_validate_dimensions`. A hand-built image with a dimension past `INT32_MAX` reaches narrowing casts in push structs, saved only because a pixel cap later in the shared body rejects the image first. `OVERFLOW_AUDIT` wave 6 report-only item for G1. | Open | Hardening item. The casts are implementation defined narrowing, not undefined behaviour, and nothing reaches dispatch through images built by `fc_image_create`. Validating in the source check would remove the reliance on ordering. |
-| R24 | `src/video/fc_h264_p.c` motion vector index math had no audit verdict. The file was absent when `OVERFLOW_AUDIT` wave 6 ran, so its authors wrote that it needs a short pass when it lands. | Open | The file is in the tree now, with header `include/framecore/fc_h264_p.h`. No source document in the register set reviews its index math. The external reviewer picks it up fresh. |
-| R25 | 32-bit residuals. H.264 and VP9 bit reader length tests multiply the buffer length by 8 in `size_t`, which wraps past a 512 MiB payload on 32-bit. `OVERFLOW_AUDIT` residual list item 2, beside H1. | Open for 32-bit builds | No guard recorded in these sources. The 64-bit builds the project ships are unaffected. A reviewer on a 32-bit target should either confirm a widened multiply or record it as a known 32-bit limit. |
+| R24 | `src/video/fc_h264_p.c` motion vector index math had no audit verdict. The file was absent when `OVERFLOW_AUDIT` wave 6 ran, so its authors wrote that it needs a short pass when it lands. | Partly addressed | The file is in the tree now, with header `include/framecore/fc_h264_p.h`. Wave 8 findings 1, 2, 12, and 22 fix the slice boundary, SPS crop, grid multiply, and bit depth legs in this file. Statuses in `docs/SECURITY_FIX_TODO.md` are VERIFIED for findings 1, 2, and 12 and FIXED for finding 22. No source document reviews the motion vector index math itself. The external reviewer picks that part up fresh. |
+| R25 | 32-bit residuals. H.264 and VP9 bit reader length tests multiply the buffer length by 8 in `size_t`, which wraps past a 512 MiB payload on 32-bit. `OVERFLOW_AUDIT` residual list item 2, beside H1. | Open for 32-bit builds | No guard recorded in these sources. The 64-bit builds the project ships are unaffected. A reviewer on a 32-bit target should either confirm a widened multiply or record it as a known 32-bit limit. Wave 9 update. `docs/BUILD32.md` records six 32-bit targets passing in wave 8 and names the bit reader `len * 8u` wrap past a 512 MiB payload as its one new residual. The h265 `i + 4` note there reads as superseded by the guard at `src/video/fc_h265.c:334` in wave 8 finding 22. |
 | R26 | Theoretical wraps the audit argues away. Pool chunk counters increment unchecked (`src/memory/fc_pool.c:67`, `:152`), walker loop headers test `pos + 8u <= end`, resize adds 7 to a row count from a uint32 height in a hand-built image, thread pool cancel generation wraps only after `SIZE_MAX` cancels. `OVERFLOW_AUDIT` residual list and wave 6 table. | Accepted risk | Each row names the guard or the absurd input size that stops it first. Allocation failure stops the pool before its counters wrap. Hand-built images are outside the image contract. The audit lists the uint64-to-`size_t` casts in MKV and MP4 as safe only while the range test before each cast stays in place. A reviewer should flag any edit that removes one of those tests. |
-| R27 | Fuzz instrumentation gap. The CMake fuzz build instruments the harness file only, so libFuzzer gets no coverage from library edges and UBSan never runs inside library code. Nightly 600 second runs are mostly blind until the library builds with the sanitizers. `FUZZ_CAMPAIGN` recommendation 1. | Open | Process item, not a code bug. `FUZZ_CAMPAIGN` proves the fully instrumented build method in its build section. Nothing in these sources records the CMake change landing. Section 2.3 carries the caveat so a reviewer does not mistake a CMake fuzz run for a coverage guided one. |
-| R28 | Fuzz corpus churn and coverage. CI copies the 37 checked-in seeds into a fresh directory each run and uploads the grown corpus only on failure, so every night restarts from the same seeds. Audio and video were still adding new units at the 90 second cutoff. `FUZZ_CAMPAIGN` recommendations 3 and 4. | Open | Process item. The campaign suggests merging a minimised grown corpus back periodically. The grown corpora from that campaign sit under `/tmp/fuzzcamp/` and were not merged by any source in this set. |
+| R27 | Fuzz instrumentation gap. The CMake fuzz build instruments the harness file only, so libFuzzer gets no coverage from library edges and UBSan never runs inside library code. Nightly 600 second runs are mostly blind until the library builds with the sanitizers. `FUZZ_CAMPAIGN` recommendation 1. | Open | Process item, not a code bug. `FUZZ_CAMPAIGN` proves the fully instrumented build method in its build section. Nothing in these sources records the CMake change landing. Section 2.3 carries the caveat so a reviewer does not mistake a CMake fuzz run for a coverage guided one. Wave 9 update. The wave 8 campaign in `docs/FUZZ_CAMPAIGN.md` used the manual full instrument build again, 60 seconds per target with no crash, leak, OOM, or timeout artifact, and states at its build section that the CMake caveat is unchanged and CI was not touched. This row stays open as a process item. |
+| R28 | Fuzz corpus churn and coverage. CI copies the 37 checked-in seeds into a fresh directory each run and uploads the grown corpus only on failure, so every night restarts from the same seeds. Audio and video were still adding new units at the 90 second cutoff. `FUZZ_CAMPAIGN` recommendations 3 and 4. | Partly closed | Process item. The campaign suggests merging a minimised grown corpus back periodically. The grown corpora from that campaign sat under `/tmp/fuzzcamp/` and were not merged by any source in the wave 7 set. Wave 9 update. The tree now holds 186 seed files in `fuzz/corpus`, the original 36 plus 150 grown hash named files, 50 each with `aud_`, `img_`, and `vid_` prefixes. That merge landed. The CI process did not change. `.github/workflows/fuzz.yml` still uploads the grown corpus only on failure, and the wave 8 section of `docs/FUZZ_CAMPAIGN.md` says grown corpus retained instead of discarded is still a recommendation, not a landed change. |
 | R29 | Fuzz campaign result itself. Three targets, 90 seconds each, fully instrumented library, `ASAN_OPTIONS=detect_leaks=1`, `UBSAN_OPTIONS=halt_on_error=1`. Decoders 2,056,433 runs, audio 11,128 runs, video 56,985 runs. No crash, leak, OOM, or timeout artifact. `FUZZ_CAMPAIGN`. | Closed, no finding | Clean result for that build, those seeds, and that duration. The document states plainly that it is not a proof the parsers are safe. Register it as evidence, not as a closure of parser risk. |
-| R30 | Documentation corrections from the `SECURITY_REVIEW` appendix. Five claims in `docs/SECURITY.md` were inaccurate: transcode cap read as a memory bound (claim 18, row R15), Matroska depth cap wording (claim 20, row R17), Matroska sample table growing in proportion to input (claim 22), H.264 frame decode had no implementation (claim 27), and no container fuzz target with two targets total (claim 32). | Code superseded, documentation open | The code moved after the review. The MKV sample cap landed (R1). An H.264 implementation landed and is the subject of R6 to R11. A video fuzz target exists, and the workflow runs three targets. The `docs/SECURITY.md` passages still read stale on the file as reviewed for this package. The MKV section still says the table grows roughly in proportion with no `len + 1024` style guard, the H.264 section still says frame extraction is not landed, and the fuzzing section still describes two targets. An owner should update those passages. No code row hides behind this one. |
+| R30 | Documentation corrections from the `SECURITY_REVIEW` appendix. Five claims in `docs/SECURITY.md` were inaccurate: transcode cap read as a memory bound (claim 18, row R15), Matroska depth cap wording (claim 20, row R17), Matroska sample table growing in proportion to input (claim 22), H.264 frame decode had no implementation (claim 27), and no container fuzz target with two targets total (claim 32). | Code superseded, documentation open | The code moved after the review. The MKV sample cap landed (R1). An H.264 implementation landed and is the subject of R6 to R11. A video fuzz target exists, and the workflow runs three targets. The `docs/SECURITY.md` passages still read stale on the file as reviewed for this package. The MKV section still says the table grows roughly in proportion with no `len + 1024` style guard, the H.264 section still says frame extraction is not landed, and the fuzzing section still describes two targets. An owner should update those passages. No code row hides behind this one. Wave 9 re-check. `docs/SECURITY.md:360` still says two libFuzzer targets live in `fuzz/`, so the documentation part of this row stays open. |
+
+Wave 8 rows. Source is `docs/SECURITY_FIX_TODO.md`, the wave 8 fix list
+for a teammate static review of 22 findings (1 Critical, 5 High, 8
+Medium, 8 Low), plus its integration section by agent 20. Final counts
+there are 17 VERIFIED and 5 FIXED, 0 OPEN. VERIFIED means integration
+reran the affected tests or PoCs. FIXED means the fix code is in the
+tree and the full suite passes, with no assert that pins the row. The
+PoC verdicts for findings 1 to 6 are in `docs/SECURITY_POC_RESULTS.md`.
+That document covers findings 1 to 6 only, so rows 7 to 22 rest on the
+dedicated tests named in the integration section or on code reading,
+as each row below states. At this wave 9 re-check, HEAD is commit
+`4ceb626` ("Wave 8: security fixes for 22 external-review findings"),
+and `git show` for that commit lists the fix files under `src/`,
+`tests/`, and `tools/`. The wave 8 fixes are in that commit, not
+pending in a dirty tree.
+
+| ID | Finding (severity, location) | Status | Evidence and where |
+| --- | --- | --- | --- |
+| W8-1 | P-frame slice boundary. `peeks[si+1].first_mb` unchecked against `mb_w*mb_h`, heap overflow in MB decode. Critical, `src/video/fc_h264_p.c`. | VERIFIED | Later peeks must strictly increase and stay below `total_mb64` at `src/video/fc_h264_p.c:4301`, first peek checked at `:4292`, `end_mb` uses validated peeks at `:4396`. PoC CONFIRMED-FIXED, `docs/SECURITY_POC_RESULTS.md` finding 1. |
+| W8-2 | P-frame SPS crop signed overflow plus OOB read in RGB conversion. High, `src/video/fc_h264_p.c` `p_parse_sps`. | VERIFIED | Crop operands bounded before scaling at `src/video/fc_h264_p.c:747`, sums in uint64 at `:763`, `fc_image_validate_dimensions` at `:774`. PoC confirms the signed overflow leg. The RGB OOB read leg is code verified only. See also R8. |
+| W8-3 | Uninitialized heap read and OOM suppression in `fc_image_resize` horizontal-first path. High, `src/filter/fc_resize.c`. | VERIFIED | Vertical pass runs only under `if (status == FC_OK)` at `src/filter/fc_resize.c:436`. PoC CONFIRMED-FIXED, finding 3 in `docs/SECURITY_POC_RESULTS.md`. |
+| W8-4 | PNG decompression bomb. Inflate up to 512 MiB before the expected-size reject. High, `src/codec/fc_png.c` and `src/codec/fc_deflate.c`. | VERIFIED | Bounded decompress at `src/codec/fc_png.c:313`, entry point at `src/codec/fc_deflate.c:632`. PoC CONFIRMED-FIXED, finding 4. Closes R13. |
+| W8-5 | JPEG pre-scan allocation of about 960 MiB from a tiny header. High, `src/codec/fc_jpeg.c`. | VERIFIED | 768 MiB ceiling at `src/codec/fc_jpeg.c:37`, checked peak sum at `:867`, reject past the ceiling at `:915`. PoC CONFIRMED-FIXED for the 960 MiB claim, finding 5. Residual. Component planes are still allocated full-frame before the entropy scan is validated, 195 MiB peak at legal maximum dimensions on the new tree. The code comment at `src/codec/fc_jpeg.c:921` states row band streaming is deferred. |
+| W8-6 | Windows DLL search-order hijacking from unqualified `LoadLibrary`. High, `src/gpu/fc_vulkan.c`, `fc_vulkan_compute.c`, `fc_d3d12.c`, `fc_d3d11va.c`. | VERIFIED | `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` at `src/gpu/fc_vulkan.c:58`, `src/gpu/fc_vulkan_compute.c:12729`, and `src/gpu/fc_d3d12.c:558` to `:561`. No bare `LoadLibrary` call remains under `src/gpu/`. `fc_d3d11va.c` has no `LoadLibrary` site, so that part is a scope correction. Evidence is source grep plus MinGW compiles, no runtime test on this host. PoC file finding 6. |
+| W8-7 | Thread-pool deadlock. `done_cond` signal instead of broadcast with multiple waiters. Medium, `src/thread/fc_tpool.c`. | VERIFIED | Broadcast on pending zero at `src/thread/fc_tpool.c:163`, in cancel at `:343`, and at stop at `:105`. No signal on `done_cond` remains. Dedicated concurrent waiters test in `tests/test_thread_pool_pipeline.c` passed in the wave 8 reruns. No PoC verdict, the PoC document covers findings 1 to 6 only. |
+| W8-8 | Use after free on bounded pool destroy against blocked submitters. Medium, `src/thread/fc_tpool.c`. | VERIFIED | Blocked submitter and waiter counts at `src/thread/fc_tpool.c:259`, `:265`, and `:359`. Destroy waits while either count is above 0 at `:394`. Dedicated destroy test in `tests/test_thread_pool_pipeline.c` passed. No PoC verdict. |
+| W8-9 | MP3 bit-reservoir unbounded growth. Medium, `src/audio/fc_mp3.c`. | FIXED | `fc_mp3_reservoir_compact` keeps the last 511 bytes at `src/audio/fc_mp3.c:2070`, called between frames at `:2312` and `:2344`. Append rejects past the 64 KiB live ceiling at `:2018` and `:2034`. No assert pins the bound. The 100x concat test checks decode correctness only. |
+| W8-10 | NULL deref in `fc_mp3_probe`. `fill_id3v1` runs before the NULL check. Medium, `src/audio/fc_mp3.c`. | VERIFIED | NULL check at `src/audio/fc_mp3.c:2215` now sits before `fc_mp3_fill_id3v1` at `:2219`. NULL probe test in `tests/test_mp3.c` passed. No PoC verdict. |
+| W8-11 | PPM allocates the full image before validating raster length. Medium, `src/codec/fc_ppm.c`. | VERIFIED | Binary raster length checked at `src/codec/fc_ppm.c:218` before `fc_image_create` at `:227`. ASCII path rejects at `:221`. Prealloc peak test in `tests/test_ppm_bmp.c` passed. No PoC verdict. |
+| W8-12 | P-decoder SPS poisoning with no dimension validation, plus unchecked grid multiplies. Medium, `src/video/fc_h264_p.c`. | VERIFIED | `fc_image_validate_dimensions` at `src/video/fc_h264_p.c:774` and `:4287`. Grid counts use `fc_checked_mul_size` at `:4311`. Poisoned SPS test in `tests/test_h264_p.c` passed. No PoC verdict. See also R24. |
+| W8-13 | Unsynchronized logger globals for level and `FILE*`. Medium, `src/core/fc_log.c`. | VERIFIED | Both globals are `_Atomic` at `src/core/fc_log.c:27` and `:28`, relaxed stores and loads at `:52`, `:62`, `:74`, and `:83`. Concurrent log stress test in `tests/test_error_log.c` passed, including the TSan run under `setarch x86_64 -R` with no race report. No PoC verdict. The wave 8 integration note that `src/core/` was untracked is closed at HEAD, since commit `4ceb626` includes `src/core/fc_log.c`. |
+| W8-14 | Missing compiler and linker hardening flags. Medium, `CMakeLists.txt`. | FIXED | Stack protector and stack clash probes at `CMakeLists.txt:119`, pie, relro, now, and noexecstack probes at `:129` to `:132`, applied through `fc_apply_hardening` at `:171` and `:193`. Integration confirmed the flags in the plain build tree. No assert pins the row. |
+| W8-15 | `image_valid` size multiplication unchecked on 32-bit. Low, `src/filter/fc_filter.c:44`. | VERIFIED | Stride from `fc_image_stride_for_width` at `src/filter/fc_filter.c:45`, checked multiply and add at `:52`. Overflow test in `tests/test_filter_color.c` passed. No PoC verdict. |
+| W8-16 | Encoder row-padding leak in PNG, plus missing `data_size` row validation in BMP, PPM, and JPEG. Low, `src/codec/fc_png.c`, `fc_bmp.c`, `fc_ppm.c`, `fc_jpeg.c`. | VERIFIED | Packed row bytes per row at `src/codec/fc_png.c:645`. Row checks at `src/codec/fc_png.c:567` and `:633`, `src/codec/fc_bmp.c:280`, `src/codec/fc_ppm.c:322`, and `src/codec/fc_jpeg.c:1423`. Encoder `data_size` tests in `tests/test_ppm_bmp.c`, `tests/test_png_deflate.c`, and `tests/test_jpeg.c` passed. Residual. The BMP and PPM check skips when height is 0. Both encoders validate dimensions later, so integration reads it as harmless. No PoC verdict. |
+| W8-17 | CLI TOCTOU double-open, plus `parse_u32` accepts negatives. Low, `tools/fcimg.c`. | FIXED | Decode from the already-read buffer at `tools/fcimg.c:220`, memory variants for audio at `:348`, `parse_u32` rejects a non-digit first character at `:705`. Integration ran the negative argument leg live against the plain build `fcimg`, usage exit 2. The TOCTOU leg rests on code reading. |
+| W8-18 | `fc_pool` alignment below `alignof(void*)`, plus double-release cycles the free-list. Low, `src/memory/fc_pool.c`. | VERIFIED | Effective alignment raised at `src/memory/fc_pool.c:169`. Bitmap test in release at `:260` ignores a block that is not in use. Tests in `tests/test_memory.c` passed. No PoC verdict. |
+| W8-19 | Leak on OOM in `fc_container_wrap` when `data_owned` is set. Low, `src/video/fc_video.c`. | VERIFIED | Calloc failure path frees owned data at `src/video/fc_video.c:287`, parse failure path at `:300`. Owned-buffer leak balance test in `tests/test_video_core.c` passed. The calloc leg is code verified only, per integration. No PoC verdict. |
+| W8-20 | Remux deletes a pre-existing output file on unsupported input. Low, `src/video/fc_mkv_write.c`. | VERIFIED | `output_opened` flag at `src/video/fc_mkv_write.c:365`, set after successful `fopen` at `:657`, remove only when set at `:673`. Pre-existing output preservation test in `tests/test_mkv_write.c` passed. No PoC verdict. |
+| W8-21 | `open("/dev/dri/renderD128")` without `O_CLOEXEC`. Low, `src/gpu/fc_platform_backends.c` and `fc_vaapi.c`. | FIXED | `O_CLOEXEC` at `src/gpu/fc_platform_backends.c:99` and `src/gpu/fc_vaapi.c:2275`. No `renderD128` open without the flag remains under `src/gpu/`. Code and grep evidence only. |
+| W8-22 | Minor wraparounds. h265 `i+4`, h264 bit depth signed overflow, `2u*num_units` wrap, avi truncation past 4 GiB, and `getenv("PDBG")` debug prints. Low, `src/video/fc_h265.c`, `fc_h264.c`, `fc_avi.c`. | FIXED | `i` above 12 rejected before `i+4` at `src/video/fc_h265.c:334`, subtraction form scans at `:674` and `:683`. Depth above 56 rejected at `src/video/fc_h264.c:734` and `:743`, `2*num_units` in uint64 at `:1054`. Sizes past `UINT32_MAX` fail at `src/video/fc_avi.c:1112` and following. No `PDBG` or `getenv` hit under `src/video/`, `src/core/`, `tools/`, or `include/`. The h265 and h264 legs have tests that passed. The AVI writer and `PDBG` legs rest on code reading and grep. |
+
+Recovered `SECURITY_REVIEW2` rows. The reconstructed ranked table in
+that file lists nine findings. Rows 1 to 3 are already in the register
+as R11, R7, and R12. The rest had no register row in the wave 7
+package, because the table was truncated then. They are listed here so
+the register covers the recovered table. Statuses for findings 7 and 9
+come from the recovery note in `docs/SECURITY_REVIEW2.md`, which says
+both were fixed by the wave 7 bindings hardening pass. No wave 8 row
+covers findings 4 to 6 or 8, so they stay open at the severities the
+reconstructed table states.
+
+| ID | Finding (reconstructed table, severity, reachable by) | Status | Evidence and where |
+| --- | --- | --- | --- |
+| S2-4 | Go concurrent `Close` race, documented in the wrapper. Low, programmer misuse. | Open | Reconstructed row 4 in `docs/SECURITY_REVIEW2.md`. Related to R12, but a race on one value rather than a copy double close. |
+| S2-5 | Go `C.int(buf.len)` truncation for buffers over 2 GiB. Low, programmer misuse or huge inputs. | Open | Reconstructed row 5 in `docs/SECURITY_REVIEW2.md`. |
+| S2-6 | Python wrapper exposes the raw `_ptr` constructor and searches the current directory when loading the library. Low, local misuse or library planting. | Open | Reconstructed row 6 in `docs/SECURITY_REVIEW2.md`. |
+| S2-7 | Rust `build.rs` treated all of `$CC` as the program name. It failed closed on `CC="cc -O0"`, with no shell injection. Low, build environment only. | Fixed in wave 7 | Recovery note in `docs/SECURITY_REVIEW2.md`. |
+| S2-8 | Vulkan host-code edges. Source validation, driver-supplied queue and device counts multiplied in plain `size_t`, and context-destroy ordering. Low, hostile or broken driver stack. | Open | Reconstructed row 8 in `docs/SECURITY_REVIEW2.md`. Overlaps R22 and R23, which stay open. Wave 8 finding 6 fixed the DLL loading leg in the same files, not these counts or the ordering. |
+| S2-9 | All three bindings omitted `FC_ERR_CANCELED` (-11). Cosmetic, reachable by none. | Fixed in wave 7 | Recovery note in `docs/SECURITY_REVIEW2.md`. |
 
 One summary row covers the rest of the overflow audit. Every other
 site in the wave 5 table (52 sites read in depth) and the wave 6 table
@@ -577,24 +638,29 @@ by argument verdict can find the guard named in the audit table row.
 
 ### Completeness of this register
 
-Complete for the body text of all four sources, with one hole and two
-caveats.
+Complete for the body text of all four sources, with one narrowed hole
+and two caveats. Wave 9 adds a fifth source, `docs/SECURITY_FIX_TODO.md`
+with its wave 8 integration section, and the recovered rows in
+`docs/SECURITY_REVIEW2.md`. Those rows follow the register table.
 
-The hole is `docs/SECURITY_REVIEW2.md`. The file on disk ends inside
-its ranked findings table, at row 1, mid-word, followed by a literal
-truncation marker. The version in git history has the same 178 lines
-because the truncation was committed. Rows R11 and R12 and every H
-row above come from the review verdict and body text before the table,
-which survived. Anything that appeared only in table rows 2 and later
-is gone from the repo. The review title promises CABAC, bindings and
-Vulkan coverage, and the phase 11 status note says the second review
-covered bindings, CABAC and the Vulkan path. Detailed findings on
-those three areas, if the table held them, are not recoverable from
-this source. Before the external review starts, the owner who holds
-the original text should restore the table or confirm in writing that
-the body text carries every finding. Until then, treat CABAC and the
-binding detail beyond R12 as fresh scope for the external reviewer,
-not as covered by an earlier pass.
+The hole was `docs/SECURITY_REVIEW2.md`. The file as the wave 7 package
+read it ended inside its ranked findings table, at row 1, mid-word,
+followed by a literal truncation marker. A recovery note appended by
+the parent session after wave 6 now sits at the end of that file. It
+reconstructs the findings table rows 1 to 9 from the reviewing agent's
+final report, quoted in substance, and records that the deblocking
+overflow was fixed in-tree during the review, finding 2 was later
+closed by a coded versus cropped pixel cap, and findings 7 and 9 were
+fixed by the wave 7 bindings pass. Finding 3, the Go double close in
+row R12, remains a documented misuse only hazard. The original
+per-finding detail beyond that agent report is not recoverable from
+the repository. One line under the reconstructed table states that the
+CABAC engine and the MKV write pts merge were reviewed and came out
+clean. Detailed findings on CABAC, bindings, and Vulkan, if the
+original table held them, are still not in this source beyond the
+one-line rows. Treat CABAC and the binding detail beyond R12 as fresh
+scope for the external reviewer, not as covered by an earlier pass. The
+recovered rows are listed after the wave 8 rows below.
 
 Caveat one. Status Open means no fix appears in these four documents.
 A fix could exist in the tree from a later wave with no document
@@ -664,11 +730,258 @@ agent, a second internal review, or adoption of the register in
 section 4 as closed does not tick the item.
 
 Readiness notes for whoever hands this package out. Three known defects
-in the package itself should be fixed before the handoff, and none of
-them substitutes for the external report. Restore the truncated
-ranked findings table in `docs/SECURITY_REVIEW2.md` or record that the
-body carries every finding (section 4). Land
-`cppcheck_suppressions.txt` at the repo root so section 2.5 runs as
-written. Fix the stale `docs/SECURITY.md` passages listed in row R30,
-so the reviewer audits the code against current statements instead of
-chasing doc drift.
+in the package itself were listed here in wave 7, and none of them
+substitutes for the external report. Wave 9 update on each. The
+truncated ranked findings table in `docs/SECURITY_REVIEW2.md` has been
+reconstructed from the reviewing agent's final report in a recovery
+note appended to that file. The original per-finding detail beyond
+that report is not recoverable, so section 4 still treats CABAC and
+binding detail beyond row R12 as fresh scope. `cppcheck_suppressions.txt`
+has landed at the repo root, so section 2.5 runs as written on a host
+with a `cppcheck` binary. The stale `docs/SECURITY.md` passages listed
+in row R30 are still open. `docs/SECURITY.md:360` still says two
+libFuzzer targets live in `fuzz/`. Fix them so the reviewer audits the
+code against current statements instead of chasing doc drift. Section 6
+is the wave 9 readiness re-check and supersedes the wave 7 status
+statements in sections 2.5, 3.4, and 5 where they differ.
+
+## 6. Wave 9 readiness re-check
+
+This section was added after wave 8. It reruns the cheap parts of the
+kit from section 2, updates the register in section 4 with the wave 8
+findings, and states what is still missing. It follows the rule in
+section 3. This is an internal self-check against HEAD commit
+`4ceb626`. It is not external evidence.
+
+Method. The re-check ran on 2026-12-28 under
+`flock /tmp/framecore-wave4.lock`, targeted, with no benchmarks. The
+ctest runs used the existing plain Debug build at `/tmp/fc-w8-final`,
+which holds `libframecore.a` and 51 registered tests. No new library
+build was made for the test and fuzz steps. The tidy step configured a
+fresh directory at `/tmp/fc-w9-ext/tidy-build` with Clang and
+`CMAKE_EXPORT_COMPILE_COMMANDS=ON` to generate `compile_commands.json`
+only. No targets were built in that directory. Standalone fuzz
+harnesses were compiled in `/tmp/fc-w9-ext` against the existing
+library.
+
+One correction to the wave 9 tasking belongs here, because a reviewer
+will check it. The tasking for this re-check described the wave 8
+fixes as uncommitted in the working tree at HEAD `4ceb626`, with a
+commit pending. That does not match the tree. `git log` shows HEAD as
+`4ceb626` "Wave 8: security fixes for 22 external-review findings", and
+`git show --stat HEAD` lists the fix files under `src/`, `tests/`, and
+`tools/` in that commit. The register rows W8-1 to W8-22 below cite
+that commit. Nothing in wave 9 was committed by this re-check.
+
+### 6.1 What changed since the wave 7 package
+
+Three of the defects named at the end of section 5 have moved.
+
+First, `docs/SECURITY_REVIEW2.md` gained a recovery note. Its ranked
+findings table rows 1 to 9 were reconstructed from the reviewing
+agent's final report. The register gained rows S2-4 to S2-9 for the
+recovered findings that had no row before, and rows R7, R8, and R12
+were updated from the recovery note. The original detail beyond the
+agent report is still not in the repo.
+
+Second, `cppcheck_suppressions.txt` landed at the repo root, and
+`docs/STATIC_ANALYSIS.md` records the full static analysis sweeps.
+Section 2.5 was updated to match. The kit command there no longer
+waits on a missing file.
+
+Third, wave 8 fixed 22 findings from a teammate static review. The
+register gained rows W8-1 to W8-22 with the final statuses from
+`docs/SECURITY_FIX_TODO.md`, 17 VERIFIED and 5 FIXED. Eight older
+register rows had their status or evidence updated where wave 8 or the
+recovery note changed them. Those rows are R7, R8, R12, R13, R24, R25,
+R27, and R28. Row R30 gained a note that the stale fuzzing passage in
+`docs/SECURITY.md` is still there. The completeness note under the
+register was rewritten for the recovery note. One stale statement
+remains open by design. `docs/SECURITY.md:360` still says two
+libFuzzer targets live in `fuzz/`, where three exist.
+
+### 6.2 Kit self-check results, wave 9
+
+#### ctest subset
+
+```sh
+flock /tmp/framecore-wave4.lock -c \
+  'ctest --test-dir /tmp/fc-w8-final -R "video|audio|image|gpu" --output-on-failure'
+```
+
+Result. 11 of 11 tests passed, 0 failed, total test time 1.34 s. The
+test names match the subset in section 3.1. The `fc_gpu_*` passes are
+fallback and stub paths on this host. They are not GPU hardware
+evidence, per section 1.3. The full 51 test suite did not rerun in
+this re-check. The wave 8 integration run recorded 51 of 51 in the
+plain build, 16 of 16 plus 3 of 3 targeted in ASan plus UBSan, 3 of 3
+in TSan under `setarch x86_64 -R`, and 2 of 2 in the GPU-ON build. See
+the integration section of `docs/SECURITY_FIX_TODO.md`.
+
+#### Fuzz standalone seed replay
+
+The corpus grew since section 3.2. `fuzz/corpus` now holds 186 seed
+files plus `README.md`. The 36 original named seeds are still there.
+Wave 7 and wave 8 campaigns merged back 150 grown hash named files,
+50 with an `aud_` prefix, 50 with `img_`, and 50 with `vid_`.
+
+Built three standalone harnesses in `/tmp/fc-w9-ext` against
+`/tmp/fc-w8-final/libframecore.a`:
+
+```sh
+gcc -DFC_FUZZ_STANDALONE -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -g -Iinclude fuzz/fuzz_decoders.c \
+  /tmp/fc-w8-final/libframecore.a -lm -pthread \
+  -o /tmp/fc-w9-ext/fuzz_decoders_sa
+gcc -DFC_FUZZ_STANDALONE -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -g -Iinclude fuzz/fuzz_audio.c \
+  /tmp/fc-w8-final/libframecore.a -lm -pthread \
+  -o /tmp/fc-w9-ext/fuzz_audio_sa
+gcc -DFC_FUZZ_STANDALONE -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -g -Iinclude fuzz/fuzz_video.c \
+  /tmp/fc-w8-final/libframecore.a -lm -pthread \
+  -o /tmp/fc-w9-ext/fuzz_video_sa
+```
+
+Ran every seed file through every harness, under
+`ASAN_OPTIONS=detect_leaks=1` and
+`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`, with a 20 second
+timeout per run. The `README.md` file in the corpus directory was
+skipped. Result. 186 seeds per harness, 558 runs in total, 558 exit 0,
+0 failures. The all through all shape covers the format mapping in
+section 2.4. Each of the 36 original seeds ran through the harness
+that owns its format, along with the other two.
+
+One limit must stay attached to this result. The library in
+`/tmp/fc-w8-final` is a plain build. The sanitizer flags instrument
+the harness translation unit only, not the library objects. This
+replay proves the standalone kit mechanics and that all 186 seeds exit
+clean through all three mains. It is not a sanitizer run inside
+library code. The sanitizer fuzz evidence the project holds is the
+manual full instrument campaign method in `docs/FUZZ_CAMPAIGN.md`,
+most recently the wave 8 runs at 60 seconds per target with no crash,
+leak, OOM, or timeout artifact. No libFuzzer timed run happened in
+this re-check.
+
+#### clang-tidy spot check on src/core
+
+```sh
+flock /tmp/framecore-wave4.lock -c \
+  'cmake -S . -B /tmp/fc-w9-ext/tidy-build -DCMAKE_BUILD_TYPE=Debug \
+     -DCMAKE_C_COMPILER=clang -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+   && clang-tidy -p /tmp/fc-w9-ext/tidy-build src/core/*.c'
+```
+
+Result. Exit 0. Zero `warning:` lines in user code for the two files
+in `src/core` (`fc_error.c` and `fc_log.c`). The tidy log records 273
+warnings generated for the first file and 759 for the second, then
+states 760 warnings suppressed, 759 in non-user code and 1 by a NOLINT
+comment. The count went up from the wave 7 spot check in section 3.3,
+745 generated and 746 suppressed for the second file. `fc_log.c`
+grew in wave 8 with the atomic logger globals in finding W8-13. The
+user code count for this scope stays 0. This run covers `src/core`
+only. It does not cover memory, thread, or any other directory.
+
+#### cppcheck presence check
+
+`cppcheck_suppressions.txt` exists at the repo root. It holds 165
+lines. 84 of those lines are suppression entries, 79 `unusedFunction`
+entries for public API functions and 5 glob entries for GCC SIMD
+headers, as `docs/STATIC_ANALYSIS.md` section 2 records. The rest is
+the header comment that describes the format. The recorded final
+sweep in that document found no true positive in project code at
+error, warning, portability, or performance severity, before or after
+suppressions. It left 167 style findings and 118 information findings,
+each classed in section 3 of that document.
+
+No `cppcheck` run happened in this re-check. There is no `cppcheck`
+binary on the PATH of this host, and the extracted copy under
+`/tmp/cppcheck-root` that the wave 7 sweep used is gone. A reviewer
+needs to install `cppcheck` or use the method in section 4 of
+`docs/STATIC_ANALYSIS.md`. Section 2.5 gives the command to run once a
+binary exists.
+
+### 6.3 Package completeness checklist
+
+Every path named in this section was checked with `ls` during the
+wave 9 re-check. All of them exist except the external report, which
+is supposed to be absent until a reviewer writes it.
+
+| Package part | Where | Present |
+| --- | --- | --- |
+| Reviewer brief and scope | section 1.1 of this file | Yes |
+| Threat model | section 1.2 of this file | Yes |
+| Out of scope and rules of engagement | sections 1.3 and 1.4 of this file | Yes |
+| Disclosure channel | section 1.4 here, plus `docs/SECURITY.md` private advisory route | Yes. No report email and no bounty. That gap is stated in both places. |
+| Build and test kit | section 2.1 here | Yes |
+| Sanitizer kit | section 2.2 here, `scripts/run_sanitizers.sh` | Yes, script present |
+| Fuzz kit, timed runs | section 2.3 here, caveat in `docs/FUZZ_CAMPAIGN.md` | Yes |
+| Fuzz kit, standalone replay | section 2.4 here, sources in `fuzz/fuzz_decoders.c`, `fuzz/fuzz_audio.c`, `fuzz/fuzz_video.c` | Yes |
+| Seed corpus | `fuzz/corpus/`, 186 seeds, `fuzz/corpus/README.md` | Yes |
+| Static analysis kit | section 2.5 here, `cppcheck_suppressions.txt`, `.clang-tidy`, record in `docs/STATIC_ANALYSIS.md` | Yes. The record file landed after wave 7. |
+| Valgrind and helgrind kit | section 2.6 here, `docs/HELGRIND.md` | Yes, with the broken host pairing stated |
+| Dependency scan kit | section 2.7 here, `.github/workflows/deps.yml`, `docs/DEPENDENCIES.md` | Yes |
+| Prior-findings register | section 4 of this file, updated in wave 9 | Yes. 30 rows R1 to R30, 22 wave 8 rows W8-1 to W8-22, and 6 recovered rows S2-4 to S2-9. |
+| Internal review sources | `docs/SECURITY_REVIEW.md`, `docs/SECURITY_REVIEW2.md` with recovery note, `docs/OVERFLOW_AUDIT.md`, `docs/FUZZ_CAMPAIGN.md`, `docs/SECURITY_FIX_TODO.md`, `docs/SECURITY_POC_RESULTS.md` | Yes, all present |
+| Acceptance criteria | section 5 of this file | Yes |
+| Wave 9 self-check record | section 6.2 of this file | Yes, internal only |
+| External report | `docs/EXTERNAL_REVIEW_REPORT.md` | No. Absent, as expected. This is the artifact that ticks the item. |
+
+### 6.4 Remaining external steps
+
+The package is ready to hand out. These steps are the work that
+remains, in order.
+
+1. Assign an external reviewer. The reviewer must be outside this
+   project and must not have written the code under review here. Give
+   the reviewer a clone at a recorded commit, this package for the
+   brief in section 1, the kit in section 2, and the register in
+   section 4, plus `docs/SECURITY.md` for the policy and the handling
+   rules.
+2. The reviewer runs the full kit on their own machine. That means
+   section 2.1 with the full ctest suite, not the subset from
+   section 6.2. Section 2.2 through `scripts/run_sanitizers.sh`, or
+   the configurations in that script by hand. Section 2.3 with timed
+   libFuzzer runs per target, 60 seconds each as a smoke run and
+   longer if they can, with the harness only instrumentation caveat
+   in mind. Section 2.4 standalone replay over the 186 seeds. Section
+   2.5 with `clang-tidy` over a scope they name, and `cppcheck` with
+   `cppcheck_suppressions.txt`. Section 2.6 only on a host where the
+   valgrind and glibc pairing works, with the reason stated if it
+   produces no evidence. Section 2.7 is optional and cheap.
+3. The reviewer files the report in the repo at
+   `docs/EXTERNAL_REVIEW_REPORT.md`, or hands it to the project owner
+   for that path. The report follows sections 2.8 and 5. It names the
+   reviewer and their organisation, states that they are outside the
+   project, and gives the date and the commit reviewed. It states a
+   scope against section 1.1 and names every difference. Each finding
+   carries a reproducing input or a code reference, a severity, and
+   the reachability split from section 1.4. Areas with no finding say
+   so parser by parser. The kit execution record lists tool versions,
+   build flags, test counts, sanitizer settings, fuzz durations and
+   final stats per target, and tidy and cppcheck counts with scope
+   and suppression file named. Any vulnerability goes through the
+   private advisory channel in `docs/SECURITY.md` first. No public
+   exploit material ships with the report.
+4. The project owner writes a triage record in the repo against that
+   report. Each external finding gets fixed with a commit reference,
+   accepted as risk with the reason and the input conditions that keep
+   it safe, or left open with an owner. Findings that duplicate a
+   register row point at the row ID in section 4 of this file, which
+   now includes the W8 and S2 rows.
+5. Only then does the Phase 11 item tick.
+
+### 6.5 Readiness verdict
+
+Ready to hand out. Not tickable.
+
+The Phase 11 checklist item "Independent security review before the
+1.0 release" ticks only when an external report file lands in the repo
+and satisfies the criteria in section 5, items 1 to 6, with the owner
+triage record that section 5, item 5 requires. This package alone does not
+tick it. The wave 9 self-check in section 6.2 is a clean rerun of the
+cheap kit steps by a project agent. Section 5 already states that a
+clean rerun, a second internal review, or adoption of the register as
+closed does not tick the item. That still holds. The external report
+file at `docs/EXTERNAL_REVIEW_REPORT.md` does not exist today, and no
+external reviewer has been assigned through this package.

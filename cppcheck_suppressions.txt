@@ -32,6 +32,19 @@
 # unmatched; the reference invocation is the whole-tree one in
 # docs/STATIC_ANALYSIS.md.
 # .
+# Wave 9 regeneration (2026-12-28): definition lines moved in wave 8
+# and wave 9 edits, so all pins were refreshed from a new preliminary
+# whole-tree run (95 unusedFunction findings). 30 of the wave 7 pins
+# had gone stale (same functions, new lines). 6 public names added
+# because wave 8 added their declarations (fc_aac_decode_file,
+# fc_deflate_decompress, fc_zlib_decompress, fc_flac_decode_file,
+# fc_mp3_decode_file, fc_wav_decode_file), plus 2 test-only decoder
+# entry points (fc_h264_decoder_create/destroy, callers only in
+# tests/test_h264_p.c). 87 entries total. The remaining 8 findings
+# stay visible: fc_h264_p_probe_first_row and
+# fc_h264_decode_frame_with_ref (fc_h264_p.c), the fc_k_crc32_* simd
+# kernels and fc_k_resize_v_f32/fc_k_resize_v_f32_scalar.
+# .
 # System-header entries (last block): with -I<gcc include> the SIMD
 # headers xmmintrin.h/emmintrin.h produce uninitvar (3), selfAssignment
 # (3) and invalidPointerCast (4) findings inside the headers themselves
@@ -44,10 +57,12 @@
 # Deliberately NOT suppressed (left visible, see docs/STATIC_ANALYSIS.md):
 #   unreadVariable, variableScope, knownConditionTrueFalse,
 #   unusedStructMember (GPU mirror structs), toomanyconfigs,
-#   ConfigurationNotChecked, missingIncludeSystem, and 11 non-public
-#   unusedFunction sites (test-only fc_h264_p/simd kernel APIs,
-#   dispatch fallbacks, one Android-only static helper).
-# --- Public API unusedFunction (79 entries, generated 2026-12-28) ---
+#   ConfigurationNotChecked, missingIncludeSystem, duplicateCondition,
+#   and 8 non-public unusedFunction sites (2 test-only fc_h264_p
+#   functions, 6 simd kernel/dispatch APIs called from tests).
+# --- Public API unusedFunction (87 entries, regenerated wave 9, 2026-12-28) ---
+# src/audio/fc_aac.c
+unusedFunction:src/audio/fc_aac.c:2235  # fc_aac_decode_file
 # src/audio/fc_audio.c
 unusedFunction:src/audio/fc_audio.c:348  # fc_audio_convert
 # src/audio/fc_audio_ops.c
@@ -57,29 +72,38 @@ unusedFunction:src/audio/fc_audio_ops.c:126  # fc_audio_apply_fades
 unusedFunction:src/audio/fc_audio_ops.c:172  # fc_audio_mix_into
 # src/audio/fc_fft.c
 unusedFunction:src/audio/fc_fft.c:112  # fc_audio_spectrum_db
+# src/audio/fc_flac.c
+unusedFunction:src/audio/fc_flac.c:1394  # fc_flac_decode_file
 # src/audio/fc_flac_encode.c
-unusedFunction:src/audio/fc_flac_encode.c:1411  # fc_flac_encode_file
+unusedFunction:src/audio/fc_flac_encode.c:1437  # fc_flac_encode_file
+# src/audio/fc_mp3.c
+unusedFunction:src/audio/fc_mp3.c:2385  # fc_mp3_decode_file
+# src/audio/fc_wav.c
+unusedFunction:src/audio/fc_wav.c:447  # fc_wav_decode_file
 # src/codec/fc_bmp.c
-unusedFunction:src/codec/fc_bmp.c:354  # fc_bmp_decode_file
+unusedFunction:src/codec/fc_bmp.c:380  # fc_bmp_decode_file
+# src/codec/fc_deflate.c
+unusedFunction:src/codec/fc_deflate.c:573  # fc_deflate_decompress
+unusedFunction:src/codec/fc_deflate.c:634  # fc_zlib_decompress
 # src/codec/fc_jpeg.c
-unusedFunction:src/codec/fc_jpeg.c:1032  # fc_jpeg_decode_file
+unusedFunction:src/codec/fc_jpeg.c:1114  # fc_jpeg_decode_file
 # src/codec/fc_png.c
-unusedFunction:src/codec/fc_png.c:625  # fc_png_decode_file
+unusedFunction:src/codec/fc_png.c:713  # fc_png_decode_file
 # src/codec/fc_ppm.c
-unusedFunction:src/codec/fc_ppm.c:270  # fc_ppm_decode_file
+unusedFunction:src/codec/fc_ppm.c:277  # fc_ppm_decode_file
 # src/core/fc_log.c
-unusedFunction:src/core/fc_log.c:35  # fc_log_set_level
-unusedFunction:src/core/fc_log.c:40  # fc_log_get_level
-unusedFunction:src/core/fc_log.c:45  # fc_log_set_file
-unusedFunction:src/core/fc_log.c:50  # fc_log_write
+unusedFunction:src/core/fc_log.c:50  # fc_log_set_level
+unusedFunction:src/core/fc_log.c:55  # fc_log_get_level
+unusedFunction:src/core/fc_log.c:60  # fc_log_set_file
+unusedFunction:src/core/fc_log.c:65  # fc_log_write
 # src/filter/fc_color.c
 unusedFunction:src/filter/fc_color.c:125  # fc_rgb_to_yuv
 unusedFunction:src/filter/fc_color.c:138  # fc_yuv_to_rgb
 # src/filter/fc_filter.c
-unusedFunction:src/filter/fc_filter.c:639  # fc_image_sharpen
-unusedFunction:src/filter/fc_filter.c:784  # fc_image_adjust_brightness_contrast_copy
-unusedFunction:src/filter/fc_filter.c:848  # fc_image_adjust_saturation_copy
-unusedFunction:src/filter/fc_filter.c:893  # fc_image_alpha_composite
+unusedFunction:src/filter/fc_filter.c:637  # fc_image_sharpen
+unusedFunction:src/filter/fc_filter.c:782  # fc_image_adjust_brightness_contrast_copy
+unusedFunction:src/filter/fc_filter.c:846  # fc_image_adjust_saturation_copy
+unusedFunction:src/filter/fc_filter.c:891  # fc_image_alpha_composite
 # src/filter/fc_transform.c
 unusedFunction:src/filter/fc_transform.c:57  # fc_image_crop
 unusedFunction:src/filter/fc_transform.c:144  # fc_image_flip_horizontal_inplace
@@ -121,42 +145,45 @@ unusedFunction:src/memory/fc_buffer.c:334  # fc_reader_peek_u8
 # src/memory/fc_checked.c
 unusedFunction:src/memory/fc_checked.c:67  # fc_checked_add_u32
 # src/memory/fc_pool.c
-unusedFunction:src/memory/fc_pool.c:78  # fc_pool_create
-unusedFunction:src/memory/fc_pool.c:133  # fc_pool_acquire
-unusedFunction:src/memory/fc_pool.c:156  # fc_pool_release
-unusedFunction:src/memory/fc_pool.c:183  # fc_pool_destroy
-unusedFunction:src/memory/fc_pool.c:201  # fc_pool_capacity
-unusedFunction:src/memory/fc_pool.c:209  # fc_pool_in_use
+unusedFunction:src/memory/fc_pool.c:144  # fc_pool_create
+unusedFunction:src/memory/fc_pool.c:207  # fc_pool_acquire
+unusedFunction:src/memory/fc_pool.c:249  # fc_pool_release
+unusedFunction:src/memory/fc_pool.c:272  # fc_pool_destroy
+unusedFunction:src/memory/fc_pool.c:290  # fc_pool_capacity
+unusedFunction:src/memory/fc_pool.c:298  # fc_pool_in_use
 # src/simd/fc_cpu.c
 unusedFunction:src/simd/fc_cpu.c:169  # fc_simd_backend_name
 unusedFunction:src/simd/fc_cpu.c:190  # fc_simd_force_backend
 # src/thread/fc_tpool.c
-unusedFunction:src/thread/fc_tpool.c:276  # fc_tpool_try_submit
-unusedFunction:src/thread/fc_tpool.c:281  # fc_tpool_cancel_pending
-unusedFunction:src/thread/fc_tpool.c:377  # fc_tpool_default_shutdown
+unusedFunction:src/thread/fc_tpool.c:311  # fc_tpool_try_submit
+unusedFunction:src/thread/fc_tpool.c:316  # fc_tpool_cancel_pending
+unusedFunction:src/thread/fc_tpool.c:441  # fc_tpool_default_shutdown
 # src/video/fc_av1.c
 unusedFunction:src/video/fc_av1.c:275  # fc_av1_probe
 unusedFunction:src/video/fc_av1.c:378  # fc_av1_decode_frame
 # src/video/fc_h264.c
-unusedFunction:src/video/fc_h264.c:4378  # fc_h264_probe
+unusedFunction:src/video/fc_h264.c:4410  # fc_h264_probe
+# src/video/fc_h264_p.c (test-only callers in tests/test_h264_p.c)
+unusedFunction:src/video/fc_h264_p.c:4024  # fc_h264_decoder_create
+unusedFunction:src/video/fc_h264_p.c:4087  # fc_h264_decoder_destroy
 # src/video/fc_h265.c
-unusedFunction:src/video/fc_h265.c:794  # fc_h265_probe
-unusedFunction:src/video/fc_h265.c:847  # fc_h265_decode_frame
+unusedFunction:src/video/fc_h265.c:801  # fc_h265_probe
+unusedFunction:src/video/fc_h265.c:854  # fc_h265_decode_frame
 # src/video/fc_mkv_write.c
-unusedFunction:src/video/fc_mkv_write.c:338  # fc_video_remux_mkv
+unusedFunction:src/video/fc_mkv_write.c:342  # fc_video_remux_mkv
 # src/video/fc_video.c
 unusedFunction:src/video/fc_video.c:258  # fc_video_probe
-unusedFunction:src/video/fc_video.c:405  # fc_av_sync_init
-unusedFunction:src/video/fc_video.c:439  # fc_av_sync_audio_time
-unusedFunction:src/video/fc_video.c:455  # fc_av_sync_video_time
+unusedFunction:src/video/fc_video.c:411  # fc_av_sync_init
+unusedFunction:src/video/fc_video.c:445  # fc_av_sync_audio_time
+unusedFunction:src/video/fc_video.c:461  # fc_av_sync_video_time
 # src/video/fc_video_pipeline.c
 unusedFunction:src/video/fc_video_pipeline.c:181  # fc_video_extract_thumbnail
 # src/video/fc_vp8.c
 unusedFunction:src/video/fc_vp8.c:210  # fc_vp8_probe
 unusedFunction:src/video/fc_vp8.c:291  # fc_vp8_decode_frame
 # src/video/fc_vp9.c
-unusedFunction:src/video/fc_vp9.c:128  # fc_vp9_probe
-unusedFunction:src/video/fc_vp9.c:271  # fc_vp9_decode_frame
+unusedFunction:src/video/fc_vp9.c:131  # fc_vp9_probe
+unusedFunction:src/video/fc_vp9.c:274  # fc_vp9_decode_frame
 # --- GCC SIMD system headers (5 glob entries, each verified to match) ---
 invalidPointerCast:*/xmmintrin.h
 selfAssignment:*/emmintrin.h

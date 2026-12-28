@@ -337,9 +337,6 @@ static fc_status_t fc_h265_parse_sps(const uint8_t *nal, size_t len,
         return FC_ERR_INVALID_FORMAT;
     }
     log2_max_pic_order_cnt_lsb = i + 4;
-    if (log2_max_pic_order_cnt_lsb > 16) {
-        return FC_ERR_INVALID_FORMAT;
-    }
     st = fc_br_bits(&br, 1, &i); /* ordering_info_present_flag */
     if (st != FC_OK) return st;
     {

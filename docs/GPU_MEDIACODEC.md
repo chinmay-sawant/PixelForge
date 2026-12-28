@@ -580,3 +580,248 @@ than guessed.
    path now rejects. It needs async surface handling in a session
    shaped API, so it belongs with the streaming work already listed
    above, not in this single-frame entry point.
+
+## Wave 9 additions
+
+Wave 9 is the completeness pass on the wave 7 state. Nothing here has
+run on Android. The host checks are the forced `__ANDROID__` compiles,
+the stub test under sanitizers, a throwaway harness in `/tmp` that
+includes the Android branch directly, and a clang-tidy run. Sections
+above that this one replaces say so where they conflict. In
+particular the wave 7 closing item 5 above deferred the AImageReader
+path to a later session API. Wave 9 implements a gated version inside
+this single-frame entry point instead, and item 5 is superseded.
+
+### Output format picks and copy bounds
+
+The byte buffer path now picks stride and slice height in tiers, per
+dimension. First choice is the explicit output-format key (`stride`,
+`slice-height`). Second choice is the `width` or `height` key from the
+same output format. Last choice is the SPS picture size. The picks
+live in one helper, `fc_mc_pick_output_dims`, and presence is recorded
+separately for each key. A reported value of zero or less falls
+through to the next tier instead of poisoning the layout. The output
+format is still read after a frame arrives, when the codec has updated
+it since configure. The risk from wave 7 stays. A `width` key that
+reports display width while rows are padded wider, on a device with no
+`stride` key, reads rows at the wrong pitch. The pixels are wrong, the
+reads stay in bounds.
+
+Bounds changed in two ways. The read window is now
+`AMediaCodecBufferInfo.size` bytes starting at `info.offset`, checked
+against the whole allocation `AMediaCodec_getOutputBuffer` reports.
+Wave 7 bounded reads by the allocation size. A codec that reports a
+smaller valid size than its allocation now wins. Inside the copy,
+each plane ends at `(rows-1)*row_stride + cols`, because the converter
+reads `width` bytes on the last picture row, not a full stride of
+padding. Wave 7 required the full padded plane extents. The U and V
+plane base offsets still sit at the full `stride*slice_height` and
+`uv_stride*uv_height` positions, and the copy checks the Y, U, and V
+end offsets against the window before any pointer arithmetic runs on
+them. All offset math is 64-bit until those checks pass. A buffer with
+no tail padding after the last read byte now passes when the plane
+offsets it implies still fit. A buffer that ends inside a plane the
+converter reads still returns `FC_ERR_INVALID_FORMAT`.
+
+### EOS after the first output timeout
+
+Waves 6 and 7 queued an empty end-of-stream buffer right after the
+access unit, in one 10 ms input probe, and ignored failure. Wave 9
+moves that queue. The EOS buffer (size 0, flags
+`AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM`, value 4) is queued only after
+the first dequeue that returns -1 (`TRY_AGAIN_LATER`). A decoder that
+emits output promptly never sees EOS. A decoder that waits for a flush
+gets EOS after about 10 ms and then has the rest of the bounded output
+attempts to produce the frame. Format-changed (-2) and
+buffers-changed (-3) results do not trigger EOS, since they are not
+timeouts. EOS gets one attempt. If no input buffer is free at that
+moment, EOS is skipped and output attempts continue without a second
+try. If the attempts run out with no output, the call returns
+`FC_ERR_UNSUPPORTED` and the caller keeps its CPU path, as before.
+
+### HEVC codec specific data, uncertainty kept open
+
+The code keeps the wave 7 layout. Android's MediaCodec reference table
+lists one HEVC buffer, `csd-0` holding VPS, SPS, and PPS in Annex B
+form, with `csd-1` and `csd-2` unused. H.264 keeps `csd-0` as SPS and
+`csd-1` as PPS.
+
+A split layout also circulates in descriptions from memory, `csd-0`
+holding VPS and SPS with `csd-1` holding the PPS, mirroring H.264.
+That was the wave 6 layout, and some vendor notes describe HEVC that
+way. Both shapes cannot be the one documented contract. The reference
+table is the primary source, so the code follows it. No device run on
+this host settles what each vendor decoder accepts. A split-layout
+retry is not implemented. A failed configure leaves codec state that
+this code does not trust, so a retry means creating a fresh codec and
+configuring it with the other layout. That experiment belongs on a
+device, and the existing code comment at the HEVC CSD builder records
+it as the first thing to try if a device rejects HEVC configure while
+H.264 works.
+
+### AImageReader surface path
+
+Wave 9 implements the surface path, gated on symbol resolution. Real
+signatures from `NdkImageReader.h` in the AOSP tree differ from the
+names in the wave 9 brief, and the code follows the header:
+
+- `AImageReader_newWithUsage(width, height, format, usage, maxImages,
+  AImageReader **reader)` returns a status and fills an out parameter.
+  It does not return the reader. Available from API 26.
+- `AImageReader_new(width, height, format, maxImages, AImageReader
+  **reader)` is the older creator, from API 24. The code tries
+  `newWithUsage` first and falls back to `new` when that call fails.
+- `AImageReader_getWindow(reader, ANativeWindow **window)` is the NDK
+  getter. There is no `AImageReader_getSurface` in the NDK. That name
+  is the Java `ImageReader` method. The window belongs to the reader.
+  The code never releases it directly. Deleting the reader releases it.
+- `AImageReader_acquireLatestImage(reader, AImage **image)` returns
+  `AMEDIA_IMAGEREADER_NO_BUFFER_AVAILABLE` while no frame is queued.
+  The header states `maxImages` must be at least 2 for this call to
+  drop older images as documented. The code passes 3.
+- The five entry points live in `libandroid.so`. The `AImage_*` plane
+  calls live in `libmediandk.so`, as before. Wave 9 resolves the plane
+  calls independently of `AMediaCodec_getOutputImage`, since the
+  surface path needs the plane calls and not that probe, which no
+  stock `libmediandk.so` is expected to export.
+
+Usage is `AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN` (value 3). The header
+usage table allows CPU-read usage for non-private formats, which
+includes YUV_420_888, and states that passing CPU_READ_OFTEN equals
+calling `AImageReader_new` with the same arguments.
+
+Flow, when every surface symbol resolved and the plane calls resolved:
+
+1. Create the reader at the SPS picture size, format 35
+   (`AIMAGE_FORMAT_YUV_420_888`), usage above, `maxImages` 3. Get its
+   window. Any failure deletes a partial reader and configure runs
+   with a NULL surface, in plain byte buffer mode as in waves 6 and 7.
+2. Configure the codec with the window as its output surface, then
+   start, queue the access unit, and dequeue output with the same
+   bounded loop and the same EOS rule as the byte path.
+3. Release the dequeued output with render=1. That hands the frame to
+   the reader's window. Poll `acquireLatestImage` for at most 100
+   tries, sleeping 10 ms between tries with `nanosleep`. A listener
+   callback on a reader thread would be the session-API shape. This
+   entry point has no session and no thread to hand the frame to, so
+   bounded polling is the whole design. It has one second to work.
+4. Copy the acquired image through `fc_mc_copy_aimage`, a helper the
+   surface path and the `getOutputImage` probe now share. It accepts
+   only format 35 with three planes at pixel stride 1, row strides
+   covering each plane width, and plane data lengths covering the
+   last-row byte ends. When `AImage_getWidth` or `AImage_getHeight`
+   resolved, a reported size that differs from the SPS size is
+   rejected. A producer can override the reader's requested size by
+   queueing buffers of another size to its window, so plane row
+   strides alone do not prove the image matches the picture.
+5. Delete the `AImage` right after the copy or the rejection. Cleanup
+   stops and deletes the codec before deleting the reader, because
+   the reader owns the window the codec was configured with. A flag
+   set before the render release stops the common cleanup from
+   releasing the same output index twice. Both library handles close
+   at the end.
+
+Two limits are worth stating plainly. Once a surface is configured
+there is no byte buffer fallback for that frame. The rendered output
+landed in the reader, not in a buffer the codec can hand back. A
+rejected layout or a poll that runs out returns
+`FC_ERR_UNSUPPORTED` and the CPU path runs the frame instead. And the
+surface path does not make semiplanar output readable. A flexible
+format image with interleaved chroma at pixel stride 2 fails the same
+plane check as before. What the surface path buys is the devices whose
+byte buffers report only the flexible format, where the image still
+presents as three planes.
+
+### Tidy, forced Android
+
+A clang-tidy run with the repo `.clang-tidy` config and `-D__ANDROID__`
+forced reported 32 warnings after the wave 9 fixes. None of them fall
+in code this wave wrote or moved, except the `fc_image_create` call
+that moved into `fc_mc_copy_aimage`, which the include fix below
+clears. The remaining 32 are pre-existing sites the wave 7 run did not
+count because it used a narrower check set: 19
+`bugprone-multi-level-implicit-pointer-conversion` notices in the
+untouched required-resolve block and in `fc_mc_resolve` itself, and 13
+`clang-analyzer-security.insecureAPI` notices on known-size `memcpy`
+and `memset` calls elsewhere in the file. The tree carries per-line
+suppress-code for the second class in other files. This file has none,
+and wave 9 does not add any.
+
+Fixes that landed in wave 9 edited regions: every resolve call wave 9
+touched or added now passes `(void *)&field`, which clears the
+multi-level notices on those lines, and the file now includes
+`framecore/fc_error.h` and `framecore/fc_image.h` directly instead of
+relying on `fc_accel_internal.h` to pull them in, which clears the 14
+`misc-include-cleaner` notices the pre-wave-9 file produced. The two
+unread `AMediaCodecBufferInfo` fields stay unread on purpose. They
+keep the struct layout exact, the comment on the mirror says so, and
+`size` is read as of this wave, which leaves two fields instead of
+three. The captured colour primaries and transfer fields stay unread
+for the reason their comment states. No cppcheck run was recorded for
+this wave.
+
+### Wave 9 verification on this host
+
+- Locked compiles through `flock /tmp/framecore-wave4.lock -c '...'`,
+  at `-std=c11` with `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2
+  -Wconversion -Wsign-conversion -Werror`: gcc and clang, as the stub,
+  with `FC_GPU_ENABLED`, with `-D__ANDROID__` forced, and with both
+  macros. All clean. The forced compiles use glibc headers, so they
+  prove syntax and warnings for the Android branch. They do not prove
+  the local declarations match a given NDK build, and nothing ran
+  against a codec, a reader, or a device.
+- A CMake build in `/tmp` with `FC_SANITIZERS=address,undefined` and
+  `FC_WERROR=ON`: the `fc_gpu_mediacodec` stub test passes, including
+  the four wave 9 append checks (samples with a `codec_private`
+  argument and a zero-length sample with one still follow the stub
+  contract).
+- A throwaway harness in `/tmp` that includes the Android branch
+  directly, linked against the sanitizer build: 17 checks pass. The
+  dimension picker takes explicit keys over `width`/`height` keys over
+  SPS sizes, and a non-positive explicit value falls through a tier.
+  The byte copy accepts a buffer that ends exactly at the computed V
+  plane end (86 bytes in the fixture, where the wave 7 full-plane
+  total was 96), rejects one byte less, and rejects a window covering
+  only the Y plane. Colour formats 21 and -1 stay rejected. A fake
+  API records the EOS queue as size 0 with flag 4, and records no
+  queue when no input buffer is free. A fake planar AImage copies,
+  and the same image at pixel stride 2 is rejected. The HEVC builder
+  still emits VPS, SPS, and PPS start codes in order in one buffer.
+- clang-tidy as described above: 32 warnings, all on pre-existing
+  lines outside wave 9 edits.
+
+### Remaining device verification steps
+
+1. Build with a real NDK for arm64-v8a and x86_64 at the lowest
+   supported API level. Check the local declarations against that
+   NDK's `NdkMediaCodec.h`, `NdkMediaFormat.h`, `NdkImage.h`, and
+   `NdkImageReader.h`. The out-parameter creators, `getWindow`, and
+   the API 26 gate on `newWithUsage` are the items most worth
+   rechecking. Record whether the API floor moves.
+2. On one device, decode a known H.264 IDR and a known HEVC IDR on
+   the byte path. Log which output-format keys arrive, which tier the
+   picker used, the reported `info.size` against the allocation size,
+   and the colour format. That log settles whether the width and
+   height tier ever fires in practice.
+3. Find or make a stream and device where the decoder emits nothing
+   until EOS. Confirm the frame arrives inside the remaining attempts
+   after the EOS queue, and that a decoder which emits promptly is
+   unaffected by the moved EOS.
+4. Exercise the surface path on the same device. Confirm reader
+   creation with CPU_READ_OFTEN usage at format 35, measure the delay
+   from render release to `acquireLatestImage` success against the
+   one-second poll bound, and log plane pixel strides and reported
+   image sizes. A device whose surface images come back semiplanar
+   should return `FC_ERR_UNSUPPORTED` with no crash and no double
+   release.
+5. Check HEVC configure with the all-in-one CSD. If a vendor decoder
+   refuses it while H.264 works, record the device and error, then try
+   the split layout on a fresh codec as a device-only experiment
+   before changing the committed layout.
+6. Compare decoded pixels against the software decoders on the same
+   bytes across both paths. Include BT.709 and full-range streams,
+   cropped streams, and odd sizes. State the allowed per-channel
+   error in the test when it is written.
+7. Keep the probe and capability flags off until steps 1 to 6 pass on
+   at least one device. Nothing in wave 9 changes
+   `fc_platform_backends.c` or `fc_device.c`.

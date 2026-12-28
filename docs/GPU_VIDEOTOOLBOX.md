@@ -513,3 +513,173 @@ this file on `APPLE` is present (checked in `CMakeLists.txt`).
    is atomic release/acquire plus the wait.
 5. Only after a real frame decodes on the runner, flip the
    capability flags in `fc_device.c`/`fc_platform_backends.c`.
+
+## Wave 9: completeness audit (syntax-proven, unverified on macOS)
+
+This wave re-audited the wave-6/7 path item by item against the Apple
+API signatures and ownership rules. It proves syntax only: this host
+has no Apple SDK or hardware, the Apple-branch check is the
+forced-define `clang -D__APPLE__ -fblocks -fsyntax-only`, and every
+runtime statement below is a documented-semantics reading the macOS
+runner still has to confirm. The CMake per-file `-fblocks` property
+for this file under `if(APPLE)` was re-verified present in
+`CMakeLists.txt`. Only `src/gpu/fc_videotoolbox.c` and this document
+changed.
+
+### Audit verdicts, by item
+
+1. `CMSampleBufferCreate` — verified, no discrepancy found. The
+   local typedef matches the real signature argument for argument
+   (`allocator`, `dataBuffer`, `makeDataReady`,
+   `makeDataReadyCallback`, `makeDataReadyRefcon`,
+   `formatDescription`, `numSamples`, `numSampleTimingEntries`,
+   `sampleTimingInfoArray`, `numSampleSizeEntries`,
+   `sampleSizeArray`, `sampleBufferOut`), with `Boolean` modelled as
+   `unsigned char`. The call passes `NULL`, the block buffer,
+   ready=1, `NULL`/`NULL`, the format description, then
+   `numSamples=1`, one timing entry (`&timing`), one size entry
+   (`&sample_size`, value `au_len`). Entry counts 1/1/1 are the
+   matched form (each must be 0, 1, or `numSamples`). The stack
+   timing/size arrays are safe: the create call copies both arrays,
+   so they only need to live for the call, which they do. The
+   explicit one-entry size array is kept over the `NULL`/0 form:
+   both describe the one whole-buffer sample, and the explicit form
+   states that without relying on the `NULL` reading.
+2. `CMBlockBufferCreateWithMemoryBlock` lifetime — verified, no
+   ordering fix needed. With a `NULL` memory block the block buffer
+   allocates `blockLength` bytes itself (through the block
+   allocator, `NULL` = default) and owns them, and
+   `CMBlockBufferReplaceDataBytes` then copies the `au` bytes in
+   synchronously and assures the memory for writing. So `au` is
+   copied, never aliased (aliasing would need a non-NULL memory
+   block, a form this file never uses). Traced lifetime: `au`
+   allocated in `fc_vtb_build_sample` -> block buffer created over
+   its own storage -> replace copies `au` in and returns -> sample
+   buffer created (retains the block buffer) -> decode submitted ->
+   `VTDecompressionSessionWaitForAsynchronousFrames` runs inside the
+   block's scope on every path, including a submit error -> pixel
+   conversion -> teardown in the order image, invalidate+release
+   session, sample buffer, block buffer, format description, and
+   only then `free(au)`, then `dlclose`. No path frees `au` while a
+   queued decode could still reference the sample; the copy
+   semantics alone would already make a post-replace free safe, and
+   the code keeps the conservative last-free ordering.
+3. Hardware spec dictionary — verified, no code change. One premise
+   correction: the file does not use `CFStringCreateWithCString`
+   at all. The key is the exported constant
+   `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`
+   from VideoToolbox and the value is `kCFBooleanTrue` from
+   CoreFoundation. Both are exported *variables holding* a CF
+   reference, so `dlsym` returns the variable's address and
+   `fc_vtb_resolve_data_ref` correctly dereferences it
+   (`*(CFTypeRef *)address`) to copy the reference out. The two
+   dictionary callback structs are the opposite case — the variable
+   *is* the struct — and the code correctly keeps the `dlsym`
+   address itself for `kCFTypeDictionaryKeyCallBacks` /
+   `kCFTypeDictionaryValueCallBacks` and passes those addresses to
+   `CFDictionaryCreateMutable(NULL, 1, ...)`. `CFDictionarySetValue`
+   retains key and value under those callbacks; the dictionary is
+   released right after session creation (the session
+   retains/copies what it needs). Every piece stays optional: any
+   missing piece falls back to a `NULL` specification.
+4. Pixel-buffer lock/unlock — fixed (explicit plane guard). The
+   lock return was already checked: a failed lock goes to teardown
+   *without* an unlock (nothing was locked), and a comment now says
+   so. The unlock runs unconditionally after every successful lock,
+   on supported, unsupported, and (now) NULL-plane paths alike,
+   before the pixel buffer is released; its return is ignored,
+   which is acceptable for a read-only unlock with no recovery
+   action. Plane bases were previously caught only inside the
+   converters (NULL check -> `FC_ERR_INVALID_ARG` -> caller leaves
+   `FC_ERR_UNSUPPORTED`, unlock still ran: safe but indirect). The
+   call site now guards explicitly — planar: any of Y/U/V NULL;
+   bi-planar: Y or CbCr NULL — and leaves the result unsupported,
+   falling through to the unlock. The converters keep their own
+   NULL and stride checks as a second guard (a bad plane index also
+   yields a zero stride from the stride getter).
+5. EOS handling — verified, nothing needed and nothing present. No
+   flush/finish/end-of-stream symbol is resolved or called anywhere
+   in the file. For this single-frame entry point the session is
+   created, fed one sample, and discarded: the decode submit plus
+   the always-executed `VTDecompressionSessionWaitForAsynchronousFrames`
+   drains the queued frame and its handler before the result is
+   read or anything is torn down, and the session is then
+   invalidated and released. No EOS flush is required on top of
+   that.
+6. clang-tidy (forced Apple) — fixed. Baseline was exactly 26
+   reports, all
+   `clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+   and no other category: 20 from the `FC_VTB_RESOLVE` macro
+   expansion, 5 exact-size `memset`s, 1 sample-assembly `memcpy`.
+   Verified-bounded sites: the macro copies `sizeof(out_var)` (one
+   function-pointer object) from the `void *` temporary; each
+   `memset` clears exactly `sizeof` of the `api` struct or a local
+   view/context/timing struct; the sample `memcpy` is bounded by
+   the overflow-checked measured total (pass 1 sums checked, and
+   `written == total` is verified after pass 2). Added 7
+   `NOLINTNEXTLINE` lines with a reason comment each, per repo
+   convention: 1 inside the macro (a block comment on its own
+   continuation line before the `memcpy`, which suppresses all 20
+   expansion sites; confirmed with a synthetic tidy test before
+   relying on it) and 6 at the direct calls. After: tidy reports
+   the 26 figure as suppressed via NOLINT and zero warnings in
+   this file (474 suppressed warnings are in non-user headers).
+
+### Compile checks done on this Linux host
+
+All under `flock /tmp/framecore-wave4.lock` as required.
+
+- `gcc` and `clang -O2 -std=c17` with
+  `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wconversion
+  -Wsign-conversion -Werror`, plain and with `-DFC_GPU_ENABLED`.
+  All clean; the Linux stub is untouched by this wave's logic
+  changes (the tidied calls are all in the Apple branch).
+- Forced Apple branch, syntax only: `clang -std=c17
+  -D__APPLE__ -DFC_GPU_ENABLED -fblocks -fsyntax-only` with the
+  same warning set. Clean (mandatory check for this wave).
+- ASan stub harness (plain and `-DFC_GPU_ENABLED`, `-Werror`):
+  NULL `out`, NULL `data`, zero length, and `cp_len > 0` with a
+  NULL `codec_private` all give `FC_ERR_INVALID_ARG`; dummy bytes
+  give `FC_ERR_UNSUPPORTED`; `*out` is NULL after every call.
+  All pass under AddressSanitizer. No benchmarks were run.
+- A forced-Apple ASan *run* was attempted and cannot link on this
+  host (no BlocksRuntime library); per the wave constraints the
+  Apple branch is syntax-proven only here. The runner must do the
+  first real link and run.
+
+### Remaining macOS-runner verification checklist
+
+1. Build with `FC_ENABLE_GPU=ON` under Xcode; confirm the
+   `-fblocks` per-file property links (block runtime) and the
+   first block invocation works. Record OS/Xcode versions.
+2. Probe the data symbols with a small standalone program:
+   `kCFBooleanTrue`, `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`,
+   `kCFTypeDictionaryKeyCallBacks`, `kCFTypeDictionaryValueCallBacks`
+   all resolve; the one-entry hardware specification dictionary is
+   accepted. (The code falls back to NULL silently, so observation
+   needs the probe.)
+3. Decode a real intra H.264 frame (avcC) and compare against
+   `fc_h264_decode_frame` with tolerance. Observe which pixel
+   format the session returns with NULL attributes; confirm
+   `'420v'` Cb-first order and, if it ever appears, `'y420'`;
+   confirm full-range `'420f'`/`'f420'` falls back to CPU rather
+   than decoding with the wrong (BT.601 limited) range. Include an
+   emulation-prevention frame (`00 00 03` in slices, settles the
+   sample-form choice) and an odd-sized/cropped frame (pixel-buffer
+   dimensions versus the format description's clean aperture is
+   still unchecked here).
+4. Stress the callback path: repeated single-frame calls under
+   ASan; garbage input must return an error, never crash; confirm
+   the atomic release/acquire handler synchronisation plus the
+   always-wait drain hold up under repetition.
+5. Confirm empirically at runtime the documented semantics this
+   file relies on: `CMSampleBufferCreate` copies the timing/size
+   arrays (stack arrays are fine), `CMBlockBufferCreateWithMemoryBlock`
+   with NULL allocator/memory owns its storage and
+   `ReplaceDataBytes` copies, the session retains what it needs
+   from the released spec dictionary, and passing
+   `kCVPixelBufferLock_ReadOnly` to *unlock* (matching the lock) is
+   accepted on the runner OS.
+6. Only after a real frame decodes on the runner, flip the
+   capability flags in `fc_device.c`/`fc_platform_backends.c`
+   (separate files, separate change).

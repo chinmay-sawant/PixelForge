@@ -431,3 +431,158 @@ where the DLL handles stay loaded because pending GPU work may
 hold references into them. Per-call setup cost is unchanged.
 Caching the device, queue, root signature, and pipeline still
 needs a thread-safety plan before anyone does it.
+
+## Wave 9 update: descriptor re-audit, process-lifetime cache
+
+Wave 9 re-audited the descriptor and root signature wiring, added
+the process-lifetime cache the wave 7 section deferred, and
+re-checked both HLSL kernels against the CPU reference math.
+Runtime status is unchanged. This code has still never run on
+Windows. Verification here is the MinGW cross-compile against the
+real `<d3d12.h>`, the Linux stub builds, and an ASan stub harness.
+Nothing below is runtime proof.
+
+Descriptors needed no fix. The heap holds exactly two descriptors,
+not three (`src/gpu/fc_d3d12.c:933`): slot 0 is the SRV and slot 1
+is the UAV. The third root parameter is not a heap descriptor at
+all, it is five root constants. The increment is fetched once from
+`GetDescriptorHandleIncrementSize` for the `CBV_SRV_UAV` heap type
+(`src/gpu/fc_d3d12.c:961`), a zero increment aborts the call, the
+CPU UAV handle is the heap start plus one increment
+(`src/gpu/fc_d3d12.c:967`), and the GPU handle for root parameter 1
+is the heap start plus the same increment
+(`src/gpu/fc_d3d12.c:1028` to `src/gpu/fc_d3d12.c:1030`). One
+increment serves both slots because both views live in the same
+heap type. The root signature ranges bind `t0` (SRV) and `u0`
+(UAV) at register space 0 with `OffsetInDescriptorsFromTableStart`
+0, and the constants bind `b0` with a count of
+`FC_D3D12_PARAM_COUNT`, which now has a single definition
+(`src/gpu/fc_d3d12.c:119`) used by the root signature builder
+(`src/gpu/fc_d3d12.c:358`), the constants upload, and the
+`_Static_assert` on `fc_d3d12_params_t`. That matches both HLSL
+`cbuffer Params` blocks and the `t0`/`u0` declarations. The SRV
+and UAV view element counts are the source and destination pixel
+counts with a 4 byte structure stride, matching
+`StructuredBuffer<uint>` and `RWStructuredBuffer<uint>`.
+
+The cache is the other change. Per call, the wave 6 path loaded
+three DLLs, created a factory, device, queue, fence, root
+signature, and pipeline, and ran `D3DCompile` twice over. Device
+creation plus runtime shader compilation costs tens to hundreds
+of milliseconds on Windows, so at that price the `fc_accel` path
+was never usable in practice. The DLL handles, factory, adapter,
+device, queue, fence, and root signature now build once behind an
+SRW lock (`fc_d3d12_cache_fill_locked`,
+`src/gpu/fc_d3d12.c:485`) and are never released. Process exit
+reclaims them, which removes every release-ordering question for
+objects that concurrent calls share. Each pipeline state builds
+at most once per kernel per process under the same lock
+(`fc_d3d12_cache_pipeline`, `src/gpu/fc_d3d12.c:576`), and a
+pipeline build failure latches per kernel so one bad kernel never
+blocks the other. A failed cache build also latches: a missing
+DLL, adapter, or feature level does not heal mid-process, so one
+failed attempt per process beats a device-create attempt on every
+call. Whatever a failed build created stays in the cache struct
+unused until process exit. The root signature and pipeline
+creation moved into two small helpers
+(`src/gpu/fc_d3d12.c:311` and `src/gpu/fc_d3d12.c:391`) so the
+fill path and the lazy pipeline path share one implementation.
+
+Thread safety rests on three facts. Device creation methods,
+command queue `ExecuteCommandLists` and `Signal`, fence
+accessors, and pipeline state use are thread-safe in D3D12.
+Cache fields are immutable once the cache is ready, so a caller
+copies a snapshot under the lock (`fc_d3d12_cache_get`,
+`src/gpu/fc_d3d12.c:552`) and uses it after releasing the lock.
+The borrowed pipeline pointer is safe on the same terms. What
+cannot be shared stays per call: the command allocator and list
+(a second submission cannot reset an allocator the GPU is still
+reading), the event, the committed buffers, and the descriptor
+heap. Submission takes a second SRW lock
+(`fc_d3d12_submit_lock`) so the fence counter increment, the
+execute, and the signal happen in one order on the shared queue:
+two threads racing there could otherwise signal a lower fence
+value after a higher one. The counter is a static
+`volatile LONG64` bumped with `InterlockedIncrement64`
+(`src/gpu/fc_d3d12.c:1063`), starting from the fence's initial
+value of 0, so the first signalled value is 1 and values only
+grow.
+
+The fence wait keeps the wave 7 bound: 30 seconds in 100 ms
+slices against the shared fence, waiting for this call's own
+value (`completed < fence_value`,
+`src/gpu/fc_d3d12.c:1085`). A completed value of `UINT64_MAX`
+stays rejected as the device-removed sentinel, and
+`GetDeviceRemovedReason` still gates the readback map. The
+timeout leak rule widens with the cache. If a submission ran but
+its wait never completed, the per-call allocator, list, buffers,
+heap, and event are leaked on purpose because pending GPU work
+may still reference them (`src/gpu/fc_d3d12.c:1143`). Cached
+objects need no such rule because they are never released at
+all. A removed device poisons the cache for the rest of the
+process: later calls fail at resource creation or at the fence
+and fall back to CPU with correct results, which is the accepted
+behaviour for an opportunistic backend.
+
+One build detail belongs with the cache. The SRW lock APIs need
+`_WIN32_WINNT` at 0x0600 or above, and MinGW headers reached
+through the framecore headers default it to 0x0502, which hides
+the declarations. The file now defines `_WIN32_WINNT` to 0x0601
+before its first include, guarded to Windows targets and to
+callers that did not set it themselves
+(`src/gpu/fc_d3d12.c:5`). Raising the floor only adds
+declarations; the DWORD tick deadline from wave 7 is unchanged.
+
+The HLSL spot-check against `src/simd/fc_k_resize.h` found no
+drift. The bicubic branches are byte-for-byte the CPU formulas
+with `a = -0.5` (`((a + 2) * ax - (a + 3)) * ax * ax + 1` below 1,
+`a * (((ax - 5) * ax + 8) * ax - 4)` below 2), and bilinear is the
+same `1 - ax` triangle. Centre, support widening
+(`max(scale, 1)`), radius (`base * support`, base 1 or 2), tap
+range (`ceil`/`floor` of centre plus or minus radius), weight
+argument (`(s - centre) / support`), and edge clamping all match.
+Renormalisation matches too, with one honest caveat. The CPU
+renormalises per axis; the kernel renormalises the 2D product
+`wx * wy` by its sum. The two are algebraically equal because
+the double sum factorises, `(sum of wx) * (sum of wy)`, and both
+sides count clamped duplicate taps per raw tap rather than
+merging them first. The caveat is the near-zero fallback: the
+CPU falls back per axis when one axis weight sum is ~0, the
+kernel falls back to the nearest pixel only when the 2D sum is
+~0. That case needs a weight sum of almost exactly zero, and
+any difference lands inside the documented plus-or-minus 2
+per-channel tolerance, as does float versus double. Nearest is
+the same clamped `floor(centre + 0.5)`. Box blur stays the
+direct `(2r + 1)^2` sum per pixel at radius capped at 128, with
+8x8 thread groups and per-thread global loads. No shared-memory
+tiling is a performance choice, not a correctness one. At radius
+128 the channel sums peak at 255 * 66049, well inside `uint32`,
+and the single final rounding can differ from the CPU separable
+kernel by at most 1 LSB per channel.
+
+Verification for wave 9 ran under the lock file used for all
+wave builds, one translation unit at a time.
+
+- MinGW-w64 with the real `<d3d12.h>`, `-std=c17 -Wall -Wextra
+  -Wpedantic -Wshadow -Wformat=2 -Wconversion -Wsign-conversion
+  -Werror -DFC_GPU_ENABLED`, compiles clean. This covers the
+  `_WIN32` branch, cache included.
+- Linux gcc and clang compile the stub branch clean with and
+  without `-DFC_GPU_ENABLED`, under the same warning flags.
+- An ASan and UBSan stub harness calling both entries on a zeroed
+  image returns `FC_ERR_UNSUPPORTED` with `*out` nulled, exit
+  code 0, no leaks reported.
+- clang-tidy on the Linux stub configuration reports no warnings
+  in this file. It parses the stub branch only, so the MinGW
+  compile above remains the proof for the Windows branch.
+
+Still unverified, and now with a cache to exercise: build under
+MSVC with `/W4 /permissive-` and `/WX`; run both kernels on a
+Windows machine so `D3DCompile`, pipeline creation, and dispatch
+execute for real; hammer `fc_accel` from several threads at once
+so concurrent calls race the cache lock, the pipeline build, and
+the submission lock; validate a recorded command list under the
+D3D12 debug layer; and inject a device removal plus a fence
+timeout to confirm the fallback and the leak-on-timeout path
+behave as written. Until those run green, the Windows path stays
+compile-checked only.

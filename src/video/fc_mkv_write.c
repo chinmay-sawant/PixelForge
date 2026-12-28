@@ -1,11 +1,14 @@
 #include "fc_container_internal.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "framecore/fc_buffer.h"
+#include "framecore/fc_error.h"
 #include "framecore/fc_mkv_write.h"
+#include "framecore/fc_video.h"
 
 /* Matroska remuxer: copies video samples from a parsed MP4/MOV, Matroska/WebM
    or AVI container into a new Matroska file without re-encoding.
@@ -196,6 +199,7 @@ static fc_status_t fc_mkw_append_float64_element(fc_buffer_t *buf, uint32_t id, 
     uint8_t tmp[8];
     size_t i = 0u;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memcpy(&bits, &value, sizeof(bits));
     for (i = 0u; i < 8u; i++) {
         tmp[i] = (uint8_t)((bits >> (unsigned)((7u - i) * 8u)) & 0xFFu);
@@ -380,7 +384,9 @@ fc_status_t fc_video_remux_mkv(const char *input_path, const char *output_path)
     fc_buffer_init(&audio);
     fc_buffer_init(&cluster);
     fc_buffer_init(&block);
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(track_no, 0, sizeof(track_no));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(cursors, 0, sizeof(cursors));
 
     st = fc_mkw_read_entire_file(input_path, &input);

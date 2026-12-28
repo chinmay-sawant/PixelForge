@@ -272,6 +272,24 @@ int main(void)
               "junk codec_private + garbage -> UNSUPPORTED/null");
     }
 
+    /* Wave-9 appends: remaining entry-contract corners on every
+     * build (the checks run before any platform code, so the
+     * expectation is identical on the Linux stub and Windows). */
+    {
+        img = sentinel();
+        st = fc_gpu_d3d11va_decode_frame(NULL, sizeof(kTinyIdr), NULL, 0u, &img);
+        check(st == FC_ERR_INVALID_ARG, "NULL data with nonzero len -> FC_ERR_INVALID_ARG");
+        check(img == NULL, "NULL data with nonzero len leaves *out NULL");
+    }
+    {
+        static const uint8_t kCpOnly[] = {0x01, 0x02, 0x03, 0x04};
+
+        img = sentinel();
+        st = fc_gpu_d3d11va_decode_frame(kTinyIdr, 0u, kCpOnly, sizeof(kCpOnly), &img);
+        check(st == FC_ERR_INVALID_ARG, "zero len with codec_private -> FC_ERR_INVALID_ARG");
+        check(img == NULL, "zero len with codec_private leaves *out NULL");
+    }
+
     if (failures == 0) {
         printf("PASS test_gpu_d3d11va\n");
         return 0;

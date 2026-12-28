@@ -6,6 +6,8 @@
 
 #include "framecore/fc_alloc.h"
 #include "framecore/fc_checked.h"
+#include "framecore/fc_error.h"
+#include "framecore/fc_video.h"
 
 /* ISO-BMFF (MP4/MOV) container parser.
  *
@@ -217,6 +219,7 @@ static void mp4_track_clear(mp4_track_t *track)
     fc_mem_free(NULL, track->sample_sizes);
     fc_mem_free(NULL, track->stsc);
     fc_mem_free(NULL, track->chunk_offsets);
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(track, 0, sizeof(*track));
 }
 
@@ -240,6 +243,7 @@ static fc_status_t mp4_read_box(const mp4_ctx_t *ctx, size_t pos, size_t parent_
         return FC_ERR_TRUNCATED;
     }
     size32 = mp4_u32be(ctx->data + pos);
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memcpy(box->type, ctx->data + pos + 4u, 4u);
     if (size32 == 1u) {
         if (remaining < 16u) {
@@ -352,6 +356,7 @@ static fc_status_t mp4_parse_hdlr(const mp4_ctx_t *ctx, const mp4_box_t *box, mp
         return FC_ERR_INVALID_FORMAT;
     }
     /* version/flags (4) + pre_defined (4) + handler_type (4) */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memcpy(track->handler, ctx->data + payload + 8u, 4u);
     track->have_handler = 1;
     return FC_OK;
@@ -403,18 +408,22 @@ static int mp4_format_private_box(const uint8_t type[4], uint8_t expected[4])
 {
     /* Maps a sample entry format to the name of its configuration box. */
     if (mp4_type_eq(type, "avc1")) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling, bugprone-not-null-terminated-result)
         memcpy(expected, "avcC", 4u);
         return 1;
     }
     if (mp4_type_eq(type, "hev1") || mp4_type_eq(type, "hvc1")) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling, bugprone-not-null-terminated-result)
         memcpy(expected, "hvcC", 4u);
         return 1;
     }
     if (mp4_type_eq(type, "vp08") || mp4_type_eq(type, "vp09")) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling, bugprone-not-null-terminated-result)
         memcpy(expected, "vpcC", 4u);
         return 1;
     }
     if (mp4_type_eq(type, "av01")) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling, bugprone-not-null-terminated-result)
         memcpy(expected, "av1C", 4u);
         return 1;
     }
@@ -1148,6 +1157,7 @@ static fc_status_t mp4_generate_samples(const mp4_ctx_t *ctx, const mp4_track_t 
             if (st != FC_OK) {
                 return st;
             }
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
             memcpy(stsc_copy, track->stsc,
                    track->stsc_count * sizeof(mp4_stsc_entry_t));
             qsort(stsc_copy, track->stsc_count, sizeof(mp4_stsc_entry_t), mp4_stsc_cmp);
@@ -1200,7 +1210,9 @@ static fc_status_t mp4_generate_samples(const mp4_ctx_t *ctx, const mp4_track_t 
         }
     }
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&stts_cursor, 0, sizeof(stts_cursor));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&ctts_cursor, 0, sizeof(ctts_cursor));
     for (chunk = 0; chunk < track->chunk_count; chunk++) {
         uint32_t per_chunk = 0;
@@ -1295,6 +1307,7 @@ static fc_status_t mp4_parse_trak(const mp4_ctx_t *ctx, const mp4_box_t *trak)
     uint32_t stream_index = 0;
     fc_parsed_stream_t *stream = NULL;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&track, 0, sizeof(track));
     while (pos < trak->end) {
         mp4_box_t box;
@@ -1338,6 +1351,7 @@ static fc_status_t mp4_parse_trak(const mp4_ctx_t *ctx, const mp4_box_t *trak)
     stream_index = ctx->out->stream_count;
     ctx->out->stream_count = stream_index + 1u;
     stream = &ctx->out->streams[stream_index];
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&stream->info, 0, sizeof(stream->info));
     stream->info.codec = track.codec;
     stream->info.is_audio = track.format_is_audio ? 1 : 0;

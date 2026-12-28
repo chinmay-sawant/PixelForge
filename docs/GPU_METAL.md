@@ -518,3 +518,221 @@ real tidy warning was suppressed.
 - `fc_device_enumerate()` still reports Metal absent, so
   `fc_accel` will not dispatch here until the hardware validation
   above passes and the probe in `fc_platform_backends.c` changes.
+
+## Wave 9 (completeness pass)
+
+Status is unchanged. **Not compiled against an Apple SDK, not
+run on Apple hardware, not validated.** This wave re-read the
+"remaining work" list, closed the two gaps in it that this file
+can close on its own (the precompiled library path and the fixed
+threadgroup), and audited the argument binding and every
+Objective-C return value. No benchmarks were run.
+`docs/SECURITY_REVIEW2.md` was checked again for Metal items. It
+has none, same as wave 7 recorded.
+
+### Remaining work list, re-audited
+
+- Pipeline caching. Done in wave 6 and still in place: device,
+  library, function and pipeline are created once per process
+  per kernel behind `pthread_once`. The command queue is still
+  created per run and released per run. That is deliberate. Queue
+  creation is cheap next to a dispatch plus
+  `waitUntilCompleted`, and a per-run queue keeps the existing
+  release discipline intact. Caching the queue would add a
+  shared-object surface for no measured gain, and this host
+  cannot measure one.
+- Precompiled libraries. Closed in this wave at the code level,
+  see below. Producing a `.metallib` at build time is still
+  outside this file, since no CMake target here builds one.
+- Separable blur and resize, MPSImage kernels. Unchanged. The
+  wave 6 reasoning stands: the direct kernels sit behind guards
+  (blur radius 128, the tap ceilings) past which the CPU path
+  runs, so a second pass would buy range the fallback already
+  covers.
+- Argument buffers and async completion. Unchanged. The audit
+  below confirms the current `setBuffer`/`setBytes` binding
+  matches both kernels, so argument buffers would only matter
+  if the buffer count grows. Dispatch stays synchronous because
+  the entry points have no completion callback to report to.
+- Resource options. Unchanged since wave 7. Options 0 is
+  `MTLResourceStorageModeShared` with the default CPU cache
+  mode, named and pinned by static asserts.
+- The Metal probe and the libobjc link. Unchanged and outside
+  this file. `fc_device_enumerate()` still reports Metal
+  absent.
+
+### Library fallback chain
+
+Cache creation (in `fc_metal_init_pipeline_cache()`) now tries
+the precompiled path first. It asks the cached device for
+`newDefaultLibrary` through `fc_metal_new_default_library()`.
+A default library counts only when `newFunctionWithName:`
+finds the kernel in it. In that case the runtime MSL compile
+is skipped entirely. In every other case (no default library,
+or a default library without this kernel, which is the common
+case for an unrelated app metallib) the default library is
+released and creation falls through to compiling the embedded
+source with `newLibraryWithSource:options:error:`, exactly as
+before.
+
+One more step covers pipeline creation. If a function from the
+default library yields no pipeline on this device (for example
+a metallib built for another GPU family), that pair is released
+and creation retries once from the embedded source before
+giving up. Locals are nulled as they are released, so the
+shared cleanup path cannot double-release on the retry.
+
+Error capture was already in place from wave 6 and this wave
+kept it intact. A source compile failure records
+`metal library compile failed: <localizedDescription>` in
+`fc_metal_last_error` before the creation pool drains, on both
+the direct source path and the pipeline retry path. A function
+lookup failure on the source path and a final pipeline failure
+record their own context strings the same way. A function miss
+in the default library records nothing, because a miss there
+is the expected case and the source result that follows is the
+one worth keeping. The two `error:` wrappers
+(`fc_metal_new_library()`, `fc_metal_new_pipeline()`) now null
+`*error_out` on entry, so an early return can never leave a
+stale error pointer from an earlier call in the same creation.
+
+Ownership follows the existing rule. `newDefaultLibrary` is a
+`new*` selector, so its result is +1: released on the miss
+paths, cache-retained for the process lifetime on the hit
+path, same as the source-compiled library.
+
+### Threadgroup size from the pipeline
+
+The dispatch no longer assumes 8x8 fits. Each run reads the
+cached pipeline's `maxTotalThreadsPerThreadgroup`
+(`fc_metal_pipeline_max_threads()`, an NSUInteger return read
+through the plain variadic `objc_msgSend` via `uintptr_t`,
+which needs no typed function pointer or extra `memcpy`).
+`fc_metal_threadgroup_side()` then keeps the preferred 8 per
+axis when the reported maximum is at least 64, and otherwise
+takes the largest square side whose square fits the maximum
+(63 allows 7x7, 10 allows 3x3, 1 allows 1x1). The grid in
+`fc_metal_run_rgba()` is rounded up with that same side, so
+the threads dispatched always match the threadgroup the
+kernels early-out against.
+
+Two edge cases fall back instead of dispatching. A nil
+pipeline never reaches the query, because the cached pipeline
+is checked first. A reported maximum of 0 (no usable value)
+returns side 0, which the run maps to `FC_ERR_UNSUPPORTED`
+before any buffer or encoder exists. Resolving the side
+before encoder creation matters: it keeps the failure exit on
+the normal cleanup path instead of draining the autorelease
+pool under an open encoding session.
+
+### Argument binding audit
+
+No change needed. Both MSL signatures match the host binding
+at all three indices. Resize declares `device const uint *`
+at `[[buffer(0)]]` for input, `device uint *` at
+`[[buffer(1)]]` for output, and `constant ResizeParams &` at
+`[[buffer(2)]]`. Blur declares the same shape with
+`BlurParams`. The host binds the input buffer at 0 and the
+output buffer at 1 with `setBuffer:offset:atIndex:`, and sends
+the params struct at 2 with `setBytes:length:atIndex:`. The
+host structs still match the MSL structs field for field,
+pinned by the wave 7 static asserts. The comment at the encode
+site now spells out both signatures next to the binding calls,
+so a future edit that moves an index breaks against a comment
+that says so.
+
+### Error path audit
+
+Every Objective-C return was re-checked against its callers.
+The device, queue, library, function, pipeline, both buffers,
+command buffer, encoder and output `contents` are each
+nil-checked before use, and every failure among them leaves
+the run status at `FC_ERR_UNSUPPORTED`, which is the CPU
+fallback signal. Nil messaging covers the rest: the typed
+encoder setters return quietly on a nil encoder or buffer,
+and `fc_metal_send_id0()` returns nil on a nil receiver, which
+is how the command buffer `error` check and the
+`localizedDescription` read stay safe on failed creations.
+The one case that had to be verified directly also holds:
+`setComputePipelineState:` is only reached with the cached
+pipeline that `fc_metal_cached_pipeline_for()` returned
+non-nil, and `fc_metal_encoder_set_pipeline()` re-checks both
+arguments before sending. The wave 9 additions follow the same
+pattern. The default library and its function are released or
+cache-retained on every path, the threadgroup query returns 0
+on a nil pipeline, and no new exit path skips the pool drain.
+
+### clang-tidy (this file only)
+
+Baseline before this wave, run locked: Linux stub 0 warnings,
+forced Apple 17
+`clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+notices (the bounded `memcpy` and `memset` class documented in
+wave 6) and 2 `misc-include-cleaner` false positives
+(`pthread_once_t`, `pthread_mutex_t` from `<pthread.h>` at the
+top of the same branch, not credited under the forced define
+on Linux headers). After this wave the counts are identical:
+stub 0, forced Apple 17 and 2. The new code added no `memcpy`
+(the threadgroup query uses the direct variadic call) and no
+real warning, so nothing was suppressed for this wave.
+
+### Verification on this host (locked, no benchmarks)
+
+- Linux `gcc` and `clang`, with and without `FC_GPU_ENABLED`,
+  project warning set (`-Wall -Wextra -Wpedantic -Wshadow
+  -Wformat=2 -Wconversion -Wsign-conversion`) plus `-Werror`:
+  clean.
+- Forced `__APPLE__` branch compile (`-D__APPLE__` with
+  `FC_GPU_ENABLED`, both compilers, `-Werror`, `-fsyntax-only`):
+  clean, including the new wrappers. Same limit as before.
+  This type-checks the Apple branch against Linux headers
+  only. It proves nothing about Apple SDK headers, selector
+  signatures on a real device, the NSUInteger return ABI, or
+  runtime behaviour.
+- ASan+UBSan stub harness (own file outside the repo tree,
+  clang with `-fno-sanitize-recover=all`): both stub entries
+  return `FC_ERR_UNSUPPORTED` and clear `*out` for nearest,
+  bilinear, bicubic (mode 2), lanczos and an invalid filter
+  value, and blur radii 0, 1, 128, 1024 and 1025, including
+  NULL `out` and NULL source calls. The Apple branch was not
+  executed.
+
+### Remaining macOS-only verification
+
+Everything in the wave 6 validation plan still stands. This
+wave adds these items to it, in the order a macOS job would
+merge them:
+
+1. Compile `fc_metal.c` on a macOS CI runner with the SDK and
+   the project `-Werror` set, and confirm the Apple branch is
+   the one built. Fix selector or signature mismatches there
+   without weakening warnings.
+2. Confirm `newDefaultLibrary` still returns the bundle
+   default library on current OS versions. It is deprecated
+   in favour of `newDefaultLibraryWithBundle:error:` on newer
+   releases, and a future removal would not break the fallback
+   (the embedded source compile still runs), but the precompiled
+   path would silently never trigger. Test all three shapes:
+   no default library, a default library without these
+   kernels, and one built from the embedded sources, plus the
+   pipeline retry when a precompiled function yields no
+   pipeline on the test device.
+3. Read `maxTotalThreadsPerThreadgroup` back from a real
+   pipeline on each test GPU and confirm the value is sane
+   (at least 64 on all shipping Apple GPUs, so 8x8 should be
+   selected unchanged). A device reporting under 64 cannot be
+   simulated on real hardware, so the clamp itself needs a
+   unit-level check or a logged value from the hardware run.
+4. Run the tolerance matrix against CPU for nearest, bilinear
+   and bicubic resize and for blur radii 0, 1, 2, 7 and 128,
+   asserting max per-channel error within the `fc_accel.h`
+   contract, and confirm the negative cases still fall back
+   (non-RGBA32, lanczos, radius 129, tap ceilings).
+5. Run the leak loop over repeated calls, including the
+   default-library miss path (release) and hit path (cache
+   retain), and the concurrent first-call case for the
+   last-error mutex.
+6. Wire `-lobjc` into the consuming Apple link and confirm a
+   bare command line tool finds a device through the wave 7
+   `dlopen` fallback. Only after steps 1 to 5 pass does the
+   probe in `fc_platform_backends.c` change, and not before.

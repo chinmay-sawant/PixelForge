@@ -43,8 +43,13 @@
  * at runtime with newLibraryWithSource:options:error:, but only
  * once: the device, library, function and compute pipeline are
  * cached for the process lifetime behind pthread_once (wave 6,
- * see fc_metal_cached_pipeline_for()). Precompiled binary
- * libraries remain listed as remaining work in docs/GPU_METAL.md.
+ * see fc_metal_cached_pipeline_for()). Wave 9 adds the precompiled
+ * path ahead of the runtime compile: cache creation first asks the
+ * device for newDefaultLibrary and uses it when it actually holds
+ * the kernel, and only then falls back to compiling the embedded
+ * source. No build step here produces a .metallib yet, so on hosts
+ * whose bundle has no default library that first step simply
+ * misses and the embedded source is compiled as before.
  */
 
 #include <stddef.h>
@@ -298,6 +303,9 @@ static fc_objc_id_t fc_metal_new_library(fc_objc_id_t device, const char *source
     fc_send_library_fn send = NULL;
     void *raw = NULL;
 
+    if (error_out != NULL) {
+        *error_out = NULL;
+    }
     if (device == NULL || source_str == NULL) {
         return NULL;
     }
@@ -311,6 +319,22 @@ static fc_objc_id_t fc_metal_new_library(fc_objc_id_t device, const char *source
     }
     return send(device, fc_metal_sel("newLibraryWithSource:options:error:"), source_str,
                 NULL, error_out);
+}
+
+/* The bundle's precompiled default library (+1, new* create rule in
+ * fc_metal_send_id0 terms: a nil device yields nil, and a device
+ * with no default.metallib yields nil). Wave 9 cache creation tries
+ * this first so a host app/framework that ships a .metallib skips
+ * the runtime MSL compile; the caller must still confirm the
+ * library holds the kernel (fc_metal_new_function) before using it,
+ * because an unrelated default library is the common case, and
+ * must release it when it does not. The selector takes no error
+ * out-param, so a miss here is silent by design and the embedded
+ * source compile below remains the path whose error gets recorded
+ * in fc_metal_last_error. */
+static fc_objc_id_t fc_metal_new_default_library(fc_objc_id_t device)
+{
+    return fc_metal_send_id0(device, "newDefaultLibrary");
 }
 
 static fc_objc_id_t fc_metal_new_function(fc_objc_id_t library, const char *name)
@@ -343,6 +367,9 @@ static fc_objc_id_t fc_metal_new_pipeline(fc_objc_id_t device, fc_objc_id_t func
     fc_send_pipeline_fn send = NULL;
     void *raw = NULL;
 
+    if (error_out != NULL) {
+        *error_out = NULL;
+    }
     if (device == NULL || function == NULL) {
         return NULL;
     }
@@ -356,6 +383,22 @@ static fc_objc_id_t fc_metal_new_pipeline(fc_objc_id_t device, fc_objc_id_t func
     }
     return send(device, fc_metal_sel("newComputePipelineStateWithFunction:error:"),
                 function, error_out);
+}
+
+/* maxTotalThreadsPerThreadgroup of a pipeline state, as NSUInteger
+ * (unsigned long, 8 bytes on LP64 Apple targets, so size_t matches
+ * it there, the same reasoning as fc_metal_size_t above). A no-arg
+ * integer return shares the object-return register, so the plain
+ * variadic objc_msgSend call (routed through uintptr_t) needs no
+ * typed function pointer here. Returns 0 for a nil pipeline; the
+ * caller treats 0 as "cannot size a dispatch" and falls back. */
+static size_t fc_metal_pipeline_max_threads(fc_objc_id_t pipeline)
+{
+    if (pipeline == NULL) {
+        return 0u;
+    }
+    return (size_t)(uintptr_t)objc_msgSend(pipeline,
+                                           fc_metal_sel("maxTotalThreadsPerThreadgroup"));
 }
 
 /* Buffer copying `length` bytes from `bytes`. Options are the
@@ -731,7 +774,39 @@ _Static_assert(offsetof(fc_metal_box_blur_params_t, radius) == 2u * sizeof(uint3
  * whose cost stays linear in the tap count per axis. */
 #define FC_METAL_MAX_BICUBIC_TAPS 16384.0
 
+/* Preferred threadgroup side: 8x8 = 64 threads. Wave 9 clamps this
+ * per pipeline (fc_metal_threadgroup_side below) so a device whose
+ * pipeline reports fewer than 64 total threads still dispatches a
+ * valid, smaller square threadgroup instead of one Metal would
+ * reject at encode time. */
 #define FC_METAL_THREADGROUP 8u
+
+/* Square threadgroup side for one pipeline: FC_METAL_THREADGROUP
+ * when the pipeline allows at least 64 threads, else the largest
+ * side whose square fits the pipeline's own reported maximum.
+ * Returns 0 when the pipeline reports no usable maximum, which
+ * fc_metal_run_rgba maps to FC_ERR_UNSUPPORTED before any encoder
+ * exists. The clamp branch only runs below 64, so the loop is
+ * bounded by 8 iterations and cannot overflow. */
+static size_t fc_metal_threadgroup_side(fc_objc_id_t pipeline)
+{
+    size_t max_total = fc_metal_pipeline_max_threads(pipeline);
+    size_t side = (size_t)FC_METAL_THREADGROUP;
+
+    if (max_total == 0u) {
+        return 0u;
+    }
+    if (max_total < side * side) {
+        size_t s = 0u;
+
+        while ((s + 1u) * (s + 1u) <= max_total) {
+            s++;
+        }
+        side = s;
+    }
+    return side;
+}
+
 /* Same direct-cost reasoning as the (2r+1)^2 blur loop: beyond
  * this radius the CPU separable prefix-sum kernel is the better
  * implementation, so the caller falls back to it. */
@@ -886,23 +961,65 @@ static void fc_metal_init_pipeline_cache(int slot)
     fc_objc_id_t function = NULL;
     fc_objc_id_t pipeline = NULL;
     fc_objc_id_t error = NULL;
+    int used_default_library = 0;
 
     (void)pthread_once(&fc_metal_device_once, fc_metal_init_cached_device);
     if (fc_metal_cached_device == NULL) {
         return; /* note already recorded by the device init */
     }
     pool = fc_metal_pool_begin();
-    library = fc_metal_new_library(fc_metal_cached_device, source, &error);
-    if (library == NULL) {
-        fc_metal_note_error("metal library compile failed", error);
-        goto cleanup;
+    /* Library fallback chain (wave 9). A precompiled default library
+     * that actually holds this kernel wins and skips the runtime
+     * MSL compile; anything else (no default library, or an
+     * unrelated one without the kernel) releases it and falls
+     * through to compiling the embedded source, whose NSError is
+     * the one recorded in fc_metal_last_error. Only a function
+     * found in the default library counts as using it. */
+    library = fc_metal_new_default_library(fc_metal_cached_device);
+    if (library != NULL) {
+        function = fc_metal_new_function(library, kernel_name);
+        if (function == NULL) {
+            fc_metal_release(library);
+            library = NULL;
+        } else {
+            used_default_library = 1;
+        }
     }
-    function = fc_metal_new_function(library, kernel_name);
-    if (function == NULL) {
-        fc_metal_note_error("metal function lookup failed", NULL);
-        goto cleanup;
+    if (library == NULL) {
+        library = fc_metal_new_library(fc_metal_cached_device, source, &error);
+        if (library == NULL) {
+            fc_metal_note_error("metal library compile failed", error);
+            goto cleanup;
+        }
+        function = fc_metal_new_function(library, kernel_name);
+        if (function == NULL) {
+            fc_metal_note_error("metal function lookup failed", NULL);
+            goto cleanup;
+        }
     }
     pipeline = fc_metal_new_pipeline(fc_metal_cached_device, function, &error);
+    if (pipeline == NULL && used_default_library) {
+        /* The precompiled function yielded no pipeline on this
+         * device (for example a metallib built for another GPU
+         * family): discard that pair and retry once from the
+         * embedded source before giving up. The locals are nulled
+         * as they are released so cleanup cannot double-release. */
+        fc_metal_release(function);
+        function = NULL;
+        fc_metal_release(library);
+        library = NULL;
+        library = fc_metal_new_library(fc_metal_cached_device, source, &error);
+        if (library == NULL) {
+            fc_metal_note_error("metal library compile failed", error);
+            goto cleanup;
+        }
+        function = fc_metal_new_function(library, kernel_name);
+        if (function == NULL) {
+            fc_metal_note_error("metal function lookup failed", NULL);
+            goto cleanup;
+        }
+        pipeline = fc_metal_new_pipeline(fc_metal_cached_device, function, &error);
+    }
     if (pipeline == NULL) {
         fc_metal_note_error("metal pipeline creation failed", error);
         goto cleanup;
@@ -989,7 +1106,8 @@ static fc_status_t fc_metal_validate_rgba_src(const fc_image_t *src)
  * canonical source by kernel_name.
  *
  * Every failure to obtain a device, queue, library, pipeline or
- * buffer maps to FC_ERR_UNSUPPORTED (or FC_ERR_OOM for the
+ * buffer, and a pipeline reporting no usable threadgroup maximum,
+ * maps to FC_ERR_UNSUPPORTED (or FC_ERR_OOM for the
  * staging allocation) so the dispatch layer falls back to CPU
  * instead of failing the operation. The borrowed cached device/
  * library/function/pipeline are deliberately NOT released here
@@ -1015,6 +1133,7 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
     size_t packed_row = 0u;
     size_t src_bytes = 0u;
     size_t dst_bytes = 0u;
+    size_t tg_side = 0u;
     uint32_t y = 0u;
 
     if (src == NULL || dst == NULL || msl_source == NULL || kernel_name == NULL ||
@@ -1060,6 +1179,16 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
     if (device == NULL) {
         goto done; /* unreachable when pipeline succeeded */
     }
+    /* Threadgroup side from the pipeline's own reported maximum
+     * (wave 9). Resolved here, before any encoder exists, so the
+     * zero case (no usable maximum) can fall back through done:
+     * with an open encoder that path would drain the pool under
+     * an un-ended encoding session. The pipeline is non-nil here,
+     * checked above. */
+    tg_side = fc_metal_threadgroup_side(pipeline);
+    if (tg_side == 0u) {
+        goto done;
+    }
     queue = fc_metal_send_id0(device, "newCommandQueue");
     if (queue == NULL) {
         goto done;
@@ -1088,17 +1217,22 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
         fc_metal_size_t group;
         fc_metal_size_t grid;
 
-        group.width = FC_METAL_THREADGROUP;
-        group.height = FC_METAL_THREADGROUP;
+        group.width = tg_side;
+        group.height = tg_side;
         group.depth = 1u;
-        grid.width = (size_t)((dst->width + FC_METAL_THREADGROUP - 1u) / FC_METAL_THREADGROUP);
-        grid.height =
-            (size_t)((dst->height + FC_METAL_THREADGROUP - 1u) / FC_METAL_THREADGROUP);
+        grid.width = ((size_t)dst->width + tg_side - 1u) / tg_side;
+        grid.height = ((size_t)dst->height + tg_side - 1u) / tg_side;
         grid.depth = 1u;
 
         /* Buffer indices must stay in step with the [[buffer(n)]]
-         * attributes in both kernels: 0 = input, 1 = output,
-         * 2 = params (sent with setBytes, which copies them). */
+         * attributes in both kernels, checked in the wave 9 audit:
+         * resize declares device const uint* [[buffer(0)]] in,
+         * device uint* [[buffer(1)]] out, constant ResizeParams&
+         * [[buffer(2)]]; blur declares the same shape with
+         * BlurParams at (2). The host binds in_buffer at 0,
+         * out_buffer at 1 and params (via setBytes, which copies
+         * them) at 2. Pipeline is the non-nil cached state checked
+         * above, so setComputePipelineState never receives nil. */
         fc_metal_encoder_set_pipeline(encoder, pipeline);
         fc_metal_encoder_set_buffer(encoder, in_buffer, 0u);
         fc_metal_encoder_set_buffer(encoder, out_buffer, 1u);

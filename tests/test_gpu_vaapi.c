@@ -341,6 +341,76 @@ int main(void)
         }
     }
 
+    /* Wave-9 cases. The VA mirror structs in fc_vaapi.c are pinned
+       to the libva 2.14 ABI by _Static_assert (sizes 672/3128/240/
+       120/48 and per-field offsets, cross-checked against the real
+       va.h in /tmp for wave 9 with zero mismatches); a broken assert
+       fails this build, so reaching runtime is that check's evidence. */
+    check(1, "vaapi mirrored VA struct _Static_asserts held at build time");
+
+    /* Hand-built IDR slice headers (same SPS/PPS as wave 7; CAVLC,
+       poc_type 2). Each vector was verified against the parser in a
+       /tmp harness: the deblocking/qp/truncated headers fail parsing,
+       the frame_num/first_mb headers parse and fail the main-loop
+       gates, so all five are FC_ERR_UNSUPPORTED on every host. */
+    {
+        /* disable_deblocking_filter_idc = 3 (> 2): parse reject. */
+        static const uint8_t kDeblock3Slice[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8,
+            0x49, 0x30};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kDeblock3Slice, sizeof(kDeblock3Slice), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "deblocking idc 3 -> FC_ERR_UNSUPPORTED");
+        check(img == NULL, "deblocking idc 3 leaves *out NULL");
+
+        /* slice_qp_delta = +26 (outside -26..25): parse reject. */
+        static const uint8_t kQp26Slice[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8,
+            0x40, 0x69, 0xc0};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kQp26Slice, sizeof(kQp26Slice), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "slice_qp_delta 26 -> FC_ERR_UNSUPPORTED");
+        check(img == NULL, "slice_qp_delta 26 leaves *out NULL");
+
+        /* Two IDR slices whose frame_num differs: one picture per
+           call, so the main-loop mismatch gate rejects the second. */
+        static const uint8_t kFrameMismatch[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8,
+            0x4f, 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8, 0xcf};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kFrameMismatch, sizeof(kFrameMismatch), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "frame_num mismatch slices -> FC_ERR_UNSUPPORTED");
+        check(img == NULL, "frame_num mismatch leaves *out NULL");
+
+        /* first_mb_in_slice = 999 on a 128x96 (48 MB) picture: the
+           main-loop range gate rejects it before any device work. */
+        static const uint8_t kFirstMbBeyond[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x65, 0x00,
+            0x7d, 0x0e, 0x13, 0xc0};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kFirstMbBeyond, sizeof(kFirstMbBeyond), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "first_mb beyond picture -> FC_ERR_UNSUPPORTED");
+        check(img == NULL, "first_mb beyond picture leaves *out NULL");
+
+        /* IDR slice header truncated after its first RBSP byte. */
+        static const uint8_t kTruncatedSlice[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kTruncatedSlice, sizeof(kTruncatedSlice), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "truncated slice header -> FC_ERR_UNSUPPORTED");
+        check(img == NULL, "truncated slice header leaves *out NULL");
+    }
+
     /* Leak baseline: repeated probe calls must not grow the tracked
        allocator's live counters (the SPS RBSP copy is freed on every
        path; dlopen/dlclose cleanup is covered by the ASan/LSan

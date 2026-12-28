@@ -136,3 +136,174 @@ required next step, not a formality.
 - Harness on Linux: entry point returns `FC_ERR_UNSUPPORTED` for
   valid input and `FC_ERR_INVALID_ARG` for `NULL` data/`out`, under
   ASan.
+
+## Wave 9 completeness audit (DXVA field-by-field)
+
+Audit of `fc_d3d_fill_pic_params`, the submit descriptors and the
+readback path in `src/gpu/fc_d3d11va.c` against mingw-w64
+`<dxva.h>` (`DXVA_PicParams_H264`, lines 134-195),
+`<d3d11.h>` (`D3D11_VIDEO_DECODER_BUFFER_*`, lines 830-840 and
+2286-2301) and `<dxva2api.h>` (lines 105-106), cross-checked
+against FFmpeg master `libavcodec/dxva2_h264.c`. Verdicts:
+
+1. **`DXVA_PicParams_H264` -- correct, no field unaccounted.**
+   `fc_d3d_fill_pic_params` memsets the whole struct, then sets or
+   deliberately zeroes every field:
+   - `wFrameWidthInMbsMinus1`/`wFrameHeightInMbsMinus1` =
+     coded MB dims minus 1 (`mb_width-1`, `mb_height_map-1`; the
+     parser enforces `frame_mbs_only=1`, so map height is frame
+     height). Correct.
+   - `CurrPic.bPicEntry = 0` (index 7 bits 0, `AssociatedFlag` 0).
+     Consistent across both sites read together: the decoder
+     texture is an NV12 array whose output view uses
+     `ArraySlice = 0`, and `DecoderBeginFrame` submits that view,
+     so surface index 0 is exactly array slice 0.
+   - `num_ref_frames` = SPS `max_num_ref_frames`. Correct.
+   - `wBitFields` manual shifts match the header union order bit
+     for bit (and FFmpeg's packing expression): 0
+     `field_pic_flag`, 1 `MbaffFrameFlag`, 2
+     `residual_colour_transform_flag`, 3 `sp_for_switch_flag`,
+     4-5 `chroma_format_idc`, 6 `RefPicFlag`, 7
+     `constrained_intra_pred_flag`, 8 `weighted_pred_flag`,
+     9-10 `weighted_bipred_idc`, 11 `MbsConsecutiveFlag`, 12
+     `frame_mbs_only_flag`, 13 `transform_8x8_mode_flag`, 14
+     `MinLumaBipredSize8x8Flag`, 15 `IntraPicFlag`. Bits 0/1/3
+     stay 0 by construction (frame pictures only, interlace/MBAFF
+     rejected in the SPS parser, I slices only).
+   - Bit 2 is the SPS `qpprime_y_zero_transform_bypass_flag`
+     (the flag FFmpeg passes as `residual_color_transform_flag`).
+   - `weighted_bipred_idc` (bits 9-10) is a direct passthrough of
+     the 2-bit PPS value (0 = default, 1 = explicitly signalled,
+     2 = implicit; 3 is reserved in H.264 and the parser passes
+     it through masked, as FFmpeg does). Irrelevant for I slices
+     but correctly supplied.
+   - `transform_8x8_mode_flag` (bit 13) is a passthrough of PPS
+     `transform_8x8_mode`. **1 is a supported path, not an
+     unsupported one:** the PPS parser accepts it and the QMatrix
+     buffer always carries the default 8x8 intra/inter lists, so
+     a High-profile 8x8-DCT I slice decodes through the same code.
+     Baseline PPSs have no trailing field and parse as 0.
+   - `MinLumaBipredSize8x8Flag` (bit 14) = `level_idc >= 31`,
+     identical to FFmpeg's expression.
+   - `bit_depth_*_minus8` from the SPS (parser admits only 0);
+     `Reserved16Bits = 3` (the DXVA-recommended zig-zag mode,
+     paired with the QMatrix permutation; FFmpeg's driver
+     workarounds -- 0 for old zig-zag drivers, `0x34c` for Intel
+     ClearVideo -- are not detected, a runtime caveat only);
+     `StatusReportFeedbackNumber = 1` (single stateless AU).
+   - `RefFrameList[16]` all `0xFF` (unused sentinel), with
+     `FieldOrderCntList[16][2]`, `FrameNumList[16]`,
+     `UsedForReferenceFlags` and `NonExistingFrameFlags` all 0 --
+     the same zeroing FFmpeg applies to unused slots. Consistent
+     with the slice structs, whose `RefPicList[2][32]` are also
+     all `0xFF`: no reference surface index is ever named.
+   - `CurrFieldOrderCnt[2]`: POC type 0 = `poc_lsb` /
+     `+delta_poc_bottom`; type 1 = `delta_poc0` / `+delta_poc1`
+     (zero when `delta_always_zero`); type 2 = `2*frame_num`
+     for both. FFmpeg leaves frame-picture POCs at 0; ours
+     supplies the top/bottom field POCs. With no reference
+     list this is informational for intra decode either way.
+   - `pic_init_qs_minus26`, `chroma_qp_index_offset`,
+     `second_chroma_qp_index_offset`, `ContinuationFlag = 1`,
+     `pic_init_qp_minus26`, `num_ref_idx_l0/l1_active_minus1`
+     (PPS defaults) -- all from the PPS. `Reserved8BitsA/B = 0`.
+   - `frame_num`, `log2_max_frame_num_minus4`,
+     `pic_order_cnt_type`, `log2_max_pic_order_cnt_lsb_minus4`
+     (only for POC type 0, else 0), `delta_pic_order_always_zero_flag`
+     (only type 1, else 0), `direct_8x8_inference_flag`,
+     `entropy_coding_mode_flag`, `pic_order_present_flag`
+     (= PPS bottom-field POC present), `num_slice_groups_minus1`
+     (parser enforces 0), `slice_group_map_type = 0`,
+     `deblocking_filter_control_present_flag`,
+     `redundant_pic_cnt_present_flag`,
+     `slice_group_change_rate_minus1 = 0`, `SliceGroupMap[810]`
+     zero -- every remaining field is set or accounted zero.
+2. **Submit descriptors and `BitOffsetToSliceData` -- correct to
+   the evidence available; one precisely-stated uncertainty.**
+   - `BufferType` values are the named `d3d11.h` enum members
+     everywhere (no numeric literals):
+     `PICTURE_PARAMETERS` 0, `INVERSE_QUANTIZATION_MATRIX` 4,
+     `SLICE_CONTROL` 5, `BITSTREAM` 6. Descriptors are memset to
+     0, then `BufferType`/`DataSize`/`NumMBsInBuffer` (= coded MB
+     count) are set; `BufferIndex`, `DataOffset`, `Width`,
+     `Height`, `Stride` and the encryption fields stay 0.
+   - The GPU bitstream buffer holds, per slice,
+     `00 00 01` + NAL header byte + raw payload (emulation
+     prevention bytes retained), and `BitOffsetToSliceData` is
+     the RBSP-relative bit count from the first `slice_header`
+     bit (i.e. after the header byte) to the first `slice_data`
+     bit, with EP bytes before `slice_data` excluded. CABAC
+     rounds up past `cabac_alignment_one_bit` (offset % 8 == 0);
+     CAVLC keeps the exact bit count. This equals FFmpeg's
+     `get_bits_count(&sl->gb) - 8` in `fill_slice_long` (its
+     reader counts the 8-bit NAL header; ours starts after it).
+   - **Uncertainty:** mingw `<dxva.h>` declares the field with
+     no comment (line 210 is the bare member), so the in-tree
+     header cannot confirm the semantics. The choice rests on
+     the DXVA-spec byte-location formula (driver adds the
+     4 start-code/header bytes plus the EP count K to
+     `offset >> 3`) and FFmpeg behaviour. If a driver instead
+     expected the offset to include the NAL header byte (+8) or
+     to count EP bytes as bits, the CAVLC tiny-IDR decode would
+     mislocate `slice_data` by a byte -- the Windows runtime
+     test below discriminates exactly this.
+3. **Fence query -- correct, kept.** Bounded poll of 200 attempts
+   with `Sleep(2)` (~400 ms worst case): `S_OK` = signalled,
+   `S_FALSE` = still pending (loop), any other HRESULT,
+   query-creation failure or exhausting the cap returns failure
+   and the caller maps to `FC_ERR_UNSUPPORTED` rather than
+   submitting possibly stale buffers ("GetData status handling"
+   is the `S_OK`/`S_FALSE` distinction above; `GetData` with a
+   NULL buffer/0 size is the correct EVENT-query poll). One
+   harmless wart: a sleep also runs after the final failed poll.
+4. **VP blit and readback -- correct.** The source rect is set
+   only when cropping is present; units are luma samples of the
+   coded surface, `left`/`top` are the stored crops (already
+   multiplied by the 2-sample crop unit in the SPS parser),
+   `right = left + display_width`, `bottom = top +
+   display_height` (equivalently coded minus opposite crop); the
+   even-origin guard at decode entry documents the NV12
+   alignment. The staging pitch guard is present:
+   `RowPitch < display_width*4` is rejected before copying, rows
+   are copied individually through `RowPitch` (never a flat
+   `width*height*4` memcpy), and the `goto done` path unmaps via
+   the `mapped` flag.
+5. **Profile GUID -- fixed this wave.** The hand-transcribed
+   `fc_d3d_guid_h264_vld` constant is gone. The file now includes
+   `<d3d9.h>` (required first: `<dxva2api.h>` names `D3DFORMAT`/
+   `D3DPOOL`; mingw rejects the header without it, verified)
+   then `<dxva2api.h>`, and uses the header macro
+   `DXVA2_ModeH264_VLD_NoFGT` (alias of `DXVA2_ModeH264_E`,
+   `1b81be68-a0c7-11d3-b984-00c04f2e73c5`) at all three sites:
+   the `GetVideoDecoderProfile` enumeration compare (memcmp),
+   `decoder_desc.Guid`, and the output view's `DecodeProfile`.
+   The old transcription was byte-identical to the header value,
+   so behaviour is unchanged; the transcription risk is removed.
+   Note the same `<d3d9.h>`-first include order will be needed
+   with the MS SDK header.
+
+Wave-9 tests/verification: minGW-w64 `-Wall -Wextra -Werror`
+compile of the `_WIN32` block and of
+`tests/test_gpu_d3d11va.c` clean (with `FC_GPU_ENABLED` and the
+new `<dxva2api.h>` include); Linux stub test passes in the normal
+build and in an ASan build, including two appended entry-contract
+checks (NULL `data` with nonzero length, and zero length with a
+non-NULL `codec_private`, both `FC_ERR_INVALID_ARG` with
+`*out == NULL` on every build); `clang-format` clean on both
+files.
+
+Remaining Windows-runtime steps (no Windows runner here):
+
+- Decode the tiny baseline CAVLC IDR to `FC_OK` with a red centre
+  pixel -- discriminates the `BitOffsetToSliceData` reading in
+  item 2, plus the +4 start-code/header accounting.
+- Decode a CABAC I-slice stream (exercises the byte-aligned
+  offset) and a High-profile `transform_8x8_mode=1` stream
+  (exercises bit 13 plus the 8x8 QMatrix lists).
+- Decode a cropped stream and check the VP source rect lands on
+  the displayed area; check a staging `RowPitch > width*4`
+  (driver-aligned rows) copies correctly.
+- Re-verify `<dxva2api.h>`/`<d3d9.h>` include order and the
+  `DXVA2_ModeH264_VLD_NoFGT` spelling under MSVC + MS SDK
+  headers; consider detecting the `Reserved16Bits` driver
+  workarounds (0 / `0x34c`) if a runtime driver misbehaves.

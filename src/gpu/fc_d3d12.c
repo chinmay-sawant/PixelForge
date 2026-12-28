@@ -1,3 +1,12 @@
+/* Must precede every include: MinGW headers reached through the
+   framecore headers below default _WIN32_WINNT to 0x0502, which
+   hides the SRW lock APIs the process-lifetime cache uses. */
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#endif
+
 #include "fc_accel_internal.h"
 #include "framecore/fc_error.h"
 #include "framecore/fc_image.h"
@@ -69,10 +78,15 @@
  * the direct (2r+1)^2 form, capped at radius 128 on the host side;
  * larger radii fall back to the CPU separable kernel.
  *
- * Per-call setup cost is accepted for now: the device, queue, root
- * signature, shader compile, and pipeline are created and released
- * on every call, with no caching. Caching them later needs a
- * thread-safety plan, since fc_accel entries can run on any thread.
+ * Process-lifetime cache: the DLL handles, factory, adapter,
+ * device, queue, fence, and root signature are created once behind
+ * an SRW lock and never released, and each pipeline state is built
+ * at most once per kernel per process. Per-call setup cost (device
+ * creation plus runtime shader compilation, tens to hundreds of
+ * milliseconds) would otherwise make this path unusable from
+ * fc_accel. Committed buffers, the descriptor heap, allocator,
+ * command list, and event stay per-call. See the cache section
+ * below for the thread-safety argument.
  *
  * Everywhere else (not _WIN32, or FC_GPU_ENABLED undefined) the
  * entries are the old stubs: *out is nulled when non-NULL and
@@ -100,6 +114,10 @@
 /* Header signatures for the entry points resolved by name at runtime.
    PFN_D3D12_CREATE_DEVICE and pD3DCompile come from the headers; the
    other two spell the header prototypes with header types. */
+/* Root-constant count shared by the root signature builder, the
+   cbuffer in both HLSL sources, and fc_d3d12_params_t below. */
+#define FC_D3D12_PARAM_COUNT 5u
+
 typedef HRESULT(WINAPI *fc_d3d12_create_dxgi_factory1_fn)(REFIID riid, void **factory_out);
 typedef HRESULT(WINAPI *fc_d3d12_serialize_root_signature_fn)(
     const D3D12_ROOT_SIGNATURE_DESC *root_signature_desc, D3D_ROOT_SIGNATURE_VERSION version,
@@ -286,6 +304,317 @@ static HRESULT fc_d3d12_compile_shader(pD3DCompile compile, const char *source,
     return S_OK;
 }
 
+/* Root signature shared by both kernels: SRV table (t0), UAV table
+   (u0), five 32-bit root constants (b0). The ranges and the constant
+   count are the whole contract with the HLSL below, so they live in
+   exactly one place here. */
+static HRESULT fc_d3d12_create_root_signature(ID3D12Device *device,
+                                              fc_d3d12_serialize_root_signature_fn serialize_root,
+                                              ID3D12RootSignature **signature_out)
+{
+    D3D12_DESCRIPTOR_RANGE srv_range;
+    D3D12_DESCRIPTOR_RANGE uav_range;
+    D3D12_ROOT_PARAMETER root_params[3];
+    D3D12_ROOT_SIGNATURE_DESC root_desc;
+    ID3DBlob *root_blob = NULL;
+    ID3DBlob *root_error = NULL;
+    HRESULT hr = E_FAIL;
+
+    if (device == NULL || serialize_root == NULL || signature_out == NULL) {
+        return E_INVALIDARG;
+    }
+    *signature_out = NULL;
+
+    memset(&srv_range, 0, sizeof(srv_range));
+    srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range.NumDescriptors = 1u;
+    srv_range.BaseShaderRegister = 0u;
+    srv_range.RegisterSpace = 0u;
+    srv_range.OffsetInDescriptorsFromTableStart = 0u;
+
+    memset(&uav_range, 0, sizeof(uav_range));
+    uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uav_range.NumDescriptors = 1u;
+    uav_range.BaseShaderRegister = 0u;
+    uav_range.RegisterSpace = 0u;
+    uav_range.OffsetInDescriptorsFromTableStart = 0u;
+
+    memset(&root_params[0], 0, sizeof(root_params[0]));
+    root_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    root_params[0].DescriptorTable.NumDescriptorRanges = 1u;
+    root_params[0].DescriptorTable.pDescriptorRanges = &srv_range;
+    root_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    memset(&root_params[1], 0, sizeof(root_params[1]));
+    root_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    root_params[1].DescriptorTable.NumDescriptorRanges = 1u;
+    root_params[1].DescriptorTable.pDescriptorRanges = &uav_range;
+    root_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    memset(&root_params[2], 0, sizeof(root_params[2]));
+    root_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_params[2].Constants.ShaderRegister = 0u;
+    root_params[2].Constants.RegisterSpace = 0u;
+    root_params[2].Constants.Num32BitValues = FC_D3D12_PARAM_COUNT;
+    root_params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    memset(&root_desc, 0, sizeof(root_desc));
+    root_desc.NumParameters = 3u;
+    root_desc.pParameters = root_params;
+    root_desc.NumStaticSamplers = 0u;
+    root_desc.pStaticSamplers = NULL;
+    root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    hr = serialize_root(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &root_blob, &root_error);
+    if (root_error != NULL) {
+        fc_d3d12_blob_release(root_error);
+    }
+    if (FAILED(hr) || root_blob == NULL) {
+        if (root_blob != NULL) {
+            fc_d3d12_blob_release(root_blob);
+        }
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    hr = ID3D12Device_CreateRootSignature(device, 0u, fc_d3d12_blob_data(root_blob),
+                                          fc_d3d12_blob_size(root_blob),
+                                          &IID_ID3D12RootSignature, (void **)signature_out);
+    fc_d3d12_blob_release(root_blob);
+    if (FAILED(hr) || *signature_out == NULL) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return S_OK;
+}
+
+/* Compile one kernel and build its pipeline state against the cached
+   root signature. CreateComputePipelineState copies the shader
+   bytecode, so the blob is released here on every path. */
+static HRESULT fc_d3d12_create_pipeline(ID3D12Device *device, ID3D12RootSignature *root_signature,
+                                        pD3DCompile compile, const char *source,
+                                        ID3D12PipelineState **pipeline_out)
+{
+    ID3DBlob *shader_blob = NULL;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc;
+    HRESULT hr = E_FAIL;
+
+    if (device == NULL || root_signature == NULL || compile == NULL || source == NULL ||
+        pipeline_out == NULL) {
+        return E_INVALIDARG;
+    }
+    *pipeline_out = NULL;
+
+    hr = fc_d3d12_compile_shader(compile, source, &shader_blob);
+    if (FAILED(hr) || shader_blob == NULL) {
+        if (shader_blob != NULL) {
+            fc_d3d12_blob_release(shader_blob);
+        }
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    memset(&pipeline_desc, 0, sizeof(pipeline_desc));
+    pipeline_desc.pRootSignature = root_signature;
+    pipeline_desc.CS.pShaderBytecode = fc_d3d12_blob_data(shader_blob);
+    pipeline_desc.CS.BytecodeLength = fc_d3d12_blob_size(shader_blob);
+    pipeline_desc.NodeMask = 0u;
+    pipeline_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+    hr = ID3D12Device_CreateComputePipelineState(device, &pipeline_desc,
+                                                  &IID_ID3D12PipelineState, (void **)pipeline_out);
+    fc_d3d12_blob_release(shader_blob);
+    if (FAILED(hr) || *pipeline_out == NULL) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Process-lifetime cache.                                            */
+/*                                                                    */
+/* Device creation plus runtime shader compilation cost tens to      */
+/* hundreds of milliseconds on Windows, which once per call would    */
+/* make the accel path unusable. The DLL handles, factory, adapter,  */
+/* device, queue, fence, and root signature are therefore built      */
+/* once behind fc_d3d12_cache_lock and never released; the OS        */
+/* reclaims them at process exit, which also removes every           */
+/* release-ordering question for objects concurrent calls share.     */
+/* Each pipeline state is built at most once per kernel per process  */
+/* under the same lock. Per-call objects (allocator, command list,   */
+/* event, committed buffers, descriptor heap) are still created and  */
+/* released per call, because a command allocator and list cannot    */
+/* be shared between concurrent submissions.                          */
+/*                                                                    */
+/* Thread safety: ID3D12Device creation methods, command queue       */
+/* ExecuteCommandLists/Signal, fence accessors, and pipeline state   */
+/* use are thread-safe in D3D12. Cache fields are immutable once     */
+/* the cache is ready, so callers copy a snapshot under the lock     */
+/* and use it after releasing the lock; the borrowed pipeline        */
+/* pointer is safe on the same terms. Submission is serialised by    */
+/* fc_d3d12_submit_lock so fence values are incremented, executed,   */
+/* and signalled in the same order on the shared queue.              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    HMODULE dxgi_module;
+    HMODULE d3d12_module;
+    HMODULE compiler_module;
+    pD3DCompile compile_shader;
+    IDXGIFactory1 *factory;
+    IDXGIAdapter1 *adapter;
+    ID3D12Device *device;
+    ID3D12CommandQueue *queue;
+    ID3D12Fence *fence;
+    ID3D12RootSignature *root_signature;
+    ID3D12PipelineState *resize_pipeline;
+    ID3D12PipelineState *blur_pipeline;
+} fc_d3d12_cache_t;
+
+static fc_d3d12_cache_t fc_d3d12_cache;
+static SRWLOCK fc_d3d12_cache_lock = SRWLOCK_INIT;
+static SRWLOCK fc_d3d12_submit_lock = SRWLOCK_INIT;
+/* Guarded by fc_d3d12_cache_lock: 0 = untried, 1 = ready, 2 = failed.
+   The failed state latches on purpose: a missing DLL, adapter, or
+   feature level does not heal mid-process, so one failed attempt per
+   process beats a device-create attempt on every call. */
+static int fc_d3d12_cache_state = 0;
+static int fc_d3d12_resize_pipeline_failed = 0;
+static int fc_d3d12_blur_pipeline_failed = 0;
+static volatile LONG64 fc_d3d12_fence_counter = 0;
+
+/* Runs with fc_d3d12_cache_lock held. On failure, whatever was built
+   stays in the cache struct unused: the latched failed state means
+   nothing references the bundle again, and process exit reclaims
+   the objects, so no release ordering is needed on this path. */
+static int fc_d3d12_cache_fill_locked(void)
+{
+    fc_d3d12_create_dxgi_factory1_fn create_factory = NULL;
+    PFN_D3D12_CREATE_DEVICE create_device_fn = NULL;
+    fc_d3d12_serialize_root_signature_fn serialize_root = NULL;
+    pD3DCompile compile_fn = NULL;
+    D3D12_COMMAND_QUEUE_DESC queue_desc;
+    HRESULT hr = E_FAIL;
+
+    /* dxgi.dll, d3d12.dll, and d3dcompiler_47.dll are inbox DLLs in
+       System32 on Windows 10 and later. LOAD_LIBRARY_SEARCH_SYSTEM32
+       restricts the search to System32, blocking DLL search-order
+       hijacking from the application directory or PATH. */
+    fc_d3d12_cache.dxgi_module =
+        LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    fc_d3d12_cache.d3d12_module =
+        LoadLibraryExW(L"d3d12.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    fc_d3d12_cache.compiler_module =
+        LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (fc_d3d12_cache.dxgi_module == NULL || fc_d3d12_cache.d3d12_module == NULL ||
+        fc_d3d12_cache.compiler_module == NULL) {
+        return 0;
+    }
+    if (!fc_d3d12_load_proc(fc_d3d12_cache.dxgi_module, "CreateDXGIFactory1", &create_factory,
+                            sizeof(create_factory)) ||
+        !fc_d3d12_load_proc(fc_d3d12_cache.d3d12_module, "D3D12CreateDevice", &create_device_fn,
+                            sizeof(create_device_fn)) ||
+        !fc_d3d12_load_proc(fc_d3d12_cache.d3d12_module, "D3D12SerializeRootSignature",
+                            &serialize_root, sizeof(serialize_root)) ||
+        !fc_d3d12_load_proc(fc_d3d12_cache.compiler_module, "D3DCompile", &compile_fn,
+                            sizeof(compile_fn))) {
+        return 0;
+    }
+    fc_d3d12_cache.compile_shader = compile_fn;
+
+    hr = fc_d3d12_acquire_device(create_factory, create_device_fn, &fc_d3d12_cache.factory,
+                                 &fc_d3d12_cache.adapter, &fc_d3d12_cache.device);
+    if (FAILED(hr) || fc_d3d12_cache.device == NULL) {
+        return 0;
+    }
+
+    memset(&queue_desc, 0, sizeof(queue_desc));
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    queue_desc.NodeMask = 0u;
+    hr = ID3D12Device_CreateCommandQueue(fc_d3d12_cache.device, &queue_desc,
+                                          &IID_ID3D12CommandQueue, (void **)&fc_d3d12_cache.queue);
+    if (FAILED(hr) || fc_d3d12_cache.queue == NULL) {
+        return 0;
+    }
+
+    hr = ID3D12Device_CreateFence(fc_d3d12_cache.device, (UINT64)0, D3D12_FENCE_FLAG_NONE,
+                                   &IID_ID3D12Fence, (void **)&fc_d3d12_cache.fence);
+    if (FAILED(hr) || fc_d3d12_cache.fence == NULL) {
+        return 0;
+    }
+
+    hr = fc_d3d12_create_root_signature(fc_d3d12_cache.device, serialize_root,
+                                        &fc_d3d12_cache.root_signature);
+    return SUCCEEDED(hr) && fc_d3d12_cache.root_signature != NULL;
+}
+
+/* Snapshot of the cache bundle, or 0 when the build failed. The
+   snapshot stays valid after the lock is released because the cache
+   is never released or mutated once ready (pipeline slots aside,
+   and those only transition NULL to built under the lock). */
+static int fc_d3d12_cache_get(fc_d3d12_cache_t *out)
+{
+    int ready = 0;
+
+    if (out == NULL) {
+        return 0;
+    }
+    AcquireSRWLockExclusive(&fc_d3d12_cache_lock);
+    if (fc_d3d12_cache_state == 0) {
+        fc_d3d12_cache_state = fc_d3d12_cache_fill_locked() ? 1 : 2;
+    }
+    ready = fc_d3d12_cache_state == 1;
+    if (ready) {
+        *out = fc_d3d12_cache;
+    }
+    ReleaseSRWLockExclusive(&fc_d3d12_cache_lock);
+    return ready;
+}
+
+/* Borrowed per-kernel pipeline: the caller must not release it. A
+   build failure latches per kernel, so one kernel that fails to
+   compile never blocks the other. Building under the cache lock
+   serialises the two threads that race to build the same pipeline;
+   every other caller waits only for that one-time cost. */
+static int fc_d3d12_cache_pipeline(int blur_pipeline, const char *source,
+                                   ID3D12PipelineState **pipeline_out)
+{
+    ID3D12PipelineState *pipeline = NULL;
+    int *failed = NULL;
+    HRESULT hr = E_FAIL;
+
+    if (source == NULL || pipeline_out == NULL) {
+        return 0;
+    }
+    *pipeline_out = NULL;
+
+    AcquireSRWLockExclusive(&fc_d3d12_cache_lock);
+    if (fc_d3d12_cache_state == 0) {
+        fc_d3d12_cache_state = fc_d3d12_cache_fill_locked() ? 1 : 2;
+    }
+    if (fc_d3d12_cache_state == 1) {
+        failed = blur_pipeline ? &fc_d3d12_blur_pipeline_failed
+                               : &fc_d3d12_resize_pipeline_failed;
+        pipeline =
+            blur_pipeline ? fc_d3d12_cache.blur_pipeline : fc_d3d12_cache.resize_pipeline;
+        if (pipeline == NULL && *failed == 0) {
+            hr = fc_d3d12_create_pipeline(fc_d3d12_cache.device, fc_d3d12_cache.root_signature,
+                                          fc_d3d12_cache.compile_shader, source, &pipeline);
+            if (SUCCEEDED(hr) && pipeline != NULL) {
+                if (blur_pipeline) {
+                    fc_d3d12_cache.blur_pipeline = pipeline;
+                } else {
+                    fc_d3d12_cache.resize_pipeline = pipeline;
+                }
+            } else {
+                pipeline = NULL;
+                *failed = 1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&fc_d3d12_cache_lock);
+
+    *pipeline_out = pipeline;
+    return pipeline != NULL;
+}
+
 /* ------------------------------------------------------------------ */
 /* Embedded HLSL kernels.                                             */
 /*                                                                    */
@@ -449,7 +778,6 @@ typedef struct {
    the CPU kernel is the better implementation. */
 #define FC_D3D12_MAX_BOX_RADIUS 128u
 #define FC_D3D12_THREADGROUP 8u
-#define FC_D3D12_PARAM_COUNT 5u
 /* Bound on the fence wait in fc_d3d12_run_rgba. A job that runs past
    the bound returns FC_ERR_UNSUPPORTED and the CPU path recomputes,
    which beats blocking the caller forever on a hung GPU. TDR device
@@ -480,42 +808,31 @@ static fc_status_t fc_d3d12_validate_rgba_src(const fc_image_t *src)
     return FC_OK;
 }
 
-/* One full D3D12 run: libraries -> factory/device -> queue, allocator,
- * list, fence -> shader compile -> root signature -> pipeline ->
- * buffers and views -> upload copy -> dispatch -> fence wait ->
- * readback copy into dst (already created at the output size).
+/* One full D3D12 run: cached device/queue/fence/root signature and
+ * pipeline (borrowed from the process-lifetime cache) -> per-call
+ * allocator, list, event, buffers and views -> upload copy ->
+ * dispatch -> fence wait -> readback copy into dst (already created
+ * at the output size).
  *
  * Every D3D12/DXGI/D3DCompile failure maps to FC_ERR_UNSUPPORTED (the
- * status initialiser); dst is only written on FC_OK. All COM objects
- * are released in reverse creation order and the DLL handles freed
- * last, on every path. The one exception: if ExecuteCommandLists has
- * run but the fence wait did not complete, the library handles are
- * deliberately leaked, because the pending GPU work still holds COM
- * references whose code lives in those DLLs. */
+ * status initialiser); dst is only written on FC_OK. Per-call COM
+ * objects are released in reverse creation order on every path;
+ * cached objects (device, queue, fence, root signature, pipeline,
+ * DLL handles) are never released here. The one exception: if
+ * ExecuteCommandLists has run but the fence wait did not complete,
+ * the per-call allocator, list, buffers, heap, and event are
+ * deliberately leaked, because the pending GPU work still
+ * references them. */
 static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
-                                     const char *hlsl_source, const fc_d3d12_params_t *params)
+                                     const char *hlsl_source, int blur_pipeline,
+                                     const fc_d3d12_params_t *params)
 {
     fc_status_t status = FC_ERR_UNSUPPORTED;
-    HMODULE dxgi_module = NULL;
-    HMODULE d3d12_module = NULL;
-    HMODULE compiler_module = NULL;
-    fc_d3d12_create_dxgi_factory1_fn create_factory = NULL;
-    PFN_D3D12_CREATE_DEVICE create_device_fn = NULL;
-    fc_d3d12_serialize_root_signature_fn serialize_root = NULL;
-    pD3DCompile compile_fn = NULL;
-    IDXGIFactory1 *factory = NULL;
-    IDXGIAdapter1 *adapter = NULL;
-    ID3D12Device *device = NULL;
-    ID3D12CommandQueue *queue = NULL;
+    fc_d3d12_cache_t cache;
+    ID3D12PipelineState *pipeline = NULL;
     ID3D12CommandAllocator *allocator = NULL;
     ID3D12GraphicsCommandList *list = NULL;
-    ID3D12Fence *fence = NULL;
     HANDLE event = NULL;
-    ID3DBlob *shader_blob = NULL;
-    ID3DBlob *root_blob = NULL;
-    ID3DBlob *root_error = NULL;
-    ID3D12RootSignature *root_signature = NULL;
-    ID3D12PipelineState *pipeline = NULL;
     ID3D12Resource *upload = NULL;
     ID3D12Resource *src_buffer = NULL;
     ID3D12Resource *dst_buffer = NULL;
@@ -529,8 +846,11 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     size_t dst_bytes = 0u;
     HRESULT hr = E_FAIL;
     UINT descriptor_increment = 0u;
+    uint64_t fence_value = 0u;
     int submitted = 0;
     uint32_t y = 0u;
+
+    memset(&cache, 0, sizeof(cache));
 
     if (src == NULL || dst == NULL || hlsl_source == NULL || params == NULL) {
         return FC_ERR_INVALID_ARG;
@@ -551,59 +871,24 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     src_bytes = (size_t)src_pixels * 4u;
     dst_bytes = (size_t)dst_pixels * 4u;
 
-    /* dxgi.dll, d3d12.dll, and d3dcompiler_47.dll are inbox DLLs in
-       System32 on Windows 10 and later. LOAD_LIBRARY_SEARCH_SYSTEM32
-       restricts the search to System32, blocking DLL search-order
-       hijacking from the application directory or PATH. */
-    dxgi_module = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    d3d12_module = LoadLibraryExW(L"d3d12.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    compiler_module =
-        LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (dxgi_module == NULL || d3d12_module == NULL || compiler_module == NULL) {
+    if (!fc_d3d12_cache_get(&cache)) {
         goto done;
     }
-    if (!fc_d3d12_load_proc(dxgi_module, "CreateDXGIFactory1", &create_factory,
-                            sizeof(create_factory)) ||
-        !fc_d3d12_load_proc(d3d12_module, "D3D12CreateDevice", &create_device_fn,
-                            sizeof(create_device_fn)) ||
-        !fc_d3d12_load_proc(d3d12_module, "D3D12SerializeRootSignature", &serialize_root,
-                            sizeof(serialize_root)) ||
-        !fc_d3d12_load_proc(compiler_module, "D3DCompile", &compile_fn, sizeof(compile_fn))) {
+    /* Borrowed cached pipeline: built at most once per kernel per
+       process, never released by this call. */
+    if (!fc_d3d12_cache_pipeline(blur_pipeline, hlsl_source, &pipeline)) {
         goto done;
     }
 
-    hr = fc_d3d12_acquire_device(create_factory, create_device_fn, &factory, &adapter, &device);
-    if (FAILED(hr) || device == NULL) {
-        goto done;
-    }
-
-    {
-        D3D12_COMMAND_QUEUE_DESC queue_desc;
-
-        memset(&queue_desc, 0, sizeof(queue_desc));
-        queue_desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-        queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
-        queue_desc.NodeMask = 0u;
-        hr = ID3D12Device_CreateCommandQueue(device, &queue_desc, &IID_ID3D12CommandQueue,
-                                             (void **)&queue);
-        if (FAILED(hr) || queue == NULL) {
-            goto done;
-        }
-    }
-    hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    hr = ID3D12Device_CreateCommandAllocator(cache.device, D3D12_COMMAND_LIST_TYPE_COMPUTE,
                                              &IID_ID3D12CommandAllocator, (void **)&allocator);
     if (FAILED(hr) || allocator == NULL) {
         goto done;
     }
-    hr = ID3D12Device_CreateCommandList(device, 0u, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator,
-                                        NULL, &IID_ID3D12GraphicsCommandList, (void **)&list);
+    hr = ID3D12Device_CreateCommandList(cache.device, 0u, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                                        allocator, NULL, &IID_ID3D12GraphicsCommandList,
+                                        (void **)&list);
     if (FAILED(hr) || list == NULL) {
-        goto done;
-    }
-    hr = ID3D12Device_CreateFence(device, (UINT64)0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
-                                  (void **)&fence);
-    if (FAILED(hr) || fence == NULL) {
         goto done;
     }
     event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -611,108 +896,25 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
         goto done;
     }
 
-    hr = fc_d3d12_compile_shader(compile_fn, hlsl_source, &shader_blob);
-    if (FAILED(hr) || shader_blob == NULL) {
-        goto done;
-    }
-
-    {
-        D3D12_DESCRIPTOR_RANGE srv_range;
-        D3D12_DESCRIPTOR_RANGE uav_range;
-        D3D12_ROOT_PARAMETER root_params[3];
-        D3D12_ROOT_SIGNATURE_DESC root_desc;
-
-        memset(&srv_range, 0, sizeof(srv_range));
-        srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srv_range.NumDescriptors = 1u;
-        srv_range.BaseShaderRegister = 0u;
-        srv_range.RegisterSpace = 0u;
-        srv_range.OffsetInDescriptorsFromTableStart = 0u;
-
-        memset(&uav_range, 0, sizeof(uav_range));
-        uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        uav_range.NumDescriptors = 1u;
-        uav_range.BaseShaderRegister = 0u;
-        uav_range.RegisterSpace = 0u;
-        uav_range.OffsetInDescriptorsFromTableStart = 0u;
-
-        memset(&root_params[0], 0, sizeof(root_params[0]));
-        root_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        root_params[0].DescriptorTable.NumDescriptorRanges = 1u;
-        root_params[0].DescriptorTable.pDescriptorRanges = &srv_range;
-        root_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-        memset(&root_params[1], 0, sizeof(root_params[1]));
-        root_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        root_params[1].DescriptorTable.NumDescriptorRanges = 1u;
-        root_params[1].DescriptorTable.pDescriptorRanges = &uav_range;
-        root_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-        memset(&root_params[2], 0, sizeof(root_params[2]));
-        root_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        root_params[2].Constants.ShaderRegister = 0u;
-        root_params[2].Constants.RegisterSpace = 0u;
-        root_params[2].Constants.Num32BitValues = FC_D3D12_PARAM_COUNT;
-        root_params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-        memset(&root_desc, 0, sizeof(root_desc));
-        root_desc.NumParameters = 3u;
-        root_desc.pParameters = root_params;
-        root_desc.NumStaticSamplers = 0u;
-        root_desc.pStaticSamplers = NULL;
-        root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-        hr = serialize_root(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &root_blob, &root_error);
-        if (root_error != NULL) {
-            fc_d3d12_blob_release(root_error);
-            root_error = NULL;
-        }
-        if (FAILED(hr) || root_blob == NULL) {
-            goto done;
-        }
-    }
-    hr = ID3D12Device_CreateRootSignature(device, 0u, fc_d3d12_blob_data(root_blob),
-                                          fc_d3d12_blob_size(root_blob),
-                                          &IID_ID3D12RootSignature, (void **)&root_signature);
-    if (FAILED(hr) || root_signature == NULL) {
-        goto done;
-    }
-
-    {
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc;
-
-        memset(&pipeline_desc, 0, sizeof(pipeline_desc));
-        pipeline_desc.pRootSignature = root_signature;
-        pipeline_desc.CS.pShaderBytecode = fc_d3d12_blob_data(shader_blob);
-        pipeline_desc.CS.BytecodeLength = fc_d3d12_blob_size(shader_blob);
-        pipeline_desc.NodeMask = 0u;
-        pipeline_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
-        hr = ID3D12Device_CreateComputePipelineState(device, &pipeline_desc,
-                                                     &IID_ID3D12PipelineState, (void **)&pipeline);
-        if (FAILED(hr) || pipeline == NULL) {
-            goto done;
-        }
-    }
-
-    hr = fc_d3d12_create_buffer(device, src_bytes, D3D12_HEAP_TYPE_UPLOAD,
+    hr = fc_d3d12_create_buffer(cache.device, src_bytes, D3D12_HEAP_TYPE_UPLOAD,
                                 D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
                                 &upload);
     if (FAILED(hr) || upload == NULL) {
         goto done;
     }
-    hr = fc_d3d12_create_buffer(device, src_bytes, D3D12_HEAP_TYPE_DEFAULT,
+    hr = fc_d3d12_create_buffer(cache.device, src_bytes, D3D12_HEAP_TYPE_DEFAULT,
                                 D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
                                 &src_buffer);
     if (FAILED(hr) || src_buffer == NULL) {
         goto done;
     }
-    hr = fc_d3d12_create_buffer(device, dst_bytes, D3D12_HEAP_TYPE_DEFAULT,
+    hr = fc_d3d12_create_buffer(cache.device, dst_bytes, D3D12_HEAP_TYPE_DEFAULT,
                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                                 D3D12_RESOURCE_STATE_COMMON, &dst_buffer);
     if (FAILED(hr) || dst_buffer == NULL) {
         goto done;
     }
-    hr = fc_d3d12_create_buffer(device, dst_bytes, D3D12_HEAP_TYPE_READBACK,
+    hr = fc_d3d12_create_buffer(cache.device, dst_bytes, D3D12_HEAP_TYPE_READBACK,
                                 D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
                                 &readback);
     if (FAILED(hr) || readback == NULL) {
@@ -731,8 +933,8 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
         heap_desc.NumDescriptors = 2u;
         heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         heap_desc.NodeMask = 0u;
-        hr = ID3D12Device_CreateDescriptorHeap(device, &heap_desc, &IID_ID3D12DescriptorHeap,
-                                               (void **)&heap);
+        hr = ID3D12Device_CreateDescriptorHeap(cache.device, &heap_desc,
+                                               &IID_ID3D12DescriptorHeap, (void **)&heap);
         if (FAILED(hr) || heap == NULL) {
             goto done;
         }
@@ -757,14 +959,15 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
 
         srv_handle = fc_d3d12_heap_cpu_handle(heap);
         descriptor_increment = ID3D12Device_GetDescriptorHandleIncrementSize(
-            device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            cache.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         if (descriptor_increment == 0u) {
             goto done;
         }
         uav_handle = srv_handle;
         uav_handle.ptr += (SIZE_T)descriptor_increment;
-        ID3D12Device_CreateShaderResourceView(device, src_buffer, &srv_desc, srv_handle);
-        ID3D12Device_CreateUnorderedAccessView(device, dst_buffer, NULL, &uav_desc, uav_handle);
+        ID3D12Device_CreateShaderResourceView(cache.device, src_buffer, &srv_desc, srv_handle);
+        ID3D12Device_CreateUnorderedAccessView(cache.device, dst_buffer, NULL, &uav_desc,
+                                               uav_handle);
     }
 
     /* Stage the packed source rows into the upload buffer. */
@@ -816,7 +1019,7 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     }
 
     ID3D12GraphicsCommandList_SetPipelineState(list, pipeline);
-    ID3D12GraphicsCommandList_SetComputeRootSignature(list, root_signature);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(list, cache.root_signature);
     {
         D3D12_GPU_DESCRIPTOR_HANDLE heap_handle =
             fc_d3d12_heap_gpu_handle(heap);
@@ -852,31 +1055,39 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     if (FAILED(hr)) {
         goto done;
     }
-    ID3D12CommandQueue_ExecuteCommandLists(queue, 1u, (ID3D12CommandList *const *)&list);
+    /* Increment, execute, and signal under one lock: on the shared
+       queue and fence, values must land in strictly increasing
+       submission order, and two threads racing here could otherwise
+       signal a lower value after a higher one. */
+    AcquireSRWLockExclusive(&fc_d3d12_submit_lock);
+    fence_value = (uint64_t)InterlockedIncrement64(&fc_d3d12_fence_counter);
+    ID3D12CommandQueue_ExecuteCommandLists(cache.queue, 1u, (ID3D12CommandList *const *)&list);
     submitted = 1;
-    hr = ID3D12CommandQueue_Signal(queue, fence, (UINT64)1);
+    hr = ID3D12CommandQueue_Signal(cache.queue, cache.fence, fence_value);
+    ReleaseSRWLockExclusive(&fc_d3d12_submit_lock);
     if (FAILED(hr)) {
         goto done;
     }
-    /* Bounded wait on fence value 1. The event wait runs in short
-       slices against a deadline so a hung GPU cannot block the caller
-       forever; expiry falls through to FC_ERR_UNSUPPORTED (CPU
-       fallback) with submitted still set, so the DLL handles stay
-       loaded. A completed value of UINT64_MAX is the device-removed
-       sentinel, not success, and a removed device is also rejected
-       through GetDeviceRemovedReason before the readback is mapped. */
+    /* Bounded wait on this call's fence value. The event wait runs
+       in short slices against a deadline so a hung GPU cannot block
+       the caller forever; expiry falls through to FC_ERR_UNSUPPORTED
+       (CPU fallback) with submitted still set, so the per-call
+       objects the pending work references stay alive. A completed
+       value of UINT64_MAX is the device-removed sentinel, not
+       success, and a removed device is also rejected through
+       GetDeviceRemovedReason before the readback is mapped. */
     {
-        uint64_t completed = ID3D12Fence_GetCompletedValue(fence);
+        uint64_t completed = ID3D12Fence_GetCompletedValue(cache.fence);
         /* DWORD tick subtraction stays correct across the 49-day wrap
            for any interval far below 2^31 ms, which 30 s is. */
         DWORD start_ms = GetTickCount();
 
-        if (completed < (UINT64)1) {
-            hr = ID3D12Fence_SetEventOnCompletion(fence, (UINT64)1, event);
+        if (completed < fence_value) {
+            hr = ID3D12Fence_SetEventOnCompletion(cache.fence, fence_value, event);
             if (FAILED(hr)) {
                 goto done;
             }
-            while (completed < (UINT64)1) {
+            while (completed < fence_value) {
                 DWORD elapsed_ms = GetTickCount() - start_ms;
                 DWORD slice_ms;
                 DWORD wait_result;
@@ -895,10 +1106,11 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
                 if (wait_result != WAIT_OBJECT_0 && wait_result != WAIT_TIMEOUT) {
                     goto done;
                 }
-                completed = ID3D12Fence_GetCompletedValue(fence);
+                completed = ID3D12Fence_GetCompletedValue(cache.fence);
             }
         }
-        if (completed == UINT64_MAX || FAILED(ID3D12Device_GetDeviceRemovedReason(device))) {
+        if (completed == UINT64_MAX ||
+            FAILED(ID3D12Device_GetDeviceRemovedReason(cache.device))) {
             goto done;
         }
     }
@@ -920,71 +1132,38 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     status = FC_OK;
 
 done:
-    if (pipeline != NULL) {
-        (void)ID3D12PipelineState_Release(pipeline);
-    }
-    if (root_signature != NULL) {
-        (void)ID3D12RootSignature_Release(root_signature);
-    }
-    if (shader_blob != NULL) {
-        fc_d3d12_blob_release(shader_blob);
-    }
-    if (root_blob != NULL) {
-        fc_d3d12_blob_release(root_blob);
-    }
-    if (root_error != NULL) {
-        fc_d3d12_blob_release(root_error);
-    }
-    if (heap != NULL) {
-        (void)ID3D12DescriptorHeap_Release(heap);
-    }
-    if (fence != NULL) {
-        (void)ID3D12Fence_Release(fence);
-    }
-    if (list != NULL) {
-        (void)ID3D12GraphicsCommandList_Release(list);
-    }
-    if (allocator != NULL) {
-        (void)ID3D12CommandAllocator_Release(allocator);
-    }
-    if (queue != NULL) {
-        (void)ID3D12CommandQueue_Release(queue);
-    }
-    if (readback != NULL) {
-        (void)ID3D12Resource_Release(readback);
-    }
-    if (dst_buffer != NULL) {
-        (void)ID3D12Resource_Release(dst_buffer);
-    }
-    if (src_buffer != NULL) {
-        (void)ID3D12Resource_Release(src_buffer);
-    }
-    if (upload != NULL) {
-        (void)ID3D12Resource_Release(upload);
-    }
-    if (device != NULL) {
-        (void)ID3D12Device_Release(device);
-    }
-    if (adapter != NULL) {
-        (void)IDXGIAdapter1_Release(adapter);
-    }
-    if (factory != NULL) {
-        (void)IDXGIFactory1_Release(factory);
-    }
-    if (event != NULL) {
-        (void)CloseHandle(event);
-    }
-    /* A still-pending submission keeps COM references into these
-       DLLs; leak the handles rather than unload code under it. */
+    /* Cached objects (device, queue, fence, root signature,
+       pipeline, DLL handles) are process-lifetime and are never
+       released here. When a submission is still pending they are
+       joined by the per-call objects below: pending GPU work may
+       reference the allocator, list, buffers, heap, and event, so
+       releasing them would be a use-after-free. That leak is
+       bounded to the timed-out call and needs a hung or removed
+       device to happen at all. */
     if (!submitted) {
-        if (compiler_module != NULL) {
-            (void)FreeLibrary(compiler_module);
+        if (heap != NULL) {
+            (void)ID3D12DescriptorHeap_Release(heap);
         }
-        if (d3d12_module != NULL) {
-            (void)FreeLibrary(d3d12_module);
+        if (list != NULL) {
+            (void)ID3D12GraphicsCommandList_Release(list);
         }
-        if (dxgi_module != NULL) {
-            (void)FreeLibrary(dxgi_module);
+        if (allocator != NULL) {
+            (void)ID3D12CommandAllocator_Release(allocator);
+        }
+        if (readback != NULL) {
+            (void)ID3D12Resource_Release(readback);
+        }
+        if (dst_buffer != NULL) {
+            (void)ID3D12Resource_Release(dst_buffer);
+        }
+        if (src_buffer != NULL) {
+            (void)ID3D12Resource_Release(src_buffer);
+        }
+        if (upload != NULL) {
+            (void)ID3D12Resource_Release(upload);
+        }
+        if (event != NULL) {
+            (void)CloseHandle(event);
         }
     }
     return status;
@@ -1044,7 +1223,7 @@ fc_status_t fc_gpu_d3d12_resize(const fc_image_t *src, uint32_t width, uint32_t 
     if (status != FC_OK) {
         return status;
     }
-    status = fc_d3d12_run_rgba(src, dst, fc_d3d12_resize_source, &params);
+    status = fc_d3d12_run_rgba(src, dst, fc_d3d12_resize_source, 0, &params);
     if (status != FC_OK) {
         fc_image_destroy(dst);
         return status;
@@ -1088,7 +1267,7 @@ fc_status_t fc_gpu_d3d12_box_blur(const fc_image_t *src, uint32_t radius, fc_ima
     params.dst_w = src->width;
     params.dst_h = src->height;
     params.mode = radius;
-    status = fc_d3d12_run_rgba(src, dst, fc_d3d12_box_blur_source, &params);
+    status = fc_d3d12_run_rgba(src, dst, fc_d3d12_box_blur_source, 1, &params);
     if (status != FC_OK) {
         fc_image_destroy(dst);
         return status;

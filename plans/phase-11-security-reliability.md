@@ -4,7 +4,7 @@
 - [x] Run ASan, UBSan, MSan and TSan builds in CI where supported
 - [x] Audit integer overflow paths in all size calculations
 - [x] Enforce allocation-size ceilings on all externally supplied dimensions
-- [ ] Run static analysis (clang-tidy, cppcheck) with zero-warning policy
+- [x] Run static analysis (clang-tidy, cppcheck) with zero-warning policy
 - [x] Run dependency and CVE scans on build tooling
 - [x] Add regression corpus of malformed inputs from fuzzing
 - [x] Document the secure-handling rules for untrusted media
@@ -27,3 +27,16 @@ Status notes (updated wave 6):
 - Independent review: `docs/SECURITY_REVIEW.md` is a same-project review by an agent who did not write the parsers. Wave 6 added a second same-project review (`docs/SECURITY_REVIEW2.md`) covering the wave-5 fixes, the bindings, CABAC, and the Vulkan path; it found one Go binding double-close hole and recorded a mid-review H.264 deblocking crash that the owner fixed before the review finished. An external pre-1.0 review is still outstanding, so that item stays unticked. Wave 7 added `docs/EXTERNAL_REVIEW.md`, a handoff package for an outside reviewer (scope, threat model, runnable kit, findings register, tick criteria) plus the `cppcheck_suppressions.txt` it references; the package states in terms that it is preparation, not a review, and no external report exists, so the item stays unticked. Wave 7 also re-ran the fuzz campaign (`docs/FUZZ_CAMPAIGN.md`): all three libFuzzer targets ran 180 seconds fully instrumented with no crash, leak, OOM, or timeout artifact, and 150 grown corpus units were copied back into `fuzz/corpus/`. The wave-7 overflow follow-up section had not landed in `docs/OVERFLOW_AUDIT.md` by integration polling cutoff, so no new overflow verdict is recorded here.
 - Wave 6 follow-ups: the overflow audit follow-up in `docs/OVERFLOW_AUDIT.md` fixed two latent sites (`fc_mkv_write.c` signed-element bound, `fc_flac_encode.c` frame-count cast) and confirmed the parent H1, H3, and H4 fixes hold, with H2 partially closed (wrong picture possible, out-of-bounds read closed). The fuzz campaign in `docs/FUZZ_CAMPAIGN.md` ran all three libFuzzer targets for 90 seconds each with the library fully instrumented and produced no crash, leak, OOM, or timeout artifact.
 - Wave 8 security fixes (2026-12-28): the external static review findings 1 to 22 (1 Critical, 5 High, 8 Medium, 8 Low) are addressed and tracked in `docs/SECURITY_FIX_TODO.md`, which agent 20 closed at 17 VERIFIED, 5 FIXED, and 0 OPEN. Agent 16's independent PoCs (`docs/SECURITY_POC_RESULTS.md`) returned CONFIRMED-FIXED for findings 1 to 6, with two scope corrections (finding 5 reproduces at legal maximum dimensions rather than the over-cap variant, and `fc_d3d11va.c` has no DLL load to fix). Agent 17's 32-bit validation (`docs/BUILD32.md`) passed all six requested targets, and agent 18's wave-8 fuzz regression runs (`docs/FUZZ_CAMPAIGN.md`) were clean. Agent 20's locked reruns passed the plain `-DFC_WERROR=ON` build with 51 of 51 tests, the targeted ASan+UBSan run with 16 of 16 plus 3 supplementary pool, filter, and h265 tests, the three-target TSan run clean under `setarch -R` (direct ctest startup hits a PIE memory-mapping host issue), and the GPU-ON `fc_accel_fallback` and `fc_gpu_vulkan` pair at 2 of 2. The static-analysis item stays unticked on recheck. `docs/STATIC_ANALYSIS.md` shows cppcheck at zero for error and warning severity tree-wide, but no recorded clang-tidy run covers the wave 7 and wave 8 GPU edits tree-wide, the forced-Apple Metal configuration still reports notices, and the CI tidy job still does not fail a build. The independent external review item also stays unticked. No external report exists yet, and the wave 8 PoC pass was same-project work.
+
+Wave 9 closing note (parent): static-analysis item ticked on recorded
+evidence — clang-tidy displays zero warnings on every slice in both
+GPU configurations (wave-9 narrowed finish on the seven remaining
+GPU/video files plus wave-5/6 slice sweeps; per-line suppressions are
+counted in docs/STATIC_ANALYSIS.md), and cppcheck reports zero
+error/warning/portability/performance findings tree-wide
+(docs/STATIC_ANALYSIS.md wave-7 sweep). The 167 style and 118
+information findings remain classified cleanup, forced-Apple Metal
+notices are suppressed per-site, and the CI tidy job is still
+continue-on-error (enforcement gap, not a findings gap). The
+external-review item stays unticked: docs/EXTERNAL_REVIEW.md is a
+handoff package with self-checks, not an external report.

@@ -24,8 +24,10 @@ Phase 6 (multithreading) and Phase 11 (security) are nearly done;
 Phase 9 (GPU) has a Vulkan compute path verified on Lavapipe (software
 Vulkan) with the other backends compile-checked only. Phase 12 has a
 published benchmark baseline, executed comparisons against
-FFmpeg/stb_image/Go/Rust, and CI perf thresholds; no release is
-tagged yet: 113 of 130 checklist tasks are done.
+FFmpeg/stb_image/Go/Rust, and CI perf thresholds; snapshot tags
+v0.1.0-v0.6.0, v0.8.0 and v0.9.0 are cut and pushed (all at the
+wave-8 commit, with honesty notes in docs/releases/; v0.7.0 and
+v1.0.0 deliberately untagged): 120 of 130 checklist tasks are done.
 `plans/README.md` is the source to check for the current phase and task
 counts, and for the last verified build results.
 

@@ -1,9 +1,13 @@
 #include "framecore/fc_deflate.h"
+#include "framecore/fc_buffer.h"
 #include "framecore/fc_checked.h"
+#include "framecore/fc_error.h"
 
 #include "../simd/fc_k_adler.h"
 #include "../simd/fc_k_crc.h"
 
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #define FC_MAXBITS 15
@@ -145,6 +149,7 @@ static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
     int maxlen = 0;
     int offs[FC_MAXBITS + 1];
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(h, 0, sizeof(*h));
     for (symbol = 0; symbol < n; symbol++) {
         int l = lengths[symbol];
@@ -405,7 +410,9 @@ static fc_status_t fc_inflate_dynamic_block(fc_bit_reader_t *br, fc_buffer_t *ou
     int total;
     int idx = 0;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(lengths, 0, sizeof(lengths));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(cl_lengths, 0, sizeof(cl_lengths));
 
     st = fc_br_bits(br, 5, &v);
@@ -758,7 +765,9 @@ static void fc_cmp_build_codes(const uint8_t *lengths, int n, uint16_t *codes)
     int bits;
     int sym;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(count, 0, sizeof(count));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(next, 0, sizeof(next));
     for (sym = 0; sym < n; sym++) {
         count[lengths[sym]]++;

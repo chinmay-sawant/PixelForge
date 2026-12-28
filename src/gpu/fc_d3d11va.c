@@ -25,12 +25,14 @@
  *   2. D3D11CreateDevice (hardware, default adapter; no DXGI
  *      factory is needed for a decoder-only device), QueryInterface
  *      for ID3D11VideoDevice and ID3D11VideoContext.
- *   3. Select the DXVA2_ModeH264_E / DXVA2_ModeH264_VLD_NoFGT
- *      decoder-profile GUID by enumerating the device's profiles
- *      (GUID value transcribed from mingw dxva2api.h lines 105-106;
- *      mingw <d3d11.h> defines no D3D11_DECODER_PROFILE_H264* macro,
- *      which was checked by grep during this wave). Check the NV12
- *      output format, pick decoder config 0, CreateVideoDecoder
+ *   3. Select the DXVA2_ModeH264_VLD_NoFGT decoder-profile GUID by
+ *      enumerating the device's profiles (the macro itself comes
+ *      from <dxva2api.h>, included below; its value is GUID
+ *      1b81be68-a0c7-11d3-b984-00c04f2e73c5, alias of
+ *      DXVA2_ModeH264_E. mingw <d3d11.h> defines no
+ *      D3D11_DECODER_PROFILE_H264* macro, checked by grep). Check
+ *      the NV12 output format, pick decoder config 0,
+ *      CreateVideoDecoder
  *      with coded dimensions and DXGI_FORMAT_NV12 output.
  *   4. Fill the DXVA decoder buffers. NOTE on names: mingw/MS SDK
  *      <d3d11.h> has no D3D11_VIDEO_DECODER_BUFFER_PICTURE_
@@ -56,6 +58,13 @@
  *      byte at BSNALunitDataLocation + (offset>>3) + 4 + K), and
  *      for CABAC it is rounded up past cabac_alignment_one_bit
  *      to a byte boundary (offset % 8 == 0) as the spec requires.
+ *      This equals FFmpeg's dxva2_h264 fill_slice_long value
+ *      get_bits_count(&sl->gb) - 8 (its bit reader counts the
+ *      8-bit NAL header byte, ours starts after it); mingw
+ *      <dxva.h> carries no comment defining the field, so this
+ *      rests on the DXVA spec formula + FFmpeg behaviour and
+ *      still needs a Windows runtime check (see the wave-9
+ *      section of docs/GPU_D3D11VA.md).
  *      The QMatrix buffer carries the default lists in zig-zag
  *      scan order (DXVA spec section 5.2), permuted from the
  *      raster-order tables below that match fc_h264.c; see
@@ -105,6 +114,8 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dxva.h>
+#include <d3d9.h> /* before <dxva2api.h>: DXVA2 structs name D3DFORMAT/D3DPOOL */
+#include <dxva2api.h>
 
 #include "framecore/fc_alloc.h"
 
@@ -1344,13 +1355,13 @@ static int fc_d3d_parse_stream(fc_d3d_parse_t *parse, const uint8_t *data, size_
 /* DXVA buffer filling.                                               */
 /* ------------------------------------------------------------------ */
 
-/* DXVA2_ModeH264_E (== DXVA2_ModeH264_VLD_NoFGT), transcribed from
- * mingw-w64 dxva2api.h (lines 105-106). <d3d11.h> in mingw defines no
- * D3D11_DECODER_PROFILE_H264* GUID macros (checked by grep); the
- * profile is additionally verified by enumerating the device's
- * decoder profiles, so a transcription error fails cleanly. */
-static const GUID fc_d3d_guid_h264_vld = {
-    0x1b81be68u, 0xa0c7u, 0x11d3u, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+/* Profile GUID: DXVA2_ModeH264_VLD_NoFGT from <dxva2api.h> (macro
+ * for DXVA2_ModeH264_E, 1b81be68-a0c7-11d3-b984-00c04f2e73c5 in both
+ * mingw-w64 dxva2api.h lines 105-106 and the MS SDK header).
+ * Wave 9 replaced the hand-transcribed GUID that lived here with
+ * the header macro, eliminating transcription risk; the profile is
+ * still additionally verified by enumerating the device's decoder
+ * profiles, so an unsupported profile fails cleanly. */
 
 /* H.264 default scaling lists (intra/inter) in raster (row-major)
  * order, same values as the CPU decoder's fc_h264_default_scaling4/8
@@ -1897,7 +1908,7 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
             GUID profile;
             memset(&profile, 0, sizeof(profile));
             if (SUCCEEDED(ID3D11VideoDevice_GetVideoDecoderProfile(video_device, pi, &profile)) &&
-                memcmp(&profile, &fc_d3d_guid_h264_vld, sizeof(profile)) == 0) {
+                memcmp(&profile, &DXVA2_ModeH264_VLD_NoFGT, sizeof(profile)) == 0) {
                 profile_found = 1;
                 break;
             }
@@ -1906,7 +1917,7 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
             goto done;
         }
         memset(&decoder_desc, 0, sizeof(decoder_desc));
-        decoder_desc.Guid = fc_d3d_guid_h264_vld;
+        decoder_desc.Guid = DXVA2_ModeH264_VLD_NoFGT;
         decoder_desc.SampleWidth = coded_width;
         decoder_desc.SampleHeight = coded_height;
         decoder_desc.OutputFormat = DXGI_FORMAT_NV12;
@@ -1958,7 +1969,7 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
                 goto done;
             }
             memset(&view_desc, 0, sizeof(view_desc));
-            view_desc.DecodeProfile = fc_d3d_guid_h264_vld;
+            view_desc.DecodeProfile = DXVA2_ModeH264_VLD_NoFGT;
             view_desc.ViewDimension = D3D11_VDOV_DIMENSION_TEXTURE2D;
             view_desc.Texture2D.ArraySlice = 0u;
             if (FAILED(ID3D11VideoDevice_CreateVideoDecoderOutputView(

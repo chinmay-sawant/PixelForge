@@ -97,6 +97,9 @@ void fc_log_write(fc_log_level_t level, const char *tag, const char *fmt, ...)
     (void)fputs(" [", out);
     (void)fputs(effective_tag, out);
     (void)fputs("] ", out);
+    /* va_start above initializes args. The valist checker loses that
+       state in multi-file tidy runs and reports a false positive. */
+    // NOLINTNEXTLINE(clang-analyzer-valist.Uninitialized)
     (void)vfprintf(out, fmt, args);
     (void)fputc('\n', out);
     (void)fflush(out);
@@ -107,6 +110,9 @@ void fc_log_write(fc_log_level_t level, const char *tag, const char *fmt, ...)
     (void)fputs(" [", out);
     (void)fputs(effective_tag, out);
     (void)fputs("] ", out);
+    /* va_start above initializes args. The valist checker loses that
+       state in multi-file tidy runs and reports a false positive. */
+    // NOLINTNEXTLINE(clang-analyzer-valist.Uninitialized)
     (void)vfprintf(out, fmt, args);
     (void)fputc('\n', out);
     (void)fflush(out);

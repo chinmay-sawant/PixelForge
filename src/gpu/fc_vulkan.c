@@ -70,7 +70,8 @@ static void *fc_vk_dlsym(void *handle, const char *name)
     size_t copy = sizeof(result) < sizeof(proc) ? sizeof(result) : sizeof(proc);
 
     if (copy > 0) {
-        memcpy(&result, &proc, copy);
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+        memcpy((void *)&result, (const void *)&proc, copy);
     }
     return result;
 }
@@ -190,25 +191,29 @@ static int fc_vulkan_probe_first_device(char *name_out, size_t name_cap)
     {
         void *sym = fc_vk_dlsym(handle, "vkCreateInstance");
         if (sym != NULL) {
-            memcpy(&create_instance, &sym, sizeof(sym));
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memcpy((void *)&create_instance, (const void *)&sym, sizeof(sym));
         }
     }
     {
         void *sym = fc_vk_dlsym(handle, "vkEnumeratePhysicalDevices");
         if (sym != NULL) {
-            memcpy(&enumerate_devices, &sym, sizeof(sym));
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memcpy((void *)&enumerate_devices, (const void *)&sym, sizeof(sym));
         }
     }
     {
         void *sym = fc_vk_dlsym(handle, "vkGetPhysicalDeviceProperties");
         if (sym != NULL) {
-            memcpy(&get_properties, &sym, sizeof(sym));
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memcpy((void *)&get_properties, (const void *)&sym, sizeof(sym));
         }
     }
     {
         void *sym = fc_vk_dlsym(handle, "vkDestroyInstance");
         if (sym != NULL) {
-            memcpy(&destroy_instance, &sym, sizeof(sym));
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memcpy((void *)&destroy_instance, (const void *)&sym, sizeof(sym));
         }
     }
     if (create_instance == NULL || enumerate_devices == NULL ||

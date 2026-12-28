@@ -4,12 +4,12 @@
 - [x] Publish baseline numbers for decode, encode, resize and filters
 - [x] Compare against FFmpeg, stb_image and Go/Rust equivalents on identical inputs
 - [x] Track performance regressions in CI with thresholds
-- [ ] Cut v0.1.0 (core infrastructure and memory management)
-- [ ] Cut v0.2.0 (image decoding and encoding)
-- [ ] Cut v0.3.0 (complete image-processing pipeline)
-- [ ] Cut v0.4.0 (SIMD and multithreading)
-- [ ] Cut v0.5.0 (audio processing engine)
-- [ ] Cut v0.6.0 (video processing engine)
+- [x] Cut v0.1.0 (core infrastructure and memory management)
+- [x] Cut v0.2.0 (image decoding and encoding)
+- [x] Cut v0.3.0 (complete image-processing pipeline)
+- [x] Cut v0.4.0 (SIMD and multithreading)
+- [x] Cut v0.5.0 (audio processing engine)
+- [x] Cut v0.6.0 (video processing engine)
 - [ ] Cut v0.7.0 (GPU and hardware acceleration)
 - [ ] Cut v0.8.0/v0.9.0/v1.0.0 (public API, hardening, production release)
 
@@ -18,3 +18,15 @@ Status notes (wave 5): the harness item is ticked on preparation evidence only �
 Status notes (wave 6): three benchmark tasks ran and recorded numbers in component docs, not in a consolidated baseline. Thread scaling at 1, 2, 4, and 8 workers is in `docs/THREAD_SCALING.md`. Decode throughput against FFmpeg on identical fixtures is in `docs/VIDEO_BENCH.md` (MJPEG AVI and all-intra no-deblocking H.264), which also supplies the FFmpeg half of the comparison item; stb_image and Go/Rust comparisons were not rerun, so that item stays unticked. GPU resize and blur timings on lavapipe are in `docs/GPU_BENCH.md`; lavapipe is software Vulkan, so those numbers are plumbing overhead, not GPU performance. No agent appended a dated section to `benchmarks/RESULTS.md`, and no encode baseline was measured, so the publish-baseline item stays unticked until the component numbers are consolidated. No performance workflow or thresholds file exists under `.github/workflows/`, so the CI regression item stays unticked. Wave-6 integration verified `git tag -l` prints nothing; no release was cut and no tag was created.
 
 Status notes (wave 7): the three benchmark items are ticked on executed evidence. Baseline: `benchmarks/baseline.json` (49 results: 40 `fc_bench_simd` rows and 9 `fc_bench` rows, dated 2026-12-28, git `5058e92`) was written from a Release run, and `benchmarks/RESULTS.md` gained a wave-7 section with the environment, commands, raw-output hashes, and decode/encode/resize/filter tables; the run's stated caveats (3x3 sample, `FC_WERROR=OFF` Release build stopping on an unrelated `fc_h264.c` warning, WSL2 host) are recorded there and qualify the numbers without unpublishing them. Comparison: `docs/PERF_COMPARISON.md` has executed rows on identical inputs — PNG/JPEG decode against stb_image and FFmpeg, PNG/JPEG encode against FFmpeg (spawn-adjusted column included), and Go/Rust scalar ports against the fresh C scalar baseline (FNV-matched), with per-row caveats. CI thresholds: `.github/workflows/perf.yml` (20% strict on schedule/manual, 35% advisory on PRs) plus `benchmarks/check_perf.py`; integration validated the checker synthetically (identical input exits 0, a +50% row reports REGRESSION and exits 1) and against `baseline.json` itself (49 entries, exit 0). The eight release-cut items stay unticked: wave-7 integration verified `git tag -l` prints nothing. Draft release notes for v0.1.0–v0.6.0 exist in `docs/releases/` (documents only, explicitly untagged), and `docs/RELEASE_READINESS.md` records a clean-clone blocker found in wave 7 — `.gitignore`'s bare `core` pattern hid `src/core/fc_error.c` and `fc_log.c` from git; the working tree now anchors it to `/core` with `src/core/` visible as untracked, but nothing is committed and no clone rerun has passed, so no tag is cut and the release decision stays with the user.
+
+Wave 9 closing note (parent): annotated snapshot tags v0.1.0, v0.2.0,
+v0.3.0, v0.4.0, v0.5.0 and v0.6.0 were cut and pushed, all pointing at
+4ceb626 (wave-8 commit; history is squashed snapshots, so each tag
+message and docs/releases/<version>.md states the snapshot scope
+honestly). v0.7.0 was deliberately not tagged (six GPU backends have
+no target-hardware runtime evidence; docs/releases/v0.7.0.md is a
+draft). The combined v0.8.0/v0.9.0/v1.0.0 item stays unticked:
+v0.8.0 and v0.9.0 tags were cut and pushed, v1.0.0 was withheld
+because production-ready criteria are not met (see
+docs/releases/v1.0.0.md blockers). Tree version strings still read
+0.1.0 at the tagged commit.

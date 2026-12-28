@@ -64,7 +64,13 @@
  *      libva sample apps and the Intel driver: the driver strips
  *      them itself, guided by slice_data_bit_offset). Submit with
  *      vaBeginPicture / vaRenderPicture / vaEndPicture /
- *      vaSyncSurface.
+ *      vaSyncSurface. vaSyncSurface has no timeout: it blocks until
+ *      the picture completes or the driver errors, so a hung
+ *      GPU/driver hangs this caller indefinitely. That is an
+ *      accepted risk, shared with other VA-API decoders that call
+ *      vaSyncSurface; libva 2.14 headers also declare a timed
+ *      vaSyncSurface2, but that symbol is optional and unvalidated
+ *      here without hardware (wave-9 audit, see docs/GPU_VAAPI.md).
  *   8. Export the surface: vaDeriveImage (falling back to
  *      vaQueryImageFormats + vaCreateImage + vaGetImage), map NV12
  *      or I420/YV12 planes honoring pitches/offsets, convert
@@ -99,6 +105,9 @@ typedef int fc_vaapi_entrypoint_t;      /* VAEntrypoint */
 
 #define FC_VAAPI_STATUS_OK 0
 #define FC_VAAPI_RT_FORMAT_YUV420 0x00000001u /* VA_RT_FORMAT_YUV420 */
+/* vaGetConfigAttributes sets an unsupported attribute to this
+   (VA_ATTRIB_NOT_SUPPORTED); such a config must not be selected. */
+#define FC_VAAPI_ATTRIB_NOT_SUPPORTED 0x80000000u
 /* VAConfigAttribType: VAConfigAttribRTFormat is the first enumerator. */
 #define FC_VAAPI_ATTRIB_RT_FORMAT 0
 /* Enum values verified against libva 2.14 va.h (wave 5 had the H.264
@@ -368,14 +377,18 @@ _Static_assert(offsetof(fc_vaapi_image_t, num_palette_entries) == 92,
                "VAImage.num_palette_entries");
 
 /* Function-pointer typedefs for the symbols resolved at runtime. */
-typedef fc_vaapi_status_t (*fc_vaapi_initialize_fn)(fc_vaapi_display_t display,
-                                                    uint32_t *major_version,
-                                                    uint32_t *minor_version);
+/* va.h declares the version outputs as int *, not uint32_t *. */
+typedef fc_vaapi_status_t (*fc_vaapi_initialize_fn)(fc_vaapi_display_t display, int *major_version,
+                                                    int *minor_version);
 typedef fc_vaapi_status_t (*fc_vaapi_terminate_fn)(fc_vaapi_display_t display);
 typedef fc_vaapi_display_t (*fc_vaapi_get_display_drm_fn)(int fd);
 typedef fc_vaapi_status_t (*fc_vaapi_query_config_profiles_fn)(fc_vaapi_display_t display,
                                                                fc_vaapi_profile_t *profile_list,
                                                                int *num_profiles);
+typedef fc_vaapi_status_t (*fc_vaapi_query_config_entrypoints_fn)(
+    fc_vaapi_display_t display, fc_vaapi_profile_t profile, fc_vaapi_entrypoint_t *entrypoint_list,
+    int *num_entrypoints);
+typedef int (*fc_vaapi_max_num_profiles_fn)(fc_vaapi_display_t display);
 typedef fc_vaapi_status_t (*fc_vaapi_get_config_attributes_fn)(
     fc_vaapi_display_t display, fc_vaapi_profile_t profile, fc_vaapi_entrypoint_t entrypoint,
     fc_vaapi_config_attrib_t *attrib_list, int num_attribs);
@@ -458,6 +471,8 @@ typedef struct {
     fc_vaapi_terminate_fn terminate;
     fc_vaapi_get_display_drm_fn get_display_drm;
     fc_vaapi_query_config_profiles_fn query_config_profiles;
+    fc_vaapi_query_config_entrypoints_fn query_config_entrypoints;
+    fc_vaapi_max_num_profiles_fn max_num_profiles;
     fc_vaapi_get_config_attributes_fn get_config_attributes;
     fc_vaapi_create_config_fn create_config;
     fc_vaapi_create_context_fn create_context;
@@ -536,6 +551,17 @@ static int fc_vaapi_resolve_all(fc_vaapi_session_t *session)
     }
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->query_config_profiles, (const void *)&raw, sizeof(raw));
+    /* Entrypoint/profile-count queries are optional individually:
+       profile selection falls back to the attribute check alone
+       when they are absent (see fc_vaapi_select_profile). */
+    if (fc_vaapi_resolve(session->va_handle, "vaQueryConfigEntrypoints", &raw)) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+        (void)memcpy((void *)&session->query_config_entrypoints, (const void *)&raw, sizeof(raw));
+    }
+    if (fc_vaapi_resolve(session->va_handle, "vaMaxNumProfiles", &raw)) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+        (void)memcpy((void *)&session->max_num_profiles, (const void *)&raw, sizeof(raw));
+    }
     if (!fc_vaapi_resolve(session->va_handle, "vaGetConfigAttributes", &raw)) {
         return 0;
     }
@@ -1635,13 +1661,20 @@ static fc_status_t fc_vaapi_parse_nal_rbsp(const uint8_t *raw, size_t raw_len, u
 }
 
 /* Preference order from the SPS profile_idc, then keep only profiles
-   the driver actually offers with a YUV420 RT format. Returns
-   FC_VAAPI_PROFILE_NONE when nothing qualifies. */
+   the driver actually offers for decode (VAEntrypointVLD) with a
+   YUV420 RT format. Returns FC_VAAPI_PROFILE_NONE when nothing
+   qualifies; the caller then fails FC_ERR_UNSUPPORTED rather than
+   creating a config in some other RT format. va.h requires the
+   profile array to hold at least vaMaxNumProfiles() entries, so the
+   capacity comes from that query when available (clamped to a sane
+   range) instead of a fixed guess the driver could overrun. */
 static fc_vaapi_profile_t fc_vaapi_select_profile(fc_vaapi_session_t *session, uint32_t profile_idc)
 {
-    fc_vaapi_profile_t queried[64];
+    fc_vaapi_profile_t *queried = NULL;
     fc_vaapi_profile_t preference[3];
-    int num_profiles = (int)(sizeof(queried) / sizeof(queried[0]));
+    fc_vaapi_profile_t result = FC_VAAPI_PROFILE_NONE;
+    int capacity = 256;
+    int num_profiles;
     size_t p;
 
     if (profile_idc == 66u) {
@@ -1658,13 +1691,25 @@ static fc_vaapi_profile_t fc_vaapi_select_profile(fc_vaapi_session_t *session, u
         preference[2] = FC_VAAPI_PROFILE_H264_BASELINE;
     }
 
+    if (session->max_num_profiles != NULL) {
+        int reported = session->max_num_profiles(session->display);
+        if (reported > 0) {
+            capacity = reported < 64 ? 64 : (reported > 1024 ? 1024 : reported);
+        }
+    }
+    queried = (fc_vaapi_profile_t *)fc_mem_calloc(NULL, (size_t)capacity, sizeof(*queried));
+    if (queried == NULL) {
+        return FC_VAAPI_PROFILE_NONE;
+    }
+    num_profiles = capacity;
     if (session->query_config_profiles(session->display, queried, &num_profiles) !=
             FC_VAAPI_STATUS_OK ||
         num_profiles <= 0) {
+        fc_mem_free(NULL, queried);
         return FC_VAAPI_PROFILE_NONE;
     }
-    if (num_profiles > (int)(sizeof(queried) / sizeof(queried[0]))) {
-        num_profiles = (int)(sizeof(queried) / sizeof(queried[0]));
+    if (num_profiles > capacity) {
+        num_profiles = capacity;
     }
 
     for (p = 0u; p < 3u; p++) {
@@ -1680,15 +1725,41 @@ static fc_vaapi_profile_t fc_vaapi_select_profile(fc_vaapi_session_t *session, u
         if (!offered) {
             continue;
         }
+        /* vaQueryConfigProfiles lists profiles for every entrypoint;
+           a profile offered only for encode/proc must not qualify. */
+        if (session->query_config_entrypoints != NULL) {
+            fc_vaapi_entrypoint_t entrypoints[64];
+            int num_entrypoints = (int)(sizeof(entrypoints) / sizeof(entrypoints[0]));
+            int has_vld = 0;
+            if (session->query_config_entrypoints(session->display, preference[p], entrypoints,
+                                                  &num_entrypoints) != FC_VAAPI_STATUS_OK) {
+                continue;
+            }
+            if (num_entrypoints > (int)(sizeof(entrypoints) / sizeof(entrypoints[0]))) {
+                num_entrypoints = (int)(sizeof(entrypoints) / sizeof(entrypoints[0]));
+            }
+            for (i = 0; i < num_entrypoints; i++) {
+                if (entrypoints[i] == FC_VAAPI_ENTRYPOINT_VLD) {
+                    has_vld = 1;
+                    break;
+                }
+            }
+            if (!has_vld) {
+                continue;
+            }
+        }
         attrib.type = FC_VAAPI_ATTRIB_RT_FORMAT;
         attrib.value = 0u;
         if (session->get_config_attributes(session->display, preference[p], FC_VAAPI_ENTRYPOINT_VLD,
                                            &attrib, 1) == FC_VAAPI_STATUS_OK &&
+            attrib.value != FC_VAAPI_ATTRIB_NOT_SUPPORTED &&
             (attrib.value & FC_VAAPI_RT_FORMAT_YUV420) != 0u) {
-            return preference[p];
+            result = preference[p];
+            break;
         }
     }
-    return FC_VAAPI_PROFILE_NONE;
+    fc_mem_free(NULL, queried);
+    return result;
 }
 
 static uint8_t fc_vaapi_clip8(int value)
@@ -1797,9 +1868,12 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
             int capacity = 64;
             int num_formats = 0;
             if (session->max_num_image_formats != NULL) {
+                /* va.h requires room for vaMaxNumImageFormats()
+                   entries; honour a larger reported count instead of
+                   truncating to the default. */
                 int reported = session->max_num_image_formats(session->display);
-                if (reported > 0 && reported < capacity) {
-                    capacity = reported;
+                if (reported > 0) {
+                    capacity = reported < 64 ? 64 : (reported > 1024 ? 1024 : reported);
                 }
             }
             num_formats = capacity;
@@ -1855,7 +1929,8 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
         fourcc != FC_VAAPI_FOURCC_YV12) {
         goto done;
     }
-    if ((fourcc == FC_VAAPI_FOURCC_NV12 && va_image.num_planes < 2u) ||
+    /* va.h caps VAImage at three planes. */
+    if (va_image.num_planes > 3u || (fourcc == FC_VAAPI_FOURCC_NV12 && va_image.num_planes < 2u) ||
         (fourcc != FC_VAAPI_FOURCC_NV12 && va_image.num_planes < 3u)) {
         goto done;
     }
@@ -1867,23 +1942,31 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
         uint64_t need_y = (uint64_t)va_image.offsets[0] +
                           (uint64_t)va_image.pitches[0] * (uint64_t)(height - 1u) + width;
         uint32_t chroma_h = (height + 1u) / 2u;
-        /* Plane-1 pitch either way; dup-arm ternary removed (cppcheck). */
+        /* Bytes touched per chroma row: NV12 interleaves U,V pairs
+           (two bytes per chroma sample, rounded up for odd widths);
+           planar formats carry one byte per sample per plane. */
+        uint32_t chroma_row_bytes =
+            fourcc == FC_VAAPI_FOURCC_NV12 ? ((width + 1u) / 2u) * 2u : (width + 1u) / 2u;
         uint32_t chroma_pitch = va_image.pitches[1];
-        uint64_t need_c = (uint64_t)va_image.offsets[1] +
-                          (uint64_t)chroma_pitch * (uint64_t)(chroma_h - 1u) +
-                          (fourcc == FC_VAAPI_FOURCC_NV12 ? width : (width + 1u) / 2u);
-        uint64_t need_last = need_c;
+        uint64_t need_c;
+        uint64_t need_last;
+        if (chroma_pitch < chroma_row_bytes) {
+            goto done;
+        }
+        if (fourcc != FC_VAAPI_FOURCC_NV12 && va_image.pitches[2] < chroma_row_bytes) {
+            goto done;
+        }
+        need_c = (uint64_t)va_image.offsets[1] +
+                 (uint64_t)chroma_pitch * (uint64_t)(chroma_h - 1u) + chroma_row_bytes;
+        need_last = need_c;
         if (fourcc != FC_VAAPI_FOURCC_NV12) {
             uint64_t need_v = (uint64_t)va_image.offsets[2] +
                               (uint64_t)va_image.pitches[2] * (uint64_t)(chroma_h - 1u) +
-                              (width + 1u) / 2u;
+                              chroma_row_bytes;
             need_last = need_v > need_c ? need_v : need_c;
         }
         if (va_image.data_size > 0u &&
             (need_y > va_image.data_size || need_last > va_image.data_size)) {
-            goto done;
-        }
-        if (chroma_pitch == 0u) {
             goto done;
         }
     }
@@ -2110,8 +2193,8 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     int have_slice_data_buf = 0;
     fc_vaapi_profile_t profile;
     fc_vaapi_config_attrib_t attrib;
-    uint32_t major_version = 0u;
-    uint32_t minor_version = 0u;
+    int major_version = 0;
+    int minor_version = 0;
     fc_status_t result = FC_ERR_UNSUPPORTED;
     size_t i;
     uint64_t total_mbs;
@@ -2293,10 +2376,14 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     if (session.display == NULL) {
         goto cleanup;
     }
+    /* Mark before vaInitialize: a failed initialize still leaves a
+       display for vaTerminate to release in teardown. Without this
+       the display VA-API allocated would leak on the init-failure
+       path before the handles are dlclosed. */
+    session.initialized = 1;
     if (session.initialize(session.display, &major_version, &minor_version) != FC_VAAPI_STATUS_OK) {
         goto cleanup;
     }
-    session.initialized = 1;
     (void)major_version;
     (void)minor_version;
 
@@ -2383,6 +2470,9 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     if (session.end_picture(session.display, session.context_id) != FC_VAAPI_STATUS_OK) {
         goto cleanup_buffers;
     }
+    /* vaSyncSurface blocks until completion or error (no timeout on
+       this entry point); a hung driver hangs the caller. Accepted
+       risk, as documented in the file header. */
     if (session.sync_surface(session.display, session.surface_id) != FC_VAAPI_STATUS_OK) {
         goto cleanup_buffers;
     }

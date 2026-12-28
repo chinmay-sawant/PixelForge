@@ -1,12 +1,16 @@
 #include "framecore/fc_flac.h"
 
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "framecore/fc_alloc.h"
+#include "framecore/fc_audio.h"
 #include "framecore/fc_buffer.h"
 #include "framecore/fc_checked.h"
+#include "framecore/fc_error.h"
 
 /* Clean-room FLAC encoder (RFC 9639 / Xiph FLAC format), mirroring the
    expectations of fc_flac.c: fixed predictors orders 0..4 (decoder coeff
@@ -108,8 +112,8 @@ static void flacenc_md5_transform(flacenc_md5_t *ctx, const uint8_t *block)
     uint32_t i = 0;
 
     for (i = 0; i < 16u; i++) {
-        m[i] = (uint32_t)block[i * 4u] | ((uint32_t)block[i * 4u + 1u] << 8) |
-               ((uint32_t)block[i * 4u + 2u] << 16) | ((uint32_t)block[i * 4u + 3u] << 24);
+        m[i] = (uint32_t)block[(size_t)i * 4u] | ((uint32_t)block[(size_t)i * 4u + 1u] << 8) |
+               ((uint32_t)block[(size_t)i * 4u + 2u] << 16) | ((uint32_t)block[(size_t)i * 4u + 3u] << 24);
     }
     for (i = 0; i < 64u; i++) {
         uint32_t f = 0;
@@ -175,10 +179,10 @@ static void flacenc_md5_final(flacenc_md5_t *ctx, uint8_t digest[16])
     }
     flacenc_md5_update(ctx, len_bytes, sizeof(len_bytes));
     for (i = 0; i < 4u; i++) {
-        digest[i * 4u] = (uint8_t)(ctx->h[i] & 0xFFu);
-        digest[i * 4u + 1u] = (uint8_t)((ctx->h[i] >> 8) & 0xFFu);
-        digest[i * 4u + 2u] = (uint8_t)((ctx->h[i] >> 16) & 0xFFu);
-        digest[i * 4u + 3u] = (uint8_t)((ctx->h[i] >> 24) & 0xFFu);
+        digest[(size_t)i * 4u] = (uint8_t)(ctx->h[i] & 0xFFu);
+        digest[(size_t)i * 4u + 1u] = (uint8_t)((ctx->h[i] >> 8) & 0xFFu);
+        digest[(size_t)i * 4u + 2u] = (uint8_t)((ctx->h[i] >> 16) & 0xFFu);
+        digest[(size_t)i * 4u + 3u] = (uint8_t)((ctx->h[i] >> 24) & 0xFFu);
     }
 }
 
@@ -268,6 +272,7 @@ static fc_status_t flacenc_bw_write_coded_number(flacenc_bw_t *bw, uint64_t valu
     if (nbytes == 1u) {
         return flacenc_bw_write(bw, value, 8u);
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(bytes, 0, sizeof(bytes));
     for (i = nbytes - 1u; i >= 1u; i--) {
         bytes[i] = (uint8_t)(0x80u | (uint8_t)(v & 0x3FULL));
@@ -321,6 +326,7 @@ static int64_t flacenc_sample(const fc_audio_buffer_t *buf, uint64_t index)
         uint32_t u = flacenc_load_u32le(p);
         float f = 0.0f;
         double d = 0.0;
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memcpy(&f, &u, sizeof(f));
         d = (double)f;
         if (isnan(d)) {
@@ -369,6 +375,7 @@ static void flacenc_compute_md5(const fc_audio_buffer_t *buf, uint32_t stream_bp
     uint64_t index = 0;
     uint32_t nbytes = stream_bps / 8u;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&ctx, 0, sizeof(ctx));
     ctx.h[0] = 0x67452301u;
     ctx.h[1] = 0xefcdab89u;
@@ -530,7 +537,9 @@ static uint32_t flacenc_levinson(const int64_t *samples, uint32_t blocksize, uin
     uint32_t m = 0;
     uint32_t k = 0;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(r, 0, sizeof(r));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(a, 0, sizeof(a));
     if (max_order > 12u) {
         max_order = 12u;
@@ -567,12 +576,15 @@ static uint32_t flacenc_levinson(const int64_t *samples, uint32_t blocksize, uin
         } else if (lambda < -1.0) {
             lambda = -1.0;
         }
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(next_a, 0, sizeof(next_a));
         for (i = 0; i + 1u < m; i++) {
             next_a[i] = a[i] - lambda * a[m - 2u - i];
         }
         next_a[m - 1u] = lambda;
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memcpy(a, next_a, sizeof(a));
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memcpy(real_by_order[m], a, (size_t)m * sizeof(double));
         computed = m;
         err *= 1.0 - lambda * lambda;
@@ -667,6 +679,7 @@ static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *fo
             uint32_t part = 0;
             int valid = 1;
 
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
             memset(parts, 0, sizeof(parts));
             for (part = 0; part < npart; part++) {
                 uint32_t start = (part == 0u) ? 0u : ((base - order) + (part - 1u) * base);
@@ -680,6 +693,7 @@ static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *fo
                 flacenc_part_t best_part;
                 uint32_t rawbits = 0;
 
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memset(&best_part, 0, sizeof(best_part));
                 for (s = 0; s < count; s++) {
                     int64_t r = resid[start + s];
@@ -762,11 +776,14 @@ static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *fo
                 choice->lpc_precision = lpc_precision;
                 choice->lpc_shift = lpc_shift;
                 if (is_lpc && lpc_coeffs != NULL) {
+                    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                     memcpy(choice->lpc_coeffs, lpc_coeffs, (size_t)order * sizeof(int32_t));
                 } else {
+                    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                     memset(choice->lpc_coeffs, 0, sizeof(choice->lpc_coeffs));
                 }
                 choice->total_bits = total;
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memcpy(choice->parts, parts, sizeof(parts));
             }
         }
@@ -783,6 +800,7 @@ static fc_status_t flacenc_choose_subframe(const int64_t *samples, uint32_t bloc
     uint64_t best_bits = verbatim_bits;
     uint32_t order = 0;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(choice, 0, sizeof(*choice));
     choice->verbatim = 1;
     choice->total_bits = verbatim_bits;
@@ -805,6 +823,7 @@ static fc_status_t flacenc_choose_subframe(const int64_t *samples, uint32_t bloc
                 choice->method = 0;
                 choice->lpc_precision = 0;
                 choice->lpc_shift = 0;
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memset(choice->lpc_coeffs, 0, sizeof(choice->lpc_coeffs));
                 choice->total_bits = header_bits;
             }
@@ -823,6 +842,7 @@ static fc_status_t flacenc_choose_subframe(const int64_t *samples, uint32_t bloc
         if (max_order > 12u) {
             max_order = 12u;
         }
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(real_by_order, 0, sizeof(real_by_order));
         computed = flacenc_levinson(samples, blocksize, max_order, real_by_order);
         for (oi = 0; oi < sizeof(lpc_orders) / sizeof(lpc_orders[0]); oi++) {
@@ -836,6 +856,7 @@ static fc_status_t flacenc_choose_subframe(const int64_t *samples, uint32_t bloc
                 int32_t coeffs[12];
                 int32_t shift = 0;
                 uint64_t header_bits = 0;
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memset(coeffs, 0, sizeof(coeffs));
                 if (!flacenc_quantize_lpc(real_by_order[lpc_order], lpc_order, precision, coeffs,
                                           &shift)) {
@@ -1105,6 +1126,7 @@ static fc_status_t flacenc_write_frame(fc_buffer_t *frame, const int64_t *planar
     uint16_t crc16 = 0;
     fc_status_t st = FC_OK;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(stereo_choices, 0, sizeof(stereo_choices));
     if (channels == 2u) {
         static const uint32_t modes[] = {FLACENC_CH_INDEP, FLACENC_CH_MID_SIDE,
@@ -1121,6 +1143,7 @@ static fc_status_t flacenc_write_frame(fc_buffer_t *frame, const int64_t *planar
             uint64_t budget1 = UINT64_MAX;
             uint64_t mode_total = 0;
 
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
             memset(cand, 0, sizeof(cand));
             flacenc_transform_stereo(planar, blocksize, mode, trans);
             st =
@@ -1144,6 +1167,7 @@ static fc_status_t flacenc_write_frame(fc_buffer_t *frame, const int64_t *planar
             mode_total = cand[0].total_bits + cand[1].total_bits;
             if (mode_total < best_total) {
                 best_total = mode_total;
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memcpy(stereo_choices, cand, sizeof(stereo_choices));
                 stereo_mode = mode;
                 assign = flacenc_stereo_assign(mode);
@@ -1228,6 +1252,7 @@ static fc_status_t flacenc_write_streaminfo(fc_buffer_t *out, const fc_audio_buf
     uint32_t rate = buf->sample_rate;
     fc_status_t st = FC_OK;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(si, 0, sizeof(si));
     flacenc_put_be16(si + 0, blocksize);
     flacenc_put_be16(si + 2, blocksize);
@@ -1238,6 +1263,7 @@ static fc_status_t flacenc_write_streaminfo(fc_buffer_t *out, const fc_audio_buf
                        (((bps - 1u) >> 4) & 0x1u));
     si[13] = (uint8_t)((((bps - 1u) & 0xFu) << 4) | (uint8_t)((buf->frames >> 32) & 0xFu));
     flacenc_put_be32(si + 14, buf->frames & 0xFFFFFFFFULL);
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memcpy(si + 18, digest, 16u);
 
     st = fc_buffer_append(out, "fLaC", 4u);

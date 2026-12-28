@@ -101,6 +101,35 @@ int main(void)
     check(st == FC_ERR_UNSUPPORTED, "hevc annexb sample -> FC_ERR_UNSUPPORTED (stub)");
     check(img == NULL, "hevc annexb leaves *out NULL");
 
+    /* Wave 9 append: the output-format tier picks, EOS placement,
+       and the AImageReader surface path are all Android-branch only.
+       The stub contract they sit behind is unchanged, so the same
+       sample and codec_private shapes still return UNSUPPORTED here
+       and argument validation still comes first. */
+    img = sentinel();
+    st = fc_gpu_mediacodec_decode_frame(kGarbage, sizeof(kGarbage), kAnnexBH264,
+                                        sizeof(kAnnexBH264), &img);
+    check(st == FC_ERR_UNSUPPORTED, "garbage with codec_private -> FC_ERR_UNSUPPORTED (stub)");
+    check(img == NULL, "garbage with codec_private leaves *out NULL");
+
+    img = sentinel();
+    st = fc_gpu_mediacodec_decode_frame(kAnnexBH264, 1u, kAnnexBH264,
+                                        sizeof(kAnnexBH264), &img);
+    check(st == FC_ERR_UNSUPPORTED, "one byte sample with codec_private -> FC_ERR_UNSUPPORTED (stub)");
+    check(img == NULL, "one byte sample leaves *out NULL");
+
+    img = sentinel();
+    st = fc_gpu_mediacodec_decode_frame(kAnnexBH264, 0u, kAnnexBH264,
+                                        sizeof(kAnnexBH264), &img);
+    check(st == FC_ERR_INVALID_ARG, "zero length with codec_private -> FC_ERR_INVALID_ARG (stub)");
+    check(img == NULL, "zero length with codec_private leaves *out NULL");
+
+    img = sentinel();
+    st = fc_gpu_mediacodec_decode_frame(kAnnexBHevc, sizeof(kAnnexBHevc),
+                                        kAnnexBH264, sizeof(kAnnexBH264), &img);
+    check(st == FC_ERR_UNSUPPORTED, "hevc sample with codec_private -> FC_ERR_UNSUPPORTED (stub)");
+    check(img == NULL, "hevc sample with codec_private leaves *out NULL");
+
     /* Leak baseline: repeated stub calls allocate nothing tracked.
        Warm up once so one-time lazy state settles. */
     img = sentinel();

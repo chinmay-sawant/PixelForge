@@ -154,3 +154,23 @@ Under the reading where every severity counts, the policy is not met, and this f
 For clang-tidy the position is slice by slice. Every directory with a recorded wave 5 or 6 run is at zero on its normal Linux configuration, with 220 per-line `NOLINTNEXTLINE` suppressions covering known-size memory calls, transitive includes and feature test macros. Two items remain open. The `fc_metal.c` forced-Apple configuration reports 17 bounded-copy notices and 2 checker false positives, in a configuration that only exists to type-check the Apple branch on Linux. And the newest wave 7 edits under `src/gpu/` have no recorded tidy run yet. Their owner's per-file results need to land before the GPU slice can be called zero. CI also still does not fail on tidy findings, so the policy is currently a recorded standard rather than an enforced gate.
 
 Suggested disposition for integration: tick the item under the first reading once the GPU owner's tidy report for the wave 7 edits is in, with the style and information remainder, the metal forced-configuration notices and the non-failing CI job recorded here as known, owned follow-ups. Under the second reading the item stays open until the section 3 classes are cleared by their owners. Either way, nothing in this record was fixed by hiding it.
+
+## 6. Wave 9 narrowed finish
+
+Recorded 2026-12-28 at about 10:15 IST. The user directed a scope cut to finish the static analysis work fast. The full-tree cppcheck rerun was dropped. The cppcheck evidence for this record stays the wave 7 whole-tree sweep in section 3 and the suppression file `cppcheck_suppressions.txt`. No cppcheck run was made in wave 9.
+
+A full-tree clang-tidy sweep on the GPU-OFF compile database (`/tmp/fc-w9-static-off`, PID 132678, started 10:12) was still running when this pass began, so no second full sweep was started. This pass ran clang-tidy sequentially, one translation unit at a time and under `flock /tmp/framecore-wave4.lock`, on the seven files that still lacked a recorded tidy run after the wave 7 edits. The compile databases were `/tmp/fc-w9-static-off` (`FC_ENABLE_GPU=OFF`) and `/tmp/fc-w9-static-on` (`FC_ENABLE_GPU=ON`). All seven source files had stable mtimes, over 700 seconds old at the first check, so the counts below describe settled files.
+
+| File | GPU-OFF warnings | GPU-ON warnings |
+| --- | ---: | ---: |
+| `src/gpu/fc_vaapi.c` | 0 | 0 |
+| `src/gpu/fc_metal.c` | 0 | 0 |
+| `src/gpu/fc_d3d12.c` | 0 | 0 |
+| `src/gpu/fc_d3d11va.c` | 0 | 0 |
+| `src/gpu/fc_videotoolbox.c` | 0 | 0 |
+| `src/gpu/fc_mediacodec.c` | 0 | 0 |
+| `src/video/fc_h264_p.c` | 0 | 0 |
+
+Counts are user-code warnings (`grep -c ': warning:'`), the same measure section 4 defines. No source edits were needed in this pass. The existing per-line `NOLINTNEXTLINE` suppressions already in these files covered every finding the checks raised, and tidy reported the rest as non-user code. All seven translation units also compiled clean with `-Werror` under both configurations, using the flags from the compile databases. The GPU tests were not rerun because neither GPU test subject needed an edit in this pass.
+
+Two limits still apply. The Metal, D3D11VA, D3D12, VideoToolbox and MediaCodec bodies sit behind Apple, Windows or Android guards, so a Linux host tidies their stub paths in both configurations. The counts above are identical across OFF and ON for those files for that reason. The remaining items stay with their owners. The forced-Apple `fc_metal.c` pass still reports the 17 bounded-copy notices and 2 include-cleaner false positives recorded in section 1. The cppcheck style and information classes in section 3 are unchanged because the rerun was dropped. The CI clang-tidy job still does not fail on findings.

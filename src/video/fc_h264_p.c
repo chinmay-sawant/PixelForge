@@ -23,10 +23,12 @@
  */
 #define fc_h264_decode_frame fc_h264_decode_frame__p_copy
 #define fc_h264_probe fc_h264_probe__p_copy
+// NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "fc_h264.c"
 #undef fc_h264_decode_frame
 #undef fc_h264_probe
 #include "framecore/fc_error.h"
+#include "framecore/fc_image.h"
 
 /*
  * Evaluation prototype for P-slice parsing (see fc_h264_p.h).
@@ -479,6 +481,7 @@ static fc_status_t p_parse_sps(const uint8_t *rbsp, size_t len, p_sps_t *out)
     if (rbsp == NULL || len == 0u) {
         return FC_ERR_INVALID_ARG;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&tmp, 0, sizeof(tmp));
     tmp.chroma_format_idc = 1;
 
@@ -863,6 +866,7 @@ static fc_status_t p_parse_pps(const uint8_t *rbsp, size_t len, const p_sets_t *
     if (rbsp == NULL || len == 0u) {
         return FC_ERR_INVALID_ARG;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&tmp, 0, sizeof(tmp));
 
     br.data = rbsp;
@@ -1289,6 +1293,7 @@ static fc_status_t p_build_nal_list(const uint8_t *data, size_t len, const uint8
     int is_avcc = 0;
     int length_size = 4;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(list, 0, sizeof(*list));
     if (cp != NULL && cp_len >= 1u && cp[0] == 1u) {
         is_avcc = 1;
@@ -1301,9 +1306,8 @@ static fc_status_t p_build_nal_list(const uint8_t *data, size_t len, const uint8
     if (data == NULL || len == 0u) {
         return is_avcc ? FC_OK : FC_ERR_INVALID_ARG;
     }
-    if (len >= 4u && data[0] == 0u && data[1] == 0u && data[2] == 0u && data[3] == 1u) {
-        is_avcc = 0;
-    } else if (len >= 3u && data[0] == 0u && data[1] == 0u && data[2] == 1u) {
+    if ((len >= 4u && data[0] == 0u && data[1] == 0u && data[2] == 0u && data[3] == 1u) ||
+        (len >= 3u && data[0] == 0u && data[1] == 0u && data[2] == 1u)) {
         is_avcc = 0;
     }
     if (is_avcc) {
@@ -1325,6 +1329,7 @@ static fc_status_t p_build_nal_list(const uint8_t *data, size_t len, const uint8
     st = p_split_annexb(data, len, list);
     if (st != FC_OK && cp != NULL && cp_len > 0u) {
         p_nal_list_free(list);
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(list, 0, sizeof(*list));
         st = p_split_annexb(cp, cp_len, list);
         if (st == FC_OK) {
@@ -1342,6 +1347,7 @@ static fc_status_t p_collect_param_sets(const p_nal_list_t *list, p_sets_t *sets
     size_t i;
     fc_status_t st = FC_OK;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(sets, 0, sizeof(*sets));
     for (i = 0u; i < list->count; i++) {
         const p_nal_t *nal = &list->nals[i];
@@ -1422,6 +1428,7 @@ static void p_ctx_free(p_ctx_t *ctx)
         fc_mem_free(NULL, ctx->nnz_chroma[i]);
         fc_mem_free(NULL, ctx->decoded_chroma[i]);
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -1430,6 +1437,7 @@ static fc_status_t p_ctx_alloc(p_ctx_t *ctx, int mb_width, int mb_height_map, in
     size_t n4 = 0;
     size_t nc = 0;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(ctx, 0, sizeof(*ctx));
     ctx->mb_width = mb_width;
     ctx->mb_height_map = mb_height_map;
@@ -2273,7 +2281,7 @@ static fc_status_t p_decode_mb(p_ctx_t *ctx, p_br_t *br, int mb_x, int mb_y, int
             if (byte_pos > br->len || br->len - byte_pos < 384u) {
                 return FC_ERR_TRUNCATED;
             }
-            br->bitpos += 384u * 8u;
+            br->bitpos += (size_t)384u * 8u;
             p_mark_mb_intra(ctx, mb_x, mb_y);
             {
                 int j;
@@ -2411,6 +2419,7 @@ static fc_status_t p_parse_p_slice_header(const p_nal_t *nal, const p_sets_t *se
     int num_ref_l0 = 0;
     fc_status_t st;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(hdr, 0, sizeof(*hdr));
     br.data = nal->rbsp;
     br.len = nal->rbsp_len;
@@ -2652,6 +2661,7 @@ fc_status_t fc_h264_p_probe_first_row(const uint8_t *data, size_t len, const uin
         return FC_ERR_INVALID_ARG;
     }
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&ctx, 0, sizeof(ctx));
     st = p_build_nal_list(data, len, codec_private, cp_len, &list);
     if (st != FC_OK) {
@@ -2859,7 +2869,7 @@ static void p_mc_luma_block(const p_dec_t *dec, int ref_idx, int dx, int dy, int
     int iy = 0;
     int fx = 0;
     int fy = 0;
-    int tmp[21][16];
+    int tmp[21][16] = {{0}};
     int x;
     int y;
     int r;
@@ -2950,7 +2960,7 @@ static void p_mc_chroma_block(const p_dec_t *dec, int comp, int ref_idx, int dx,
     int iy = 0;
     int fx = 0;
     int fy = 0;
-    int tmp[18][16];
+    int tmp[18][16] = {{0}};
     int x;
     int y;
     int r;
@@ -3032,6 +3042,7 @@ static fc_status_t p_parse_residual_levels(p_ctx_t *ctx, p_br_t *br, int is_i16,
     int j;
     fc_status_t st;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(lv, 0, sizeof(*lv));
     if (is_i16) {
         int total_dc = 0;
@@ -3583,6 +3594,7 @@ static fc_status_t p_decode_mb_full(p_ctx_t *ctx, p_dec_t *dec, p_br_t *br, int 
         int chroma_pred_raw = 0;
         uint32_t cpm = 0u;
 
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(intra_modes, 0, sizeof(intra_modes));
         if (idx == 25) {
             /* I_PCM: aligned raw samples straight into the planes. */
@@ -3596,6 +3608,7 @@ static fc_status_t p_decode_mb_full(p_ctx_t *ctx, p_dec_t *dec, p_br_t *br, int 
                 return FC_ERR_TRUNCATED;
             }
             for (gy = 0; gy < 16; gy++) {
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memcpy(dec->y + (size_t)(mb_y * 16 + gy) * dec->coded_w +
                            (size_t)(mb_x * 16),
                        br->data + byte_pos + (size_t)gy * 16u, 16u);
@@ -3604,13 +3617,14 @@ static fc_status_t p_decode_mb_full(p_ctx_t *ctx, p_dec_t *dec, p_br_t *br, int 
                 uint8_t *plane = i == 0 ? dec->cb : dec->cr;
                 uint32_t cw = dec->coded_w / 2u;
                 for (gy = 0; gy < 8; gy++) {
+                    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                     memcpy(plane + (size_t)(mb_y * 8 + gy) * cw + (size_t)(mb_x * 8),
                            br->data + byte_pos + 256u + (size_t)(i * 64) +
                                (size_t)gy * 8u,
                            8u);
                 }
             }
-            br->bitpos += 384u * 8u;
+            br->bitpos += (size_t)384u * 8u;
             for (i = 0; i < 16; i++) {
                 int bx_rel = i & 3;
                 int by_rel = (i >> 2) & 3;
@@ -4240,7 +4254,9 @@ static fc_status_t p_state_decode_p(struct fc_h264_decoder_state *state, const p
     int have_picture_fn = 0;
     fc_status_t st = FC_OK;
 
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&ctx, 0, sizeof(ctx));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&dec, 0, sizeof(dec));
     if (state->nrefs == 0) {
         return FC_ERR_INVALID_FORMAT;
@@ -4289,8 +4305,9 @@ static fc_status_t p_state_decode_p(struct fc_h264_decoder_state *state, const p
         goto done;
     }
     total_mb64 = (uint64_t)dec.mb_w * (uint64_t)dec.mb_h;
-    if (total_mb64 == 0u || total_mb64 > 0xffffffffull || peeks[0].first_mb != 0u ||
-        (uint64_t)peeks[0].first_mb >= total_mb64) {
+    /* peeks[0].first_mb must be 0, so no separate bound check against
+       total_mb64 is needed for it once total_mb64 itself is validated. */
+    if (total_mb64 == 0u || total_mb64 > 0xffffffffull || peeks[0].first_mb != 0u) {
         st = FC_ERR_INVALID_FORMAT;
         goto done;
     }
@@ -4324,9 +4341,13 @@ static fc_status_t p_state_decode_p(struct fc_h264_decoder_state *state, const p
         st = FC_ERR_OOM;
         goto done;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(dec.y, 128, y_count);
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(dec.cb, 128, c_count);
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(dec.cr, 128, c_count);
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(dec.mode4, 2, mode4_count);
     {
         size_t k;

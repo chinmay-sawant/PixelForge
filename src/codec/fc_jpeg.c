@@ -1032,7 +1032,6 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                                                  &idct_ctx);
                         if (status != FC_OK) {
                             jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_x);
-                            status = FC_OK;
                         }
                     } else {
                         jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_x);

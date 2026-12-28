@@ -176,10 +176,13 @@ typedef void (*fc_vtb_cf_dict_set_value_fn)(
     const void *value);
 
 /* dlsym yields void*; memcpy into the typed pointer avoids the
-   pedantic object-to-function-pointer conversion. */
+   pedantic object-to-function-pointer conversion. The copy is
+   exact-size (sizeof(out_var), a function-pointer object) from the
+   void* temporary, so the suppression inside the macro is bounded. */
 #define FC_VTB_RESOLVE(handle, symbol_name, out_var)                        \
     do {                                                                    \
         void *fc_vtb_raw = dlsym((handle), (symbol_name));                  \
+        /* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */ \
         memcpy((void *)&(out_var), (const void *)&fc_vtb_raw,               \
                sizeof(out_var));                                            \
     } while (0)
@@ -372,6 +375,8 @@ static int fc_vtb_api_load(fc_vtb_api_t *api)
     if (api == NULL) {
         return 0;
     }
+    /* Exact-size clear of the whole api struct. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(api, 0, sizeof(*api));
 
     api->vt_handle = dlopen(
@@ -787,6 +792,10 @@ static fc_status_t fc_vtb_build_sample(const uint8_t *data, size_t len,
         au[written + 1u] = (uint8_t)((view.len >> 16) & 0xffu);
         au[written + 2u] = (uint8_t)((view.len >> 8) & 0xffu);
         au[written + 3u] = (uint8_t)(view.len & 0xffu);
+        /* Bounded by the measured total: pass 1 overflow-checked the
+           sum, so written+4+view.len stays within the total-byte au
+           allocation, and written==total is verified after the loop. */
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memcpy(au + written + 4u, view.ptr, view.len);
         written += 4u + view.len;
     }
@@ -856,7 +865,10 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
     if (cp_len > 0u && codec_private == NULL) {
         return FC_ERR_INVALID_ARG;
     }
+    /* Exact-size clears of the local view structs. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&sps, 0, sizeof(sps));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&pps, 0, sizeof(pps));
 
     /* Parameter sets: avcC first, then an Annex B codec_private, then
@@ -896,6 +908,8 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
         return FC_ERR_UNSUPPORTED;
     }
 
+    /* Exact-size clear of the local decode context. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&decode_ctx, 0, sizeof(decode_ctx));
     status = FC_ERR_UNSUPPORTED;
     if (!fc_vtb_api_load(&api)) {
@@ -943,6 +957,8 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
        both arrays, so these stack values need not outlive the call.
        Timing at zero with valid flags (duration invalid = all-zero
        CMTime). CM_TIME flags: 1 is kCMTimeFlags_Valid. */
+    /* Exact-size clear; individual fields are set just below. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&timing, 0, sizeof(timing));
     timing.presentation_ts.value = 0;
     timing.presentation_ts.timescale = 1;
@@ -1029,6 +1045,7 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
             height_sz > (size_t)UINT32_MAX) {
             goto fc_vtb_decode_done;
         }
+        /* Failed lock: no base address to read, and nothing to unlock. */
         if (api.pixel_lock(image_buffer, (uint64_t)FC_VTB_PIXEL_LOCK_READONLY) !=
             0) {
             goto fc_vtb_decode_done;
@@ -1044,10 +1061,17 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
             size_t u_stride = api.pixel_get_plane_stride(image_buffer, 1u);
             size_t v_stride = api.pixel_get_plane_stride(image_buffer, 2u);
 
-            if (fc_vtb_yuv420p_to_rgb24((uint32_t)width_sz,
-                                        (uint32_t)height_sz, y_plane, y_stride,
-                                        u_plane, u_stride, v_plane, v_stride,
-                                        out) == FC_OK) {
+            /* A NULL plane base after a successful lock means the
+               plane layout disagrees with this format: leave the
+               result unsupported (the unlock below still runs). The
+               converters NULL-check again as a second guard. */
+            if (y_plane == NULL || u_plane == NULL || v_plane == NULL) {
+                /* unsupported: fall through to unlock */
+            } else if (fc_vtb_yuv420p_to_rgb24((uint32_t)width_sz,
+                                               (uint32_t)height_sz, y_plane,
+                                               y_stride, u_plane, u_stride,
+                                               v_plane, v_stride,
+                                               out) == FC_OK) {
                 status = FC_OK;
             }
         } else if (pixel_format == FC_VTB_PIXFMT_420V_BIPLANAR_VIDEO) {
@@ -1059,10 +1083,14 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
             size_t cbcr_stride =
                 api.pixel_get_plane_stride(image_buffer, 1u);
 
-            if (fc_vtb_biplanar420_to_rgb24((uint32_t)width_sz,
-                                            (uint32_t)height_sz, y_plane,
-                                            y_stride, cbcr_plane, cbcr_stride,
-                                            out) == FC_OK) {
+            /* Same NULL-plane rule as the planar branch above. */
+            if (y_plane == NULL || cbcr_plane == NULL) {
+                /* unsupported: fall through to unlock */
+            } else if (fc_vtb_biplanar420_to_rgb24((uint32_t)width_sz,
+                                                   (uint32_t)height_sz,
+                                                   y_plane, y_stride,
+                                                   cbcr_plane, cbcr_stride,
+                                                   out) == FC_OK) {
                 status = FC_OK;
             }
         }
