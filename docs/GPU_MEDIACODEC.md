@@ -825,3 +825,196 @@ this wave.
 7. Keep the probe and capability flags off until steps 1 to 6 pass on
    at least one device. Nothing in wave 9 changes
    `fc_platform_backends.c` or `fc_device.c`.
+
+## Wave 10 additions (final audit pass)
+
+Wave 10 is an audit pass over the wave 9 state plus one implemented
+fallback. Only `src/gpu/fc_mediacodec.c` changed in code. Nothing
+here has run on Android: verification was locked compile-only checks
+on this host (see the end of this section), per the pass rules. Test
+files were not touched and no tests were executed.
+
+### AImageReader lifecycle audit
+
+Verdict: creation arguments and teardown order were already correct;
+one partial-creation hardening was added.
+
+- Format argument. Both creators receive the literal format value 35
+  (`FC_MC_FORMAT_YUV_420_888`, the `AIMAGE_FORMAT_YUV_420_888` /
+  `AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420` numbering wave 7 checked
+  against the AOSP headers; it is not a separate planar-only format,
+  which is why the plane checks in `fc_mc_copy_aimage` exist).
+  `AImageReader_newWithUsage` is called as `(width, height, format,
+  usage, maxImages, &reader)` with usage
+  `AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN` (3) and `maxImages` 3, and
+  the fallback `AImageReader_new` as `(width, height, format,
+  maxImages, &reader)`, matching the `NdkImageReader.h` signatures
+  recorded in the wave 9 typedef comments. `maxImages` 3 satisfies
+  the header requirement of at least 2 for `acquireLatestImage`.
+- Window ownership. `AImageReader_getWindow` returns the reader's
+  `ANativeWindow` borrowed by the caller. The code never resolves or
+  calls `ANativeWindow_acquire` or `ANativeWindow_release` anywhere,
+  so the pairing is balanced at zero on both sides: the reader owns
+  the window and `AImageReader_delete` is what releases it. There is
+  no leak to fix and no reference-count imbalance to unwind.
+- Surface lifetime and teardown order. A codec configured with a
+  surface must not outlive that surface, and this code satisfies the
+  stronger ordering: in the shared `done` cleanup the codec is
+  stopped and deleted before the reader is deleted, on success and
+  on every failure path. The wave 10 HEVC retry below preserves the
+  same order (failed codec deleted before the fresh codec is
+  configured with the same window; final cleanup still deletes the
+  codec before the reader).
+- Partial creation. One real gap was found and fixed: if
+  `newWithUsage` failed after producing a partial reader, the
+  fallback `AImageReader_new` call would overwrite the out pointer
+  and leak it. A non-NULL reader left by a failed first creator is
+  now deleted before the fallback runs. The existing branch that
+  deletes a reader when `getWindow` fails (or yields NULL) is
+  unchanged.
+
+### acquireLatestImage poll audit
+
+Verdict: correct, unchanged.
+
+`AImageReader_acquireLatestImage` has no blocking variant, so the
+surface path polls it: at most 100 tries with a 10 ms `nanosleep`
+between tries (about one second), in `fc_mc_sleep_10ms`. `nanosleep`
+is declared through `<time.h>` under the file's
+`_POSIX_C_SOURCE 200809L` feature macro, which bionic provides; the
+NDK build in the remaining steps should still confirm the
+declaration on the lowest supported API level. An interrupted sleep
+simply polls again; the bound is on tries, so the wall-clock total
+can only shrink under signals, never grow past the try count.
+Stale-frame handling is the API's own: `acquireLatestImage` discards
+older queued images internally and hands back only the latest one.
+The returned image is deleted immediately after its planes are
+copied or rejected, with the `done` cleanup as a backstop, so no
+acquired image is retained or leaked on any path out of the poll.
+
+### Output format re-query after FORMAT_CHANGED
+
+Verdict: pass, no stale-cache bug; no code change beyond an audit
+comment at the fetch site.
+
+The dequeue loop fetches and caches nothing. A `-2`
+(`AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED`) or `-3` result only
+retries within the bound. The single `AMediaCodec_getOutputFormat`
+fetch in the byte buffer path happens after a successful dequeue,
+which is necessarily after any format-change notification the loop
+consumed, and the dimension picker reads that fresh format. If the
+loop exhausts after a `-2`, the byte path is never entered and no
+pre-change dimensions are used. The surface and probe paths do not
+read byte-buffer dimensions at all.
+
+### EOS flag value
+
+Verdict: keep 4. The `AMediaCodecBufferInfo` flag constants in
+`NdkMediaCodec.h` are `AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG` = 1,
+`AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM` = 4, and
+`AMEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME` = 8. The code's
+`FC_MC_BUFFER_FLAG_END_OF_STREAM` (4u) matches, and only the EOS
+flag is used. A comment at the define now records all three values
+so the 4 is traceable instead of looking guessed; confirming the
+literals against a real NDK header is still on the device list.
+
+### HEVC split-csd fallback (implemented)
+
+Wave 9 documented the vendor-variance risk and deliberately did
+not implement a retry. Wave 10 implements it, bounded to exactly
+one retry:
+
+- Trigger: HEVC only, and only when the first `configure` (with the
+  documented all-in-one `csd-0` = VPS+SPS+PPS) returns failure.
+  H.264 configure failure still returns `FC_ERR_UNSUPPORTED` at
+  once, as before.
+- Split buffers: a new builder, `fc_mc_build_csd_hevc_vps_sps`,
+  concatenates VPS then SPS in Annex B form into the retry
+  `csd-0`; the PPS alone goes into `csd-1` through the existing
+  `fc_mc_build_csd`, with the same synthetic-header handling as
+  H.264. The all-in-one builder is unchanged and remains the first
+  choice, per the Android MediaCodec reference table.
+- Fresh instance: the failed codec and its format are deleted, a
+  new decoder is created for the same mime type, a new format is
+  built (`mime`, `width`, `height`, split `csd-0`/`csd-1`), and
+  `configure` runs once more with the same surface-or-NULL and
+  flags 0. The reader and its borrowed window stay alive across
+  the retry; the failed codec never started, so no frame is queued
+  to the window before the fresh configure. The library handles
+  stay open throughout (they close only in `done`), so the fresh
+  codec uses the same resolved entry points.
+- Failure handling: a split-buffer allocation failure returns that
+  build status through the common cleanup; failure to create the
+  fresh codec or format, or a second configure failure, returns
+  `FC_ERR_UNSUPPORTED` and the caller keeps its CPU path. There is
+  no loop and no third attempt. A retry also happens when configure
+  failed for a non-csd reason (for example a bad surface); it costs
+  one extra create/configure pair and then gives up the same way.
+- Success flows into the common start/dequeue/copy path exactly
+  once. Split buffers are freed in `done` alongside `csd0`/`csd1`,
+  and the second format replaces the first as the cleanup's format
+  handle, so nothing is double-deleted or leaked by the retry.
+
+### Tidy, forced Android
+
+The `(void *)` cast pattern wave 9 applied to its new resolves is
+now extended to the untouched required-resolve block in
+`fc_mc_load` and to the `memcpy` source in `fc_mc_resolve` itself.
+Those 19 `bugprone-multi-level-implicit-pointer-conversion`
+warnings are gone. The remaining tidy output on the forced-Android
+config is the same 13 `clang-analyzer-security.insecureAPI`
+notices on `memcpy`/`memset` calls whose sizes are known at the
+call site (`sizeof` destinations, or `input_len` already checked
+against the codec input capacity), documented in wave 9 and left
+as-is; `memset_s`/`memcpy_s` are not available across the supported
+Android API floor. No new warnings appeared in the wave 10 code:
+a post-change clang-tidy run reports 13 warnings, all in that
+class, none on a line this wave wrote.
+
+### Wave 10 verification on this host
+
+- Locked compiles through `flock /tmp/framecore-wave4.lock -c '...'`,
+  at `-std=c11` with `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2
+  -Wconversion -Wsign-conversion -Werror`: gcc and clang, as the
+  stub, with `FC_GPU_ENABLED`, with `-D__ANDROID__` forced, and with
+  both macros. All clean. These are compile-only checks against
+  host headers; they prove the Android branch parses warning-free
+  and say nothing about NDK signature agreement or runtime
+  behaviour. No tests were run and no benchmarks were executed in
+  this pass, per its rules.
+- clang-tidy with the repo `.clang-tidy` config and `-D__ANDROID__`
+  forced, also under the lock, before and after: 32 warnings before
+  (19 multi-level, 13 insecureAPI), 13 after (all insecureAPI, as
+  described above).
+
+### Remaining device verification steps (wave 10 list)
+
+1. Build with a real NDK at the lowest supported API level. Confirm
+   the local declarations against that NDK's headers, now including
+   the `NdkImageReader.h` creator argument order and API 26 gate,
+   the `AMediaCodecBufferInfo` flag literals (1/4/8), and
+   `nanosleep` availability under bionic at the API floor.
+2. Exercise the surface path on a device: reader creation at format
+   35 with CPU_READ_OFTEN usage and `maxImages` 3, the borrowed
+   window model (no window release by this code, no crash on
+   codec-then-reader teardown), and the `AImageReader_new` fallback
+   when `newWithUsage` is unavailable.
+3. Measure render-release to `acquireLatestImage` success against
+   the roughly one-second poll bound, and confirm stale frames are
+   discarded by the API with the returned image deleted by this
+   code (no growing queue, no leak across repeated frames).
+4. On a stream/device that emits `INFO_OUTPUT_FORMAT_CHANGED`,
+   log the output format keys before and after and confirm the
+   byte path's post-output fetch sees the new dimensions.
+5. HEVC vendor matrix: for each device, record whether the
+   all-in-one `csd-0` configures, or configure fails and the split
+   retry on the fresh codec succeeds, or both fail and the call
+   returns `FC_ERR_UNSUPPORTED`. The fallback should make the
+   middle case work without any layout change here; a device in
+   the last case is a finding, not a crash.
+6. Confirm the EOS-after-first-timeout behaviour on a decoder that
+   waits for a flush, compare decoded pixels against the software
+   decoders on both paths (including BT.709, full-range, cropped,
+   and odd-sized streams), and only then consider flipping the
+   probe and capability flags in `fc_platform_backends.c` /
+   `fc_device.c`, which this pass does not touch.

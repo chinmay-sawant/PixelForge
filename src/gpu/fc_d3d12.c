@@ -118,6 +118,20 @@
    cbuffer in both HLSL sources, and fc_d3d12_params_t below. */
 #define FC_D3D12_PARAM_COUNT 5u
 
+/* D3DCompile flags for both kernels. OPTIMIZATION_LEVEL3 (0x8000 in
+   the SDK and MinGW headers) buys the fastest shader at a one-time
+   compile cost, which the per-process pipeline cache (below) pays
+   once per kernel rather than per call, so the trade is a win. No
+   DEBUG flag: this backend only ships optimised pipelines, and debug
+   info would need a matching symbol path to be useful. Guarded so a
+   header without the macro falls back to the compiler default (0,
+   i.e. OPTIMIZATION_LEVEL1) instead of failing to build. */
+#ifdef D3DCOMPILE_OPTIMIZATION_LEVEL3
+#define FC_D3D12_COMPILE_FLAGS ((UINT)D3DCOMPILE_OPTIMIZATION_LEVEL3)
+#else
+#define FC_D3D12_COMPILE_FLAGS 0u
+#endif
+
 typedef HRESULT(WINAPI *fc_d3d12_create_dxgi_factory1_fn)(REFIID riid, void **factory_out);
 typedef HRESULT(WINAPI *fc_d3d12_serialize_root_signature_fn)(
     const D3D12_ROOT_SIGNATURE_DESC *root_signature_desc, D3D_ROOT_SIGNATURE_VERSION version,
@@ -289,8 +303,8 @@ static HRESULT fc_d3d12_compile_shader(pD3DCompile compile, const char *source,
     }
     *shader_out = NULL;
 
-    hr = compile(source, (SIZE_T)strlen(source), NULL, NULL, NULL, "main", "cs_5_0", 0u, 0u,
-                 &shader, &errors);
+    hr = compile(source, (SIZE_T)strlen(source), NULL, NULL, NULL, "main", "cs_5_0",
+                 FC_D3D12_COMPILE_FLAGS, 0u, &shader, &errors);
     if (errors != NULL) {
         fc_d3d12_blob_release(errors);
     }
@@ -808,6 +822,23 @@ static fc_status_t fc_d3d12_validate_rgba_src(const fc_image_t *src)
     return FC_OK;
 }
 
+/* Device-removed gate for the stages around the recorded work.
+    GetDeviceRemovedReason returns S_OK while the device lives and a
+    failure HRESULT (device removed/reset) once it does not, so a
+    removed cached device fails fast to FC_ERR_UNSUPPORTED instead
+    of running into a Map or, worse, a readback of never-copied data.
+    The recording calls themselves (CopyBufferRegion, barriers,
+    Dispatch, root binds) return void and have no HRESULT to check;
+    removal there surfaces at Signal or at the bounded fence wait,
+    and the completed-value sentinel check after the wait rejects it.
+    Call sites: before the upload Map (nothing submitted yet, so the
+    cleanup path safely releases per-call objects) and after the
+    fence wait, before the readback Map. */
+static int fc_d3d12_device_removed(ID3D12Device *device)
+{
+    return device == NULL || FAILED(ID3D12Device_GetDeviceRemovedReason(device));
+}
+
 /* One full D3D12 run: cached device/queue/fence/root signature and
  * pipeline (borrowed from the process-lifetime cache) -> per-call
  * allocator, list, event, buffers and views -> upload copy ->
@@ -930,6 +961,12 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
 
         memset(&heap_desc, 0, sizeof(heap_desc));
         heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        /* Exactly the two root descriptor tables: slot 0 SRV (root
+           parameter 0, t0) and slot 1 UAV (root parameter 1, u0),
+           one descriptor each per the ranges in
+           fc_d3d12_create_root_signature. Root parameter 2 is five
+           32-bit constants (b0), which live in the command stream,
+           not in this heap, so they add no descriptors. */
         heap_desc.NumDescriptors = 2u;
         heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         heap_desc.NodeMask = 0u;
@@ -970,10 +1007,17 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
                                                uav_handle);
     }
 
-    /* Stage the packed source rows into the upload buffer. */
+    /* Stage the packed source rows into the upload buffer. The
+       device-removed gate runs first: if the cached device died
+       since it was built, fail here (still nothing submitted, so
+       cleanup releases safely) rather than mapping an upload buffer
+       on a dead device. The Map HRESULT is checked regardless. */
     {
         void *mapped = NULL;
 
+        if (fc_d3d12_device_removed(cache.device)) {
+            goto done;
+        }
         hr = ID3D12Resource_Map(upload, 0u, NULL, &mapped);
         if (FAILED(hr) || mapped == NULL) {
             goto done;
@@ -1109,8 +1153,7 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
                 completed = ID3D12Fence_GetCompletedValue(cache.fence);
             }
         }
-        if (completed == UINT64_MAX ||
-            FAILED(ID3D12Device_GetDeviceRemovedReason(cache.device))) {
+        if (completed == UINT64_MAX || fc_d3d12_device_removed(cache.device)) {
             goto done;
         }
     }

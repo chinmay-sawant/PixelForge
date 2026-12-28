@@ -11,10 +11,11 @@
 
 /* NEON backends (AArch64 only; this TU is empty elsewhere and the
  * dispatcher only references these symbols under the same guard).
- * Same algorithms as the x86 backends: box H radius <= 16 direct
- * epi16 tap accumulates (two uint16x8_t accumulators for 16 lanes,
- * scalar prefix edges/tail), box V sliding uint32x4_t column sums,
- * gaussian with vfmaq_f32 over taps, Sobel int16x8_t gx/gy then the
+ * Same algorithms as the x86 backends: box H radius <= 16 vector
+ * uint32x4_t prefix differences in the middle (scalar prefix
+ * edges/tail), box V sliding uint32x4_t column sums (scalar initial
+ * sums; see the note there), gaussian with vfmaq_f32 over taps and
+ * two chunks per weight broadcast, Sobel int16x8_t gx/gy then the
  * scalar sqrt/clamp. Vector loads (vld1_u8/vld1q_f32) only touch
  * bytes inside the row/plane chunk being processed. */
 
@@ -35,6 +36,11 @@ static size_t clamp_index(int64_t v, size_t dim)
 static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
                                 uint32_t radius, uint32_t *scratch)
 {
+    /* Initial sums stay scalar on NEON. The widen helper below loads
+       8 bytes for a 4-lane widening, which is not safe at a row end,
+       and there is no AArch64 compiler or run here to verify a safe
+       variant. The sliding update in fc_k_box_v_plane_neon is the
+       part that matters and it is unchanged. */
     size_t x = 0u;
     size_t t = 0u;
 
@@ -127,28 +133,28 @@ void fc_k_box_h_plane_neon(const uint8_t *src, uint8_t *dst, size_t width,
             dst[x] = box_h_prefix_pixel(src, width, radius, scratch, x);
         }
         x = mid_begin;
-        while (x < mid_end && mid_end - x >= 16u) {
-            uint16x8_t acc_lo = vdupq_n_u16(0u);
-            uint16x8_t acc_hi = vdupq_n_u16(0u);
-            int64_t tap = 0;
+        /* Prefix difference per lane: P[x+i+rad+1] - P[x+i-rad] is the
+           exact window sum (uint32x4_t subtraction wraps modulo 2^32
+           exactly as the uint32_t scalar prefix difference; the sum
+           itself is at most 33*255 under the radius <= 16 gate above).
+           Loads stay within scratch[0..width]: the chunk lies in the
+           middle, so x+3 < width-rad bounds both prefix indices. The
+           half add and the scalar division are the old expressions.
+           Uncompiled on x86 (empty TU there); mirrored from the x86
+           epi32 form with intrinsics already used in this file. */
+        while (x < mid_end && mid_end - x >= 4u) {
+            uint32x4_t hi_pref = vld1q_u32(scratch + x + rad + 1u);
+            uint32x4_t lo_pref = vld1q_u32(scratch + x - rad);
+            uint32x4_t sums = vaddq_u32(vsubq_u32(hi_pref, lo_pref),
+                                         vdupq_n_u32((uint32_t)(count / 2u)));
+            uint32_t vals[4];
             size_t i = 0u;
-            uint16_t tmp_lo[8];
-            uint16_t tmp_hi[8];
-            for (tap = -(int64_t)radius; tap <= (int64_t)radius; tap++) {
-                size_t off = (size_t)((int64_t)x + tap);
-                uint8x16_t b = vld1q_u8(src + off);
-                acc_lo = vaddq_u16(acc_lo, vmovl_u8(vget_low_u8(b)));
-                acc_hi = vaddq_u16(acc_hi, vmovl_u8(vget_high_u8(b)));
+
+            vst1q_u32(vals, sums);
+            for (i = 0u; i < 4u; i++) {
+                dst[x + i] = (uint8_t)((uint64_t)vals[i] / count);
             }
-            acc_lo = vaddq_u16(acc_lo, vdupq_n_u16((uint16_t)(count / 2u)));
-            acc_hi = vaddq_u16(acc_hi, vdupq_n_u16((uint16_t)(count / 2u)));
-            vst1q_u16(tmp_lo, acc_lo);
-            vst1q_u16(tmp_hi, acc_hi);
-            for (i = 0u; i < 8u; i++) {
-                dst[x + i] = (uint8_t)((uint64_t)tmp_lo[i] / count);
-                dst[x + 8u + i] = (uint8_t)((uint64_t)tmp_hi[i] / count);
-            }
-            x += 16u;
+            x += 4u;
         }
         for (; x < width; x++) {
             dst[x] = box_h_prefix_pixel(src, width, radius, scratch, x);
@@ -266,6 +272,23 @@ void fc_k_gauss_h_plane_neon(const float *src, float *dst, size_t width,
             dst[x] = gauss_h_pixel(src, width, weights, kernel_len, x);
         }
         x = mid_begin;
+        /* Two chunks share each weight broadcast. Each accumulator
+           still adds taps in ascending k order, vfmaq unchanged.
+           Uncompiled on x86; mirrored from the x86 paired form. */
+        while (x < mid_end && mid_end - x >= 8u) {
+            float32x4_t acc0 = vdupq_n_f32(0.0f);
+            float32x4_t acc1 = vdupq_n_f32(0.0f);
+            size_t k = 0u;
+
+            for (k = 0u; k < kernel_len; k++) {
+                float32x4_t w = vdupq_n_f32(weights[k]);
+                acc0 = vfmaq_f32(acc0, w, vld1q_f32(src + (x - left_off) + k));
+                acc1 = vfmaq_f32(acc1, w, vld1q_f32(src + (x + 4u - left_off) + k));
+            }
+            vst1q_f32(dst + x, acc0);
+            vst1q_f32(dst + x + 4u, acc1);
+            x += 8u;
+        }
         while (x < mid_end && mid_end - x >= 4u) {
             float32x4_t acc = vdupq_n_f32(0.0f);
             size_t k = 0u;
@@ -307,6 +330,22 @@ void fc_k_gauss_v_plane_neon(const float *src, float *dst, size_t width, size_t 
                 continue;
             }
             x = 0u;
+            while (width - x >= 8u) {
+                float32x4_t acc0 = vdupq_n_f32(0.0f);
+                float32x4_t acc1 = vdupq_n_f32(0.0f);
+                size_t k = 0u;
+
+                for (k = 0u; k < kernel_len; k++) {
+                    size_t ys = y + k - top_off;
+                    const float *p = src + ys * width + x;
+                    float32x4_t w = vdupq_n_f32(weights[k]);
+                    acc0 = vfmaq_f32(acc0, w, vld1q_f32(p));
+                    acc1 = vfmaq_f32(acc1, w, vld1q_f32(p + 4u));
+                }
+                vst1q_f32(drow + x, acc0);
+                vst1q_f32(drow + x + 4u, acc1);
+                x += 8u;
+            }
             while (width - x >= 4u) {
                 float32x4_t acc = vdupq_n_f32(0.0f);
                 size_t k = 0u;

@@ -467,6 +467,11 @@ fc_status_t fc_parallel_for(fc_tpool_t *pool, size_t count, size_t grain,
     fc_tpool_t *active = pool;
     fc_tpool_t *own_pool = NULL;
     fc_range_task_t *tasks = NULL;
+    /* Stack fast path for the common small chunk count. The descriptors
+       stay alive until fc_tpool_wait below returns, which is before this
+       frame returns, so stack storage is safe here. */
+    fc_range_task_t stack_desc[64];
+    int tasks_on_heap = 0;
     size_t workers = 0;
     size_t cap = 0;
     size_t effective_grain = 0;
@@ -513,13 +518,20 @@ fc_status_t fc_parallel_for(fc_tpool_t *pool, size_t count, size_t grain,
         }
     }
     chunks = fc_ceil_div(count, effective_grain);
-    /* One serially allocated descriptor array for all chunks: allocated
-       by the caller thread before submission, freed by it after
-       fc_tpool_wait, so no allocation happens on worker threads. */
-    tasks = (fc_range_task_t *)fc_mem_calloc(NULL, chunks, sizeof(*tasks));
-    if (tasks == NULL) {
-        fn(ctx, 0, count);
-        return FC_OK;
+    /* Descriptor array for all chunks: stack storage when the chunk
+       count fits, heap otherwise. Either way it is filled by the caller
+       thread before submission and dead after fc_tpool_wait, so no
+       allocation happens on worker threads. Same ranges are submitted
+       on both paths. */
+    if (chunks <= (sizeof(stack_desc) / sizeof(stack_desc[0]))) {
+        tasks = stack_desc;
+    } else {
+        tasks_on_heap = 1;
+        tasks = (fc_range_task_t *)fc_mem_calloc(NULL, chunks, sizeof(*tasks));
+        if (tasks == NULL) {
+            fn(ctx, 0, count);
+            return FC_OK;
+        }
     }
     if (active == NULL) {
         /* Shared default pool first: creating and destroying a pool on
@@ -529,7 +541,9 @@ fc_status_t fc_parallel_for(fc_tpool_t *pool, size_t count, size_t grain,
         if (active == NULL) {
             if (fc_tpool_create(0, &own_pool) != FC_OK) {
                 fn(ctx, 0, count);
-                fc_mem_free(NULL, tasks);
+                if (tasks_on_heap) {
+                    fc_mem_free(NULL, tasks);
+                }
                 return FC_OK; /* no pool available: run serially */
             }
             active = own_pool;
@@ -553,7 +567,9 @@ fc_status_t fc_parallel_for(fc_tpool_t *pool, size_t count, size_t grain,
         begin = end;
     }
     fc_tpool_wait(active);
-    fc_mem_free(NULL, tasks);
+    if (tasks_on_heap) {
+        fc_mem_free(NULL, tasks);
+    }
     if (own_pool != NULL) {
         fc_tpool_destroy(own_pool);
     }

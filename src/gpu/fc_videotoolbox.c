@@ -46,9 +46,20 @@ typedef void *fc_vtb_pixel_buffer_ref_t;
 typedef int32_t fc_vtb_os_status_t;
 typedef uint32_t fc_vtb_codec_type_t;
 
-/* kCMVideoCodecType_H264 ('h264'). */
+/* kCMVideoCodecType_H264 ('h264'). OSType/CMVideoCodecType and
+   CVPixelFormatType are uint32 fourccs packed big-endian: the first
+   character is the most significant byte, i.e.
+   ('4'<<24)|('2'<<16)|('0'<<8)|'v' = 0x34323076 for '420v'. The
+   little-endian byte reversal (0x76323034) would never match a real
+   CVPixelBufferGetPixelFormatType result. Wave-10 audit: every
+   constant below was checked against that packing (values in the
+   _Static_asserts) and was already correct; the asserts pin them. */
 #define FC_VTB_CODEC_TYPE_H264 0x68323634u
 
+_Static_assert(FC_VTB_CODEC_TYPE_H264 ==
+                   (((uint32_t)'h' << 24) | ((uint32_t)'2' << 16) |
+                    ((uint32_t)'6' << 8) | (uint32_t)'4'),
+               "h264 fourcc packing");
 /* CVPixelFormatType fourccs handled in the conversion step. Wave-7
    audit correction: '420f' is bi-planar FULL range, not planar (the
    wave-6 label was wrong); planar video range is 'y420'. Full-range
@@ -60,16 +71,48 @@ typedef uint32_t fc_vtb_codec_type_t;
 #define FC_VTB_PIXFMT_420F_BIPLANAR_FULL 0x34323066u /* '420f' (unsupported) */
 #define FC_VTB_PIXFMT_F420_PLANAR_FULL 0x66343230u    /* 'f420' (unsupported) */
 
+_Static_assert(FC_VTB_PIXFMT_420Y_PLANAR_VIDEO ==
+                   (((uint32_t)'y' << 24) | ((uint32_t)'4' << 16) |
+                    ((uint32_t)'2' << 8) | (uint32_t)'0'),
+               "y420 fourcc packing");
+_Static_assert(FC_VTB_PIXFMT_420V_BIPLANAR_VIDEO ==
+                   (((uint32_t)'4' << 24) | ((uint32_t)'2' << 16) |
+                    ((uint32_t)'0' << 8) | (uint32_t)'v'),
+               "420v fourcc packing");
+_Static_assert(FC_VTB_PIXFMT_420F_BIPLANAR_FULL ==
+                   (((uint32_t)'4' << 24) | ((uint32_t)'2' << 16) |
+                    ((uint32_t)'0' << 8) | (uint32_t)'f'),
+               "420f fourcc packing");
+_Static_assert(FC_VTB_PIXFMT_F420_PLANAR_FULL ==
+                   (((uint32_t)'f' << 24) | ((uint32_t)'4' << 16) |
+                    ((uint32_t)'2' << 8) | (uint32_t)'0'),
+               "f420 fourcc packing");
+
 /* kCVPixelBufferLock_ReadOnly. */
 #define FC_VTB_PIXEL_LOCK_READONLY 1u
 
-/* CMTime layout (value, timescale, flags, epoch). */
+/* CMTime layout (value, timescale, flags, epoch). Wave-10 audit
+   against CoreMedia CMTime.h: CMTimeValue is int64_t, CMTimeScale is
+   uint32_t, CMTimeFlags is uint32_t, CMTimeEpoch is int64_t, in that
+   order (flags follows timescale; epoch is last, not swapped). The
+   timescale field was int32_t here before this wave: same size and
+   offsets, wrong signedness, now corrected to uint32_t. On the
+   64-bit Apple platforms the asserts pin offsets 0/8/12/16 and the
+   24-byte size; they are skipped on a hypothetical non-LP64 target
+   where int64_t alignment could differ. */
 typedef struct {
     int64_t value;
-    int32_t timescale;
+    uint32_t timescale;
     uint32_t flags;
     int64_t epoch;
 } fc_vtb_cm_time_t;
+
+#if defined(__LP64__)
+_Static_assert(sizeof(fc_vtb_cm_time_t) == 24, "CMTime size");
+_Static_assert(offsetof(fc_vtb_cm_time_t, timescale) == 8, "CMTime timescale");
+_Static_assert(offsetof(fc_vtb_cm_time_t, flags) == 12, "CMTime flags");
+_Static_assert(offsetof(fc_vtb_cm_time_t, epoch) == 16, "CMTime epoch");
+#endif
 
 /* CMSampleTimingInfo: presentation, decode, duration (header order). */
 typedef struct {
@@ -77,6 +120,11 @@ typedef struct {
     fc_vtb_cm_time_t decode_ts;
     fc_vtb_cm_time_t duration;
 } fc_vtb_cm_sample_timing_info_t;
+
+#if defined(__LP64__)
+_Static_assert(sizeof(fc_vtb_cm_sample_timing_info_t) == 72,
+               "CMSampleTimingInfo size");
+#endif
 
 /* Plain-C session callback record accepted by
    VTDecompressionSessionCreate. Passed as NULL here because delivery
@@ -215,8 +263,13 @@ typedef struct {
        caller then passes a NULL specification and decode proceeds. */
     fc_vtb_cf_dict_create_mutable_fn dict_create_mutable;
     fc_vtb_cf_dict_set_value_fn dict_set_value;
-    fc_vtb_cf_type_ref_t cf_boolean_true; /* dereferenced kCFBooleanTrue */
-    fc_vtb_cf_type_ref_t vt_hw_decode_key; /* dereferenced VT spec key */
+    fc_vtb_cf_type_ref_t cf_boolean_true; /* dereferenced kCFBooleanTrue
+                                             (CFBooleanRef-as-void*) */
+    fc_vtb_cf_type_ref_t vt_hw_decode_key; /* dereferenced VT spec key
+                                              (CFStringRef-as-void*:
+                                              kVTVideoDecoderSpecification_
+                                              EnableHardwareAccelerated-
+                                              VideoDecoder is a CFString) */
     const void *dict_key_callbacks; /* &kCFTypeDictionaryKeyCallBacks */
     const void *dict_value_callbacks; /* &kCFTypeDictionaryValueCallBacks */
 } fc_vtb_api_t;
@@ -517,7 +570,21 @@ static void fc_vtb_api_unload(fc_vtb_api_t *api)
    for VTDecompressionSessionCreate. Returns NULL (VideoToolbox chooses
    the decoder) when any optional piece is missing or creation fails;
    the caller releases a non-NULL result after the create call, since
-   the session retains/copies what it needs. Never fails the decode. */
+   the session retains/copies what it needs. Never fails the decode.
+   Wave-10 ownership audit: the key is a CFStringRef global and the
+   value is kCFBooleanTrue (CFBooleanRef), both modelled as the
+   void* fc_vtb_cf_type_ref_t; CFDictionarySetValue takes
+   (const void *key, const void *value), so the modelled types line
+   up with the real key/value types. The kCFType...CallBacks retain
+   the key and value when set, so this file takes no separate retain
+   on them and the dictionary's own release balances those retains
+   (both are immortal singletons regardless). The caller releases the
+   dictionary exactly once, after VTDecompressionSessionCreate has
+   returned, on both the success and failure paths (see the call
+   site): assumption, per the usual CF create-rule reading of that
+   API, is that the session copies/retains the specification it needs
+   at creation and does not borrow the caller's dictionary beyond the
+   call. The macOS runner must confirm this empirically. */
 static fc_vtb_cf_dictionary_ref_t fc_vtb_create_hw_decoder_spec(
     const fc_vtb_api_t *api)
 {
@@ -926,6 +993,16 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
     param_ptrs[1] = pps.ptr;
     param_sizes[0] = sps.len;
     param_sizes[1] = pps.len;
+    /* Wave-10 audit: CMFormatDescriptionCreateFromH264ParameterSets
+       copies the SPS/PPS bytes into the format description it
+       creates, so sps/pps views (into caller-owned data /
+       codec_private) and these stack pointer/size arrays only need
+       to live for this call; the views outlive the call anyway (see
+       the parameter-set search above). Failure mode, both branches:
+       a nonzero status or a NULL format_desc goes to teardown with
+       the result still FC_ERR_UNSUPPORTED, i.e. CPU fallback, and
+       format_desc stays NULL so nothing is released; a successful
+       create owns its copy of the parameter sets from here on. */
     vt_status = api.format_desc_h264(NULL, 2u, param_ptrs, param_sizes, 4,
                                      &format_desc);
     if (vt_status != 0 || format_desc == NULL) {
@@ -956,15 +1033,20 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
        the same thing directly as au_len. CMSampleBufferCreate copies
        both arrays, so these stack values need not outlive the call.
        Timing at zero with valid flags (duration invalid = all-zero
-       CMTime). CM_TIME flags: 1 is kCMTimeFlags_Valid. */
+       CMTime). CM_TIME flags: 1 is kCMTimeFlags_Valid. Wave-10
+       audit: the memset zeroes every field including both epochs
+       and the whole duration CMTime (flags 0 there = invalid, as
+       intended); presentation/decode then get value 0, timescale 1,
+       flags kCMTimeFlags_Valid. The struct field order is
+       presentation, decode, duration (header order). */
     /* Exact-size clear; individual fields are set just below. */
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&timing, 0, sizeof(timing));
     timing.presentation_ts.value = 0;
-    timing.presentation_ts.timescale = 1;
+    timing.presentation_ts.timescale = 1u;
     timing.presentation_ts.flags = 1u;
     timing.decode_ts.value = 0;
-    timing.decode_ts.timescale = 1;
+    timing.decode_ts.timescale = 1u;
     timing.decode_ts.flags = 1u;
     sample_size = au_len;
     vt_status = api.sample_buffer_create(
@@ -981,7 +1063,14 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
        decoder specification requests hardware acceleration only when
        VTIsHardwareDecodeSupported said yes, and only on a best-effort
        basis: NULL (any piece missing) lets VideoToolbox choose, which
-       is the wave-6 behaviour. Released right after create either way. */
+       is the wave-6 behaviour. Released right after create either
+       way: on success the session is assumed to have copied/retained
+       the specification it needs during the create call (see
+       fc_vtb_create_hw_decoder_spec), and on failure this function
+       still owns the dictionary, so the unconditional release below
+       -- placed after the create call returns and before the status
+       check branches to teardown -- covers both paths exactly once.
+       decoder_spec is not referenced again after this. */
     if (hw_supported) {
         decoder_spec = fc_vtb_create_hw_decoder_spec(&api);
     }
@@ -1097,7 +1186,10 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
         (void)api.pixel_unlock(image_buffer,
                                (uint64_t)FC_VTB_PIXEL_LOCK_READONLY);
         /* Any other pixel format stays FC_ERR_UNSUPPORTED: fall back.
-           That includes full-range '420f'/'f420' (see defines above)
+           Only 'y420' (planar) and '420v' (bi-planar) have branches
+           above, compared against the big-endian OSType constants at
+           the defines (wave-10 checked, asserts pin them). That
+           includes full-range '420f'/'f420' (see defines above)
            and 10-bit formats, which the limited-range BT.601
            converters must not claim. */
     }

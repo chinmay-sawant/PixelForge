@@ -26,11 +26,14 @@ struct fc_arena {
 
 static size_t fc_arena_header_bytes(void)
 {
-    size_t aligned = 0;
     /* Header struct followed by payload; payload start aligned to
-       max_align_t so default allocations are maximally aligned. */
-    (void)fc_checked_align_up(sizeof(fc_arena_block_t), _Alignof(max_align_t), &aligned);
-    return aligned;
+       max_align_t so default allocations are maximally aligned. Both
+       inputs are compile-time constants: _Alignof(max_align_t) is a
+       power of two and sizeof the block header is far from overflow,
+       so this mask form gives exactly the value fc_checked_align_up
+       returned for them, without a call on every allocation. */
+    return (sizeof(fc_arena_block_t) + (_Alignof(max_align_t) - 1u)) &
+           ~(size_t)(_Alignof(max_align_t) - 1u);
 }
 
 static uint8_t *fc_arena_block_payload(fc_arena_block_t *block)
@@ -110,6 +113,7 @@ fc_status_t fc_arena_create(size_t block_size, const fc_allocator_t *alloc, fc_a
 void *fc_arena_alloc_aligned(fc_arena_t *arena, size_t size, size_t alignment)
 {
     size_t effective_alignment = alignment;
+    size_t align_mask = 0;
     size_t request = size;
 
     if (arena == NULL) {
@@ -121,6 +125,7 @@ void *fc_arena_alloc_aligned(fc_arena_t *arena, size_t size, size_t alignment)
     if (effective_alignment < _Alignof(max_align_t)) {
         effective_alignment = _Alignof(max_align_t);
     }
+    align_mask = effective_alignment - 1;
     if (request == 0) {
         request = 1;
     }
@@ -142,8 +147,8 @@ void *fc_arena_alloc_aligned(fc_arena_t *arena, size_t size, size_t alignment)
         }
         payload = fc_arena_block_payload(block);
         raw_addr = (uintptr_t)(payload + block->used);
-        aligned_addr = (raw_addr + (uintptr_t)(effective_alignment - 1)) &
-                       ~(uintptr_t)(effective_alignment - 1);
+        aligned_addr = (raw_addr + (uintptr_t)align_mask) &
+                       ~(uintptr_t)align_mask;
         offset = (size_t)(aligned_addr - (uintptr_t)payload);
         if (fc_checked_add_size(offset, request, &new_used) == FC_OK &&
             new_used <= block->capacity) {
@@ -158,7 +163,7 @@ void *fc_arena_alloc_aligned(fc_arena_t *arena, size_t size, size_t alignment)
         {
             /* Padding depends on the fresh block's payload address,
                which we do not know yet; bound it by alignment-1. */
-            size_t padding = effective_alignment - 1;
+            size_t padding = align_mask;
             size_t needed_payload = 0;
             if (fc_checked_add_size(request, padding, &needed_payload) != FC_OK) {
                 return NULL;

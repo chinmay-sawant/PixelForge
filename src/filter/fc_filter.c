@@ -167,9 +167,22 @@ static void fc_filter_extract_range(void *ctxv, size_t begin, size_t end)
     for (y = begin; y < end; y++) {
         const uint8_t *srow = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
         uint8_t *drow = ctx->plane + y * (size_t)ctx->img->width;
-        size_t x = 0u;
-        for (x = 0u; x < (size_t)ctx->img->width; x++) {
-            drow[x] = srow[x * (size_t)ctx->channels];
+        if (ctx->channels == 1) {
+            /* Packed single-channel row is one width-byte copy (channel 0). */
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memcpy(drow, srow, (size_t)ctx->img->width);
+            continue;
+        }
+        {
+            /* Same bytes in the same order; stepped pointer replaces the
+             * per-sample multiply. */
+            const uint8_t *sp = srow;
+            const uint8_t *se = sp + (size_t)ctx->img->width * (size_t)ctx->channels;
+            size_t step = (size_t)ctx->channels;
+            uint8_t *dp = drow;
+            for (; sp < se; sp += step) {
+                *dp++ = *sp;
+            }
         }
     }
 }
@@ -190,9 +203,22 @@ static void fc_filter_write_range(void *ctxv, size_t begin, size_t end)
     for (y = begin; y < end; y++) {
         uint8_t *drow = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
         const uint8_t *srow = ctx->plane + y * (size_t)ctx->img->width;
-        size_t x = 0u;
-        for (x = 0u; x < (size_t)ctx->img->width; x++) {
-            drow[x * (size_t)ctx->channels] = srow[x];
+        if (ctx->channels == 1) {
+            /* Packed single-channel row is one width-byte copy (channel 0). */
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memcpy(drow, srow, (size_t)ctx->img->width);
+            continue;
+        }
+        {
+            /* Same bytes in the same order; stepped pointer replaces the
+             * per-sample multiply. */
+            uint8_t *dp = drow;
+            uint8_t *de = dp + (size_t)ctx->img->width * (size_t)ctx->channels;
+            size_t step = (size_t)ctx->channels;
+            const uint8_t *sp = srow;
+            for (; dp < de; dp += step) {
+                *dp = *sp++;
+            }
         }
     }
 }
@@ -211,11 +237,14 @@ static void fc_filter_extract_f_range(void *ctxv, size_t begin, size_t end)
     size_t y = 0u;
 
     for (y = begin; y < end; y++) {
-        const uint8_t *srow = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
-        float *drow = ctx->plane + y * (size_t)ctx->img->width;
-        size_t x = 0u;
-        for (x = 0u; x < (size_t)ctx->img->width; x++) {
-            drow[x] = (float)srow[x * (size_t)ctx->channels];
+        /* Same bytes converted in the same order; stepped pointer replaces
+         * the per-sample multiply (step 1 == contiguous). */
+        const uint8_t *sp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
+        const uint8_t *se = sp + (size_t)ctx->img->width * (size_t)ctx->channels;
+        size_t step = (size_t)ctx->channels;
+        float *dp = ctx->plane + y * (size_t)ctx->img->width;
+        for (; sp < se; sp += step) {
+            *dp++ = (float)*sp;
         }
     }
 }
@@ -234,11 +263,14 @@ static void fc_filter_write_f_range(void *ctxv, size_t begin, size_t end)
     size_t y = 0u;
 
     for (y = begin; y < end; y++) {
-        uint8_t *drow = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
-        const float *srow = ctx->plane + y * (size_t)ctx->img->width;
-        size_t x = 0u;
-        for (x = 0u; x < (size_t)ctx->img->width; x++) {
-            drow[x * (size_t)ctx->channels] = clamp_round_double((double)srow[x]);
+        /* Same values in the same order; stepped pointer replaces the
+         * per-sample multiply (step 1 == contiguous). */
+        uint8_t *dp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
+        uint8_t *de = dp + (size_t)ctx->img->width * (size_t)ctx->channels;
+        size_t step = (size_t)ctx->channels;
+        const float *sp = ctx->plane + y * (size_t)ctx->img->width;
+        for (; dp < de; dp += step) {
+            *dp = clamp_round_double((double)*sp++);
         }
     }
 }
@@ -354,22 +386,20 @@ static void fc_filter_sharpen_range(void *ctxv, size_t begin, size_t end)
     size_t y = 0u;
 
     for (y = begin; y < end; y++) {
-        const uint8_t *srow = ctx->src->data + y * ctx->src->stride;
-        const uint8_t *brow = ctx->blur->data + y * ctx->blur->stride;
-        uint8_t *drow = ctx->dst->data + y * ctx->dst->stride;
-        size_t x = 0u;
-        int c = 0;
-        for (x = 0u; x < (size_t)ctx->src->width; x++) {
-            for (c = 0; c < ctx->channels; c++) {
-                size_t idx = x * (size_t)ctx->channels + (size_t)c;
-                double centre = (double)srow[idx];
-                double blurred = (double)brow[idx];
-                double val = centre;
-                if (centre != blurred) {
-                    val = centre + (double)ctx->amount * (centre - blurred);
-                }
-                drow[idx] = clamp_round_double(val);
+        /* Same samples in the same order; sequential pointers replace the
+         * per-sample index multiply. */
+        const uint8_t *sp = ctx->src->data + y * ctx->src->stride;
+        const uint8_t *bp = ctx->blur->data + y * ctx->blur->stride;
+        uint8_t *dp = ctx->dst->data + y * ctx->dst->stride;
+        const uint8_t *se = sp + (size_t)ctx->src->width * (size_t)ctx->channels;
+        for (; sp < se; sp++, bp++, dp++) {
+            double centre = (double)*sp;
+            double blurred = (double)*bp;
+            double val = centre;
+            if (centre != blurred) {
+                val = centre + (double)ctx->amount * (centre - blurred);
             }
+            *dp = clamp_round_double(val);
         }
     }
 }

@@ -443,6 +443,79 @@ static const fc_mp3_huff_t fc_mp3_huff[32] = {
 };
 
 /* ------------------------------------------------------------------ */
+/* Huffman primary lookup tables (built at decoder init)               */
+/* ------------------------------------------------------------------ */
+
+/* One 9-bit primary-lookup entry: a codeword of len bits (1..9) decoding
+ * to (x, y). len == 0 marks "no codeword within 9 bits here": the caller
+ * falls back to the original tree walk, which consumes and validates the
+ * bits exactly as before. Entries are derived by simulating that walk on
+ * every 9-bit prefix, so a hit returns the same (x, y) consuming the same
+ * number of bits by construction. Tables 16..23 share one tree and
+ * 24..31 share another, so there are 15 distinct trees to index. */
+typedef struct {
+    int16_t x;
+    int16_t y;
+    uint8_t len;
+} fc_mp3_huff_lut_entry_t;
+
+typedef struct {
+    const int16_t *tree;
+    int len;
+} fc_mp3_huff_tree_t;
+
+static const fc_mp3_huff_tree_t fc_mp3_huff_trees[15] = {
+    {fc_mp3_huff_t1, FC_MP3_LEN_T1},   /* 0: table 1 */
+    {fc_mp3_huff_t2, FC_MP3_LEN_T2},   /* 1: table 2 */
+    {fc_mp3_huff_t3, FC_MP3_LEN_T3},   /* 2: table 3 */
+    {fc_mp3_huff_t5, FC_MP3_LEN_T5},   /* 3: table 5 */
+    {fc_mp3_huff_t6, FC_MP3_LEN_T6},   /* 4: table 6 */
+    {fc_mp3_huff_t7, FC_MP3_LEN_T7},   /* 5: table 7 */
+    {fc_mp3_huff_t8, FC_MP3_LEN_T8},   /* 6: table 8 */
+    {fc_mp3_huff_t9, FC_MP3_LEN_T9},   /* 7: table 9 */
+    {fc_mp3_huff_t10, FC_MP3_LEN_T10}, /* 8: table 10 */
+    {fc_mp3_huff_t11, FC_MP3_LEN_T11}, /* 9: table 11 */
+    {fc_mp3_huff_t12, FC_MP3_LEN_T12}, /* 10: table 12 */
+    {fc_mp3_huff_t13, FC_MP3_LEN_T13}, /* 11: table 13 */
+    {fc_mp3_huff_t15, FC_MP3_LEN_T15}, /* 12: table 15 */
+    {fc_mp3_huff_t16, FC_MP3_LEN_T16}, /* 13: tables 16..23 */
+    {fc_mp3_huff_t24, FC_MP3_LEN_T24}, /* 14: tables 24..31 */
+};
+
+static int fc_mp3_huff_lut_index(int table)
+{
+    switch (table) {
+    case 1: return 0;
+    case 2: return 1;
+    case 3: return 2;
+    case 5: return 3;
+    case 6: return 4;
+    case 7: return 5;
+    case 8: return 6;
+    case 9: return 7;
+    case 10: return 8;
+    case 11: return 9;
+    case 12: return 10;
+    case 13: return 11;
+    case 15: return 12;
+    case 16: case 17: case 18: case 19:
+    case 20: case 21: case 22: case 23:
+        return 13;
+    case 24: case 25: case 26: case 27:
+    case 28: case 29: case 30: case 31:
+        return 14;
+    default: return -1; /* tables 0, 4, 14 are handled before any lookup */
+    }
+}
+
+/* Count1 table A primary lookup (6-bit peek): pattern index and code
+ * length, or len == 0 for the original bit-by-bit search fallback. */
+typedef struct {
+    int16_t pat;
+    uint8_t len;
+} fc_mp3_count1_lut_entry_t;
+
+/* ------------------------------------------------------------------ */
 /* Parsed structures                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -546,6 +619,31 @@ static uint32_t fc_mp3_br_get(fc_mp3_bits_t *br, int nbits)
 {
     uint32_t v = 0;
     int i;
+    if (nbits <= 0) {
+        return 0;
+    }
+    /* Fast path: every requested bit is in range. Extract whole byte
+     * chunks instead of testing bounds per bit; the extracted value and
+     * the final position are identical to the per-bit loop below. */
+    if (br->pos >= 0 && (uint64_t)br->pos + (uint64_t)nbits <= (uint64_t)br->len * 8u) {
+        int64_t p = br->pos;
+        int rem = nbits;
+        while (rem > 0) {
+            size_t byte = (size_t)(p >> 3);
+            int off = (int)(p & 7);
+            int take = 8 - off;
+            uint32_t chunk;
+            if (take > rem) {
+                take = rem;
+            }
+            chunk = (uint32_t)((br->data[byte] >> (8 - off - take)) & ((1u << take) - 1u));
+            v = (v << take) | chunk;
+            p += take;
+            rem -= take;
+        }
+        br->pos = p;
+        return v;
+    }
     for (i = 0; i < nbits; i++) {
         uint32_t bit = 0;
         if (br->pos >= 0 && (uint64_t)br->pos < (uint64_t)br->len * 8u) {
@@ -559,6 +657,41 @@ static uint32_t fc_mp3_br_get(fc_mp3_bits_t *br, int nbits)
         br->pos++;
     }
     return v;
+}
+
+/* Peek the next nbits (nbits <= 32) starting at br->pos without advancing
+ * pos or setting overflow. Bits outside the data (including before byte
+ * 0, when pos is negative) peek as zero, exactly as fc_mp3_br_get would
+ * return them. Pair with fc_mp3_br_drop to commit a peeked field. This
+ * replaces a persistent accumulator cache: decode code rewrites br->pos
+ * directly between granules, so a cache would need invalidation on every
+ * such rewrite, while a direct peek has no state to invalidate. */
+static uint32_t fc_mp3_br_peek(fc_mp3_bits_t *br, int nbits)
+{
+    uint64_t acc = 0;
+    int i;
+    for (i = 0; i < nbits; i++) {
+        int64_t p = br->pos + i;
+        uint32_t bit = 0;
+        if (p >= 0 && (uint64_t)p < (uint64_t)br->len * 8u) {
+            bit = (uint32_t)((br->data[(size_t)(p >> 3)] >> (7 - (int)(p & 7))) & 1u);
+        }
+        acc = (acc << 1) | (uint64_t)bit;
+    }
+    return (uint32_t)acc;
+}
+
+/* Advance pos by nbits as if those bits had been read one by one,
+ * including setting overflow when any dropped bit was out of range. */
+static void fc_mp3_br_drop(fc_mp3_bits_t *br, int nbits)
+{
+    if (nbits <= 0) {
+        return;
+    }
+    if (br->pos < 0 || (uint64_t)br->pos + (uint64_t)nbits > (uint64_t)br->len * 8u) {
+        br->overflow = 1;
+    }
+    br->pos += nbits;
 }
 
 /* Bit reader over a fixed byte block (side information). */
@@ -1434,8 +1567,11 @@ static void fc_mp3_read_scalefactors(fc_mp3_bits_t *br, const fc_mp3_header_t *h
     }
 }
 
-/* Decode one Huffman pair. Returns 0 on success. */
-static int fc_mp3_huff_pair(fc_mp3_bits_t *br, int table, int *x, int *y)
+/* Decode one Huffman pair. Returns 0 on success. lut (nullable) is the
+ * 512-entry primary table for this table's tree; a hit consumes exactly
+ * the codeword length the tree walk below would consume. */
+static int fc_mp3_huff_pair(fc_mp3_bits_t *br, int table,
+                            const fc_mp3_huff_lut_entry_t lut[512], int *x, int *y)
 {
     const fc_mp3_huff_t *ht;
     size_t idx = 0;
@@ -1452,6 +1588,16 @@ static int fc_mp3_huff_pair(fc_mp3_bits_t *br, int table, int *x, int *y)
     }
     if (ht->tree == NULL) {
         return -1; /* tables 4 and 14 are unused */
+    }
+    if (lut != NULL) {
+        const fc_mp3_huff_lut_entry_t *e = &lut[fc_mp3_br_peek(br, 9)];
+        if (e->len != 0) {
+            fc_mp3_br_drop(br, e->len);
+            *x = e->x;
+            *y = e->y;
+            return 0;
+        }
+        /* Longer codeword or invalid path: the walk below decides. */
     }
     for (guard = 0; guard < ht->len + 2; guard++) {
         int16_t e;
@@ -1494,7 +1640,9 @@ static int fc_mp3_decode_value(fc_mp3_bits_t *br, int *value, int linbits)
  * region. Returns 0 on success. */
 static int fc_mp3_huffman_decode(fc_mp3_bits_t *br, const fc_mp3_header_t *h,
                                  const fc_mp3_gc_t *gc, int64_t seg_start_bit,
-                                 int seg_bits, int32_t is[576])
+                                 int seg_bits, int32_t is[576],
+                                 const fc_mp3_huff_lut_entry_t huff_luts[15][512],
+                                 const fc_mp3_count1_lut_entry_t count1_lut[64])
 {
     int big2 = gc->big_values * 2;
     int r0, r1;
@@ -1530,8 +1678,13 @@ static int fc_mp3_huffman_decode(fc_mp3_bits_t *br, const fc_mp3_header_t *h,
         int region = (line < r0) ? 0 : ((line < r1) ? 1 : 2);
         int table = gc->table_select[region];
         int x, y, lb;
-        if (fc_mp3_huff_pair(br, table, &x, &y) != 0) {
-            return -1;
+        {
+            int lut_idx = fc_mp3_huff_lut_index(table);
+            const fc_mp3_huff_lut_entry_t *lut =
+                (huff_luts != NULL && lut_idx >= 0) ? huff_luts[lut_idx] : NULL;
+            if (fc_mp3_huff_pair(br, table, lut, &x, &y) != 0) {
+                return -1;
+            }
         }
         lb = fc_mp3_huff[table].linbits;
         fc_mp3_decode_value(br, &x, lb);
@@ -1558,17 +1711,28 @@ static int fc_mp3_huffman_decode(fc_mp3_bits_t *br, const fc_mp3_header_t *h,
             uint32_t acc = 0;
             int len = 0;
             int found = -1;
-            for (len = 1; len <= 6; len++) {
-                int p;
-                acc = (acc << 1) | fc_mp3_br_get(br, 1);
-                for (p = 0; p < 16; p++) {
-                    if (fc_mp3_count1a_len[p] == len && fc_mp3_count1a_code[p] == acc) {
-                        found = p;
+            if (count1_lut != NULL) {
+                const fc_mp3_count1_lut_entry_t *ce = &count1_lut[fc_mp3_br_peek(br, 6)];
+                if (ce->len != 0) {
+                    fc_mp3_br_drop(br, ce->len);
+                    found = ce->pat;
+                }
+            }
+            if (found >= 0) {
+                vbits = found;
+            } else {
+                for (len = 1; len <= 6; len++) {
+                    int p;
+                    acc = (acc << 1) | fc_mp3_br_get(br, 1);
+                    for (p = 0; p < 16; p++) {
+                        if (fc_mp3_count1a_len[p] == len && fc_mp3_count1a_code[p] == acc) {
+                            found = p;
+                            break;
+                        }
+                    }
+                    if (found >= 0) {
                         break;
                     }
-                }
-                if (found >= 0) {
-                    break;
                 }
             }
             if (found < 0) {
@@ -1814,7 +1978,87 @@ typedef struct {
     float synth_d[512];
     float overlap[2][32][18];
     float vbuf[2][1024];
+    /* Precomputed at init from the same formulas the hot loops used to
+     * evaluate per sample (fc_mp3_long_window, and the short-window sine
+     * in fc_mp3_imdct_granule): identical float values, hoisted sin()
+     * calls out of the IMDCT loops. Index [bt][i], bt in 0..3. */
+    float win_long[4][36];
+    float win_short[12];
+    fc_mp3_huff_lut_entry_t huff_lut[15][512];
+    fc_mp3_count1_lut_entry_t count1_lut[64];
 } fc_mp3_decoder_t;
+
+static float fc_mp3_long_window(int bt, int i);
+
+/* Build the 9-bit Huffman LUTs and the count1 table-A LUT into dec by
+ * simulating the original decoding walks on synthetic prefixes. Built
+ * per allocated decoder (no shared mutable state); the cost is a few
+ * tens of thousands of table steps once per decode call. */
+static void fc_mp3_build_huff_luts(fc_mp3_decoder_t *dec)
+{
+    int t, p;
+    for (t = 0; t < 15; t++) {
+        const int16_t *tree = fc_mp3_huff_trees[t].tree;
+        int tlen = fc_mp3_huff_trees[t].len;
+        for (p = 0; p < 512; p++) {
+            fc_mp3_huff_lut_entry_t *e = &dec->huff_lut[t][p];
+            size_t idx = 0;
+            int consumed = 0;
+            e->x = 0;
+            e->y = 0;
+            e->len = 0;
+            for (;;) {
+                int16_t ev;
+                if (idx >= (size_t)tlen) {
+                    break;
+                }
+                ev = tree[idx++];
+                if (ev < 0) {
+                    int bit;
+                    if (consumed >= 9) {
+                        break;
+                    }
+                    bit = (p >> (8 - consumed)) & 1;
+                    consumed++;
+                    if (bit) {
+                        idx += (size_t)(-ev);
+                    }
+                    if (idx > (size_t)tlen) {
+                        break;
+                    }
+                } else {
+                    e->x = (int16_t)((int)ev / 16);
+                    e->y = (int16_t)((int)ev % 16);
+                    e->len = (uint8_t)consumed;
+                    break;
+                }
+            }
+        }
+    }
+    for (p = 0; p < 64; p++) {
+        dec->count1_lut[p].pat = -1;
+        dec->count1_lut[p].len = 0;
+    }
+    for (p = 0; p < 16; p++) {
+        int len = fc_mp3_count1a_len[p];
+        int code = fc_mp3_count1a_code[p];
+        int suffixes = 1 << (6 - len);
+        int s;
+        if (len <= 0 || len > 6 || code >= (1 << len)) {
+            continue;
+        }
+        for (s = 0; s < suffixes; s++) {
+            int idx = (code << (6 - len)) | s;
+            if (dec->count1_lut[idx].len != 0 && dec->count1_lut[idx].pat != p) {
+                dec->count1_lut[idx].pat = -1;
+                dec->count1_lut[idx].len = 0;
+            } else {
+                dec->count1_lut[idx].pat = (int16_t)p;
+                dec->count1_lut[idx].len = (uint8_t)len;
+            }
+        }
+    }
+}
 
 static void fc_mp3_decoder_init(fc_mp3_decoder_t *dec)
 {
@@ -1848,6 +2092,15 @@ static void fc_mp3_decoder_init(fc_mp3_decoder_t *dec)
     for (i = 1; i < 256; i++) {
         dec->synth_d[512 - i] = (i % 64 == 0) ? dec->synth_d[i] : -dec->synth_d[i];
     }
+    for (i = 0; i < 4; i++) {
+        for (k = 0; k < 36; k++) {
+            dec->win_long[i][k] = fc_mp3_long_window(i, k);
+        }
+    }
+    for (i = 0; i < 12; i++) {
+        dec->win_short[i] = (float)sin(FC_MP3_PI / 12.0 * ((double)i + 0.5));
+    }
+    fc_mp3_build_huff_luts(dec);
 }
 
 /* Long-block IMDCT window value for block type bt at output i (36). */
@@ -1899,27 +2152,32 @@ static void fc_mp3_imdct_granule(fc_mp3_decoder_t *dec, int ch, const fc_mp3_hea
 
     for (sb = 0; sb < 32; sb++) {
         float z[36];
+        /* Hoisted bases only: the k-ascending accumulation order (and
+         * hence every float partial sum) is unchanged from before. */
+        const float *xr_sb = xr + sb * 18;
         // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(z, 0, sizeof(z));
         if (sb < long_subbands) {
             int bt = (gc->block_type == 2) ? 0 : gc->block_type;
+            const float *win = dec->win_long[bt];
             for (i = 0; i < 36; i++) {
                 float acc = 0.0f;
+                const float *cos_row = dec->cos_long[i];
                 for (k = 0; k < 18; k++) {
-                    acc += xr[sb * 18 + k] * dec->cos_long[i][k];
+                    acc += xr_sb[k] * cos_row[k];
                 }
-                z[i] = acc * fc_mp3_long_window(bt, i);
+                z[i] = acc * win[i];
             }
         } else {
             for (w = 0; w < 3; w++) {
+                const float *xr_w = xr_sb + w;
                 for (i = 0; i < 12; i++) {
                     float acc = 0.0f;
-                    float win;
+                    const float *cos_row = dec->cos_short[i];
                     for (k = 0; k < 6; k++) {
-                        acc += xr[sb * 18 + 3 * k + w] * dec->cos_short[i][k];
+                        acc += xr_w[3 * k] * cos_row[k];
                     }
-                    win = (float)sin(FC_MP3_PI / 12.0 * ((double)i + 0.5));
-                    z[6 + 6 * w + i] += acc * win;
+                    z[6 + 6 * w + i] += acc * dec->win_short[i];
                 }
             }
         }
@@ -1939,6 +2197,7 @@ static void fc_mp3_synth_step(fc_mp3_decoder_t *dec, int ch, const float s[32],
                               float out[32])
 {
     float *v = dec->vbuf[ch];
+    const float *synth_d = dec->synth_d;
     float u[512];
     float wbuf[512];
     int i, j, k;
@@ -1947,8 +2206,9 @@ static void fc_mp3_synth_step(fc_mp3_decoder_t *dec, int ch, const float s[32],
     memmove(v + 64, v, sizeof(float) * (1024u - 64u));
     for (i = 0; i < 64; i++) {
         float acc = 0.0f;
+        const float *nrow = dec->synth_n[i];
         for (k = 0; k < 32; k++) {
-            acc += dec->synth_n[i][k] * s[k];
+            acc += nrow[k] * s[k];
         }
         v[i] = acc;
     }
@@ -1959,7 +2219,7 @@ static void fc_mp3_synth_step(fc_mp3_decoder_t *dec, int ch, const float s[32],
         }
     }
     for (i = 0; i < 512; i++) {
-        wbuf[i] = u[i] * dec->synth_d[i];
+        wbuf[i] = u[i] * synth_d[i];
     }
     for (j = 0; j < 32; j++) {
         float acc = 0.0f;
@@ -2109,7 +2369,9 @@ static fc_status_t fc_mp3_decode_granule(fc_mp3_bits_t *br, fc_mp3_decoder_t *de
         int64_t seg_start = frame_bit_start + *seg_offset;
         br->pos = seg_start;
         fc_mp3_read_scalefactors(br, h, si, gr, ch);
-        if (fc_mp3_huffman_decode(br, h, gc, seg_start, gc->part2_3_length, is) != 0) {
+        if (fc_mp3_huffman_decode(br, h, gc, seg_start, gc->part2_3_length, is,
+                                  (const fc_mp3_huff_lut_entry_t (*)[512])dec->huff_lut,
+                                  dec->count1_lut) != 0) {
             return FC_ERR_INVALID_FORMAT;
         }
         fc_mp3_requantize(h, gc, is, xr[ch]);

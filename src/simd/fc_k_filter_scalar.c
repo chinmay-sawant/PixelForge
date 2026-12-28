@@ -38,18 +38,25 @@ static uint8_t box_round(uint64_t sum, uint64_t count)
 static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
                                 uint32_t radius, uint32_t *scratch)
 {
-    size_t x = 0u;
-
-    for (x = 0u; x < width; x++) {
-        scratch[x] = 0u;
+    /* Per-element operations are independent across x and unchanged;
+     * sequential pointers replace the indexed loops. */
+    {
+        uint32_t *sp = scratch;
+        uint32_t *se = scratch + width;
+        for (; sp < se; sp++) {
+            *sp = 0u;
+        }
     }
     if (width == 0u || height == 0u) {
         return;
     }
     if (height == 1u) {
         uint64_t count = 2u * (uint64_t)radius + 1u;
-        for (x = 0u; x < width; x++) {
-            scratch[x] = (uint32_t)(count * (uint64_t)src[x]);
+        uint32_t *sp = scratch;
+        uint32_t *se = scratch + width;
+        const uint8_t *bp = src;
+        for (; sp < se; sp++, bp++) {
+            *sp = (uint32_t)(count * (uint64_t)*bp);
         }
         return;
     }
@@ -58,13 +65,21 @@ static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
         size_t last_included =
             (uint64_t)radius < (uint64_t)(height - 1u) ? (size_t)radius : height - 1u;
 
-        for (x = 0u; x < width; x++) {
-            scratch[x] = (uint32_t)(top_mult * (uint64_t)src[x]);
+        {
+            uint32_t *sp = scratch;
+            uint32_t *se = scratch + width;
+            const uint8_t *bp = src;
+            for (; sp < se; sp++, bp++) {
+                *sp = (uint32_t)(top_mult * (uint64_t)*bp);
+            }
         }
         for (size_t t = 1u; t <= last_included; t++) {
             const uint8_t *row = src + t * width;
-            for (x = 0u; x < width; x++) {
-                scratch[x] += (uint32_t)row[x];
+            uint32_t *sp = scratch;
+            uint32_t *se = scratch + width;
+            const uint8_t *bp = row;
+            for (; sp < se; sp++, bp++) {
+                *sp += (uint32_t)*bp;
             }
         }
         if ((uint64_t)radius >= (uint64_t)(height - 1u)) {
@@ -73,8 +88,11 @@ static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
             uint64_t extra = (uint64_t)radius - (uint64_t)(height - 1u);
             const uint8_t *row = src + (height - 1u) * width;
             if (extra != 0u) {
-                for (x = 0u; x < width; x++) {
-                    scratch[x] += (uint32_t)(extra * (uint64_t)row[x]);
+                uint32_t *sp = scratch;
+                uint32_t *se = scratch + width;
+                const uint8_t *bp = row;
+                for (; sp < se; sp++, bp++) {
+                    *sp += (uint32_t)(extra * (uint64_t)*bp);
                 }
             }
         }
@@ -109,8 +127,16 @@ void fc_k_box_h_plane_scalar(const uint8_t *src, uint8_t *dst, size_t width,
         return;
     }
     scratch[0] = 0u;
-    for (x = 0u; x < width; x++) {
-        scratch[x + 1u] = scratch[x] + (uint32_t)src[x];
+    {
+        /* Same prefix sums in the same order; sequential pointers. */
+        uint32_t *sp = scratch + 1;
+        uint32_t *se = scratch + width + 1u;
+        const uint8_t *bp = src;
+        uint32_t run = 0u;
+        for (; sp < se; sp++, bp++) {
+            run += (uint32_t)*bp;
+            *sp = run;
+        }
     }
     {
         uint64_t count = 2u * (uint64_t)radius + 1u;
@@ -172,18 +198,25 @@ void fc_k_box_v_plane_scalar(const uint8_t *src, uint8_t *dst, size_t width, siz
         uint64_t half = count / 2u;
         int64_t rad = (int64_t)radius;
         for (y = 0u; y < height; y++) {
-            uint8_t *drow = dst + y * width;
-            for (x = 0u; x < width; x++) {
-                drow[x] = (uint8_t)(((uint64_t)scratch[x] + half) / count);
+            /* Same divisions and column-sum updates in the same order;
+             * sequential pointers replace the indexed loops. The integer
+             * division (sum + count/2) / count is kept exact (no float
+             * reciprocal), per the rounding contract. */
+            uint8_t *dp = dst + y * width;
+            uint8_t *de = dp + width;
+            const uint32_t *sp = scratch;
+            for (; dp < de; dp++, sp++) {
+                *dp = (uint8_t)(((uint64_t)*sp + half) / count);
             }
             if (y + 1u < height) {
                 size_t enter = clamp_index((int64_t)y + rad + 1, height);
                 size_t leave = clamp_index((int64_t)y - rad, height);
-                const uint8_t *erow = src + enter * width;
-                const uint8_t *lrow = src + leave * width;
-                for (x = 0u; x < width; x++) {
-                    scratch[x] =
-                        scratch[x] + (uint32_t)erow[x] - (uint32_t)lrow[x];
+                const uint8_t *ep = src + enter * width;
+                const uint8_t *lp = src + leave * width;
+                const uint8_t *ee = ep + width;
+                uint32_t *wp = scratch;
+                for (; ep < ee; ep++, lp++, wp++) {
+                    *wp = *wp + (uint32_t)*ep - (uint32_t)*lp;
                 }
             }
         }
@@ -197,14 +230,37 @@ void fc_k_gauss_h_plane_scalar(const float *src, float *dst, size_t width,
         return;
     }
     {
+        /* Interior pixels need no clamp (every tap index is in range by
+         * construction); edge pixels keep the clamped loop. Tap order and
+         * float operations are unchanged in both. */
         int64_t centre = (int64_t)(kernel_len / 2u);
-        for (size_t x = 0u; x < width; x++) {
+        int64_t w = (int64_t)width;
+        int64_t x_lo = centre;
+        int64_t x_hi = w - ((int64_t)kernel_len - 1 - centre);
+        int64_t x = 0;
+        for (; x < x_lo && x < w; x++) {
             float acc = 0.0f;
             for (size_t k = 0u; k < kernel_len; k++) {
-                size_t xs = clamp_index((int64_t)x + (int64_t)k - centre, width);
+                size_t xs = clamp_index(x + (int64_t)k - centre, width);
                 acc += weights[k] * src[xs];
             }
-            dst[x] = acc;
+            dst[(size_t)x] = acc;
+        }
+        for (; x < x_hi && x < w; x++) {
+            float acc = 0.0f;
+            const float *tap_src = src + (size_t)(x - centre);
+            for (size_t k = 0u; k < kernel_len; k++) {
+                acc += weights[k] * tap_src[k];
+            }
+            dst[(size_t)x] = acc;
+        }
+        for (; x < w; x++) {
+            float acc = 0.0f;
+            for (size_t k = 0u; k < kernel_len; k++) {
+                size_t xs = clamp_index(x + (int64_t)k - centre, width);
+                acc += weights[k] * src[xs];
+            }
+            dst[(size_t)x] = acc;
         }
     }
 }
@@ -217,16 +273,36 @@ void fc_k_gauss_v_plane_scalar(const float *src, float *dst, size_t width, size_
         return;
     }
     {
+        /* The clamped source row for tap k depends only on y, so resolve
+         * the row pointers once per output row (stack-capped; longer
+         * kernels keep the per-pixel clamp loop). Same tap order and
+         * float operations. */
         int64_t centre = (int64_t)(kernel_len / 2u);
+        int use_rows = kernel_len <= 256u;
         for (size_t y = 0u; y < height; y++) {
             float *orow = scratch_row != NULL ? scratch_row : dst + y * width;
-            for (size_t x = 0u; x < width; x++) {
-                float acc = 0.0f;
+            if (use_rows) {
+                const float *rows[256];
                 for (size_t k = 0u; k < kernel_len; k++) {
                     size_t ys = clamp_index((int64_t)y + (int64_t)k - centre, height);
-                    acc += weights[k] * src[ys * width + x];
+                    rows[k] = src + ys * width;
                 }
-                orow[x] = acc;
+                for (size_t x = 0u; x < width; x++) {
+                    float acc = 0.0f;
+                    for (size_t k = 0u; k < kernel_len; k++) {
+                        acc += weights[k] * rows[k][x];
+                    }
+                    orow[x] = acc;
+                }
+            } else {
+                for (size_t x = 0u; x < width; x++) {
+                    float acc = 0.0f;
+                    for (size_t k = 0u; k < kernel_len; k++) {
+                        size_t ys = clamp_index((int64_t)y + (int64_t)k - centre, height);
+                        acc += weights[k] * src[ys * width + x];
+                    }
+                    orow[x] = acc;
+                }
             }
             if (scratch_row != NULL) {
                 /* scratch_row holds width floats; dst row stays in plane. */
@@ -249,20 +325,19 @@ static uint8_t sobel_magnitude(int gx, int gy)
     return (uint8_t)floor(mag + 0.5);
 }
 
-static uint8_t sobel_pixel(const uint8_t *gray, size_t width, size_t height, size_t x, size_t y)
+/* Row bases are hoisted by the caller (ym/y/yp row offsets are the same
+ * for every x in the row); neighbour indices and integer math unchanged. */
+static uint8_t sobel_pixel(const uint8_t *gray, size_t top_off, size_t mid_off, size_t bot_off,
+                           size_t x, size_t xm, size_t xp)
 {
-    size_t xm = x > 0u ? x - 1u : 0u;
-    size_t xp = x + 1u < width ? x + 1u : width - 1u;
-    size_t ym = y > 0u ? y - 1u : 0u;
-    size_t yp = y + 1u < height ? y + 1u : height - 1u;
-    int tl = (int)gray[ym * width + xm];
-    int tc = (int)gray[ym * width + x];
-    int tr = (int)gray[ym * width + xp];
-    int ml = (int)gray[y * width + xm];
-    int mr = (int)gray[y * width + xp];
-    int bl = (int)gray[yp * width + xm];
-    int bc = (int)gray[yp * width + x];
-    int br = (int)gray[yp * width + xp];
+    int tl = (int)gray[top_off + xm];
+    int tc = (int)gray[top_off + x];
+    int tr = (int)gray[top_off + xp];
+    int ml = (int)gray[mid_off + xm];
+    int mr = (int)gray[mid_off + xp];
+    int bl = (int)gray[bot_off + xm];
+    int bc = (int)gray[bot_off + x];
+    int br = (int)gray[bot_off + xp];
     int gx = -tl - 2 * ml - bl + tr + 2 * mr + br;
     int gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
     return sobel_magnitude(gx, gy);
@@ -276,8 +351,15 @@ void fc_k_sobel_plane_scalar(const uint8_t *gray, uint8_t *dst, size_t width, si
         return;
     }
     for (y = 0u; y < height; y++) {
+        size_t ym = y > 0u ? y - 1u : 0u;
+        size_t yp = y + 1u < height ? y + 1u : height - 1u;
+        size_t top_off = ym * width;
+        size_t mid_off = y * width;
+        size_t bot_off = yp * width;
         for (size_t x = 0u; x < width; x++) {
-            dst[y * width + x] = sobel_pixel(gray, width, height, x, y);
+            size_t xm = x > 0u ? x - 1u : 0u;
+            size_t xp = x + 1u < width ? x + 1u : width - 1u;
+            dst[mid_off + x] = sobel_pixel(gray, top_off, mid_off, bot_off, x, xm, xp);
         }
     }
 }

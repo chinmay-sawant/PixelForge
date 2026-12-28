@@ -61,10 +61,11 @@ void fc_k_idct8x8_neon(const float *src64, float *dst64)
         vst1q_f32(&tmp[v * 8], acc0);
         vst1q_f32(&tmp[v * 8 + 4], acc1);
     }
+    const float32x4_t quarter = vdupq_n_f32(0.25f);
+
     for (y = 0; y < 8; ++y) {
         float32x4_t acc0 = vdupq_n_f32(0.0f);
         float32x4_t acc1 = vdupq_n_f32(0.0f);
-        const float32x4_t quarter = vdupq_n_f32(0.25f);
         for (v = 0; v < 8; ++v) {
             const float32x4_t b = vdupq_n_f32(fc_k_idct_col[v][y]);
             acc0 = vaddq_f32(acc0, vmulq_f32(vld1q_f32(&tmp[v * 8]), b));

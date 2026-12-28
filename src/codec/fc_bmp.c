@@ -29,6 +29,22 @@ static int32_t bmp_rd_i32le(const uint8_t *p)
     return -1 - (int32_t)(UINT32_MAX - u);
 }
 
+/* Little-endian stores matching fc_buffer_append_u16le/u32le byte for
+ * byte, used to build the 54-byte encode header on the stack. */
+static void bmp_wr_u16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void bmp_wr_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
 static fc_status_t bmp_read_entire_file(const char *path, fc_buffer_t *buf)
 {
     FILE *f = fopen(path, "rb");
@@ -203,34 +219,65 @@ fc_status_t fc_bmp_decode(const uint8_t *data, size_t len, fc_image_t **out)
         return FC_ERR_INTERNAL;
     }
 
-    uint32_t dst_channels = (bpp == 32u) ? 4u : 3u;
-    for (uint32_t y = 0; y < height; y++) {
-        uint32_t src_y = top_down ? y : (height - 1u - y);
-        const uint8_t *src_row = data + (size_t)data_offset + (size_t)src_y * stride_bmp;
-        uint8_t *dst_row = img->data + (size_t)y * img->stride;
-        for (uint32_t x = 0; x < width; x++) {
-            uint8_t *dst = dst_row + (size_t)x * (size_t)dst_channels;
-            if (bpp == 24u) {
-                const uint8_t *src = src_row + (size_t)x * 3u;
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-            } else if (bpp == 32u) {
-                const uint8_t *src = src_row + (size_t)x * 4u;
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
-            } else {
-                uint8_t idx = src_row[x];
+    /* One loop per bpp (no per-pixel format branch) with pointer bumps
+     * instead of per-pixel multiplies. The byte assignments, the source
+     * row selection (top-down vs bottom-up), and the palette bounds error
+     * are exactly the ones the unified loop made, so the decoded bytes
+     * and the invalid-palette-index result are unchanged. The BGR/BGRA
+     * to RGB/RGBA swizzle is still per pixel: a bulk copy would still
+     * need that pass, and copying then flipping rows in place would add
+     * passes the direct-to-destination-row mapping already avoids. */
+    if (bpp == 24u) {
+        for (uint32_t y = 0; y < height; y++) {
+            uint32_t src_y = top_down ? y : (height - 1u - y);
+            const uint8_t *src = data + (size_t)data_offset + (size_t)src_y * stride_bmp;
+            uint8_t *dst = img->data + (size_t)y * img->stride;
+            for (uint32_t x = 0; x < width; x++) {
+                uint8_t b = src[0];
+                uint8_t g = src[1];
+                uint8_t r = src[2];
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                src += 3;
+                dst += 3;
+            }
+        }
+    } else if (bpp == 32u) {
+        for (uint32_t y = 0; y < height; y++) {
+            uint32_t src_y = top_down ? y : (height - 1u - y);
+            const uint8_t *src = data + (size_t)data_offset + (size_t)src_y * stride_bmp;
+            uint8_t *dst = img->data + (size_t)y * img->stride;
+            for (uint32_t x = 0; x < width; x++) {
+                uint8_t b = src[0];
+                uint8_t g = src[1];
+                uint8_t r = src[2];
+                uint8_t a = src[3];
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = a;
+                src += 4;
+                dst += 4;
+            }
+        }
+    } else {
+        const uint8_t *palette = data + dib_end;
+        for (uint32_t y = 0; y < height; y++) {
+            uint32_t src_y = top_down ? y : (height - 1u - y);
+            const uint8_t *src = data + (size_t)data_offset + (size_t)src_y * stride_bmp;
+            uint8_t *dst = img->data + (size_t)y * img->stride;
+            for (uint32_t x = 0; x < width; x++) {
+                uint8_t idx = *src++;
                 if ((size_t)idx >= palette_count) {
                     fc_image_destroy(img);
                     return FC_ERR_INVALID_FORMAT;
                 }
-                const uint8_t *entry = data + dib_end + (size_t)idx * 4u;
+                const uint8_t *entry = palette + (size_t)idx * 4u;
                 dst[0] = entry[2];
                 dst[1] = entry[1];
                 dst[2] = entry[0];
+                dst += 3;
             }
         }
     }
@@ -344,23 +391,34 @@ fc_status_t fc_bmp_encode(const fc_image_t *image, fc_buffer_t *out)
     uint32_t file_size = (uint32_t)file_size_sz;
     uint32_t image_size = (uint32_t)image_size_sz;
 
-    BMP_FAIL_CLEANUP(fc_buffer_append_u8(out, (uint8_t)'B'));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u8(out, (uint8_t)'M'));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, file_size));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u16le(out, 0u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u16le(out, 0u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, 54u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, 40u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, src->width));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, src->height));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u16le(out, 1u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u16le(out, bpp));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, 0u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, image_size));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, 2835u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, 2835u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, 0u));
-    BMP_FAIL_CLEANUP(fc_buffer_append_u32le(out, 0u));
+    /* Reserve the exact file size up front so the header and row
+     * appends below cannot realloc. The header is built on the stack
+     * with the same little-endian stores the per-field appenders used
+     * and written in one append. On a reserve failure nothing has been
+     * appended yet, where the old code could have written part of the
+     * header before failing; a successful encode emits the same bytes. */
+    BMP_FAIL_CLEANUP(fc_buffer_reserve(out, file_size_sz));
+    {
+        uint8_t header[54];
+        header[0] = (uint8_t)'B';
+        header[1] = (uint8_t)'M';
+        bmp_wr_u32le(header + 2, file_size);
+        bmp_wr_u16le(header + 6, 0u);
+        bmp_wr_u16le(header + 8, 0u);
+        bmp_wr_u32le(header + 10, 54u);
+        bmp_wr_u32le(header + 14, 40u);
+        bmp_wr_u32le(header + 18, src->width);
+        bmp_wr_u32le(header + 22, src->height);
+        bmp_wr_u16le(header + 26, 1u);
+        bmp_wr_u16le(header + 28, bpp);
+        bmp_wr_u32le(header + 30, 0u);
+        bmp_wr_u32le(header + 34, image_size);
+        bmp_wr_u32le(header + 38, 2835u);
+        bmp_wr_u32le(header + 42, 2835u);
+        bmp_wr_u32le(header + 46, 0u);
+        bmp_wr_u32le(header + 50, 0u);
+        BMP_FAIL_CLEANUP(fc_buffer_append(out, header, sizeof(header)));
+    }
 
     size_t padding = stride_bmp - row_bytes;
     for (uint32_t row = src->height; row > 0u; row--) {

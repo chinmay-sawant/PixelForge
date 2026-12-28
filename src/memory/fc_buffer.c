@@ -103,9 +103,16 @@ fc_status_t fc_buffer_append(fc_buffer_t *buf, const void *data, size_t len)
     if (fc_checked_add_size(buf->len, len, &new_len) != FC_OK) {
         return FC_ERR_OVERFLOW;
     }
-    st = fc_buffer_reserve(buf, len);
-    if (st != FC_OK) {
-        return st;
+    /* Fast path: when the bytes already fit, write directly instead of
+       calling fc_buffer_reserve (which would redo the checked add and
+       the ceiling check, then return without allocating). The ceiling
+       check stays in the condition, so an over-ceiling request still
+       goes through reserve and fails there exactly as before. */
+    if (new_len > buf->cap || new_len > FC_BUFFER_MAX_SIZE) {
+        st = fc_buffer_reserve(buf, len);
+        if (st != FC_OK) {
+            return st;
+        }
     }
     /* reserve above ensured cap >= buf->len + len. */
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
@@ -169,9 +176,13 @@ fc_status_t fc_buffer_append_fill(fc_buffer_t *buf, uint8_t v, size_t count)
     if (fc_checked_add_size(buf->len, count, &new_len) != FC_OK) {
         return FC_ERR_OVERFLOW;
     }
-    st = fc_buffer_reserve(buf, count);
-    if (st != FC_OK) {
-        return st;
+    /* Same fast path as fc_buffer_append: skip the reserve call when
+       the fill already fits under cap and under the size ceiling. */
+    if (new_len > buf->cap || new_len > FC_BUFFER_MAX_SIZE) {
+        st = fc_buffer_reserve(buf, count);
+        if (st != FC_OK) {
+            return st;
+        }
     }
     /* reserve above ensured cap >= buf->len + count. */
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)

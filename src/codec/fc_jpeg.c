@@ -141,7 +141,7 @@ static const huff_spec_t kHuffSpecs[4] = {
 };
 /* clang-format on */
 
-static uint8_t clamp_round_255(double v)
+static inline uint8_t clamp_round_255(double v)
 {
     double r = floor(v + 0.5);
     if (r < 0.0) {
@@ -172,12 +172,49 @@ static void quantize_fdct(const float fdct[64], const uint8_t qt[64], int32_t co
 
 /* ------------------------------- decoder ------------------------------- */
 
+/* 9-bit primary Huffman lookup, built at SOS from the canonical
+   codes already in huff_table_t (wave 10). Codes longer than 9 bits
+   have no entry and fall back to the original bit-by-bit walk. */
+#define FC_JPEG_HUFF_LUT_BITS 9u
+#define FC_JPEG_HUFF_LUT_SIZE (1u << FC_JPEG_HUFF_LUT_BITS)
+#define FC_JPEG_HUFF_LUT_HISTORY 16u
+
+typedef struct {
+    uint8_t sym;
+    uint8_t len; /* 0 = no code of <= LUT bits under this prefix */
+} huff_lut_entry_t;
+
 typedef struct {
     const uint8_t *data;
     size_t len;
-    size_t pos;
-    uint32_t bitbuf; /* low bitcnt bits valid */
-    int bitcnt;
+    size_t pos; /* file offset of the next byte to load into acc */
+    /* Top-aligned accumulator: the next stream bit is bit 63.
+       avail_bits counts the real bits loaded into acc; bits below
+       them in a peeked 64-bit window are zero padding, never
+       consumable. Consume is refused (via the fill error) when it
+       would pass avail_bits, exactly as the old per-bit reader
+       failed when it ran out of entropy bytes. */
+    uint64_t acc;
+    int avail_bits;
+    /* File offset just past each loaded logical byte, ring indexed
+       by load sequence. A peek may load bytes the next symbol does
+       not consume; br_expect_restart rewinds pos over the whole
+       unconsumed bytes using this history, so it sees exactly the
+       position the old reader (which loaded bytes only on demand)
+       would have seen. nloads and start_pos reset at each restart
+       boundary, and the accumulator holds at most 8 bytes, well
+       inside the 16-entry ring. */
+    size_t load_ends[FC_JPEG_HUFF_LUT_HISTORY];
+    size_t nloads;
+    size_t start_pos; /* pos when nloads was last reset */
+    /* Set once a load fails at the current pos (end of buffer or a
+       marker where entropy data was expected). Data is immutable
+       and pos does not move on failure, so retrying would return
+       the same status; caching it keeps a long 0xFF run at a
+       truncated end from being rescanned on every peek. Cleared
+       when pos is reset at a restart boundary. */
+    int fill_blocked;
+    fc_status_t fill_err;
 } bit_reader_t;
 
 typedef struct {
@@ -186,6 +223,8 @@ typedef struct {
     uint8_t lens[256];
     int nsyms;
     int defined;
+    huff_lut_entry_t lut[FC_JPEG_HUFF_LUT_SIZE];
+    int lut_valid; /* cleared on (re)definition, set by SOS build */
 } huff_table_t;
 
 typedef struct {
@@ -253,10 +292,10 @@ static void jpeg_idct_range(void *vctx, size_t begin, size_t end)
                     fc_k_idct8x8(freq, spatial);
                     base = (size_t)by * 8u * comp->plane_stride + (size_t)bx * 8u;
                     for (yy = 0; yy < 8; ++yy) {
-                        size_t row = base + (size_t)yy * comp->plane_stride;
+                        uint8_t *dst = comp->plane + base + (size_t)yy * comp->plane_stride;
+                        const float *srow = &spatial[yy * 8];
                         for (xx = 0; xx < 8; ++xx) {
-                            comp->plane[row + (size_t)xx] =
-                                clamp_round_255((double)spatial[yy * 8 + xx] + 128.0);
+                            dst[xx] = clamp_round_255((double)srow[xx] + 128.0);
                         }
                     }
                 }
@@ -300,32 +339,76 @@ static fc_status_t br_fill_byte(bit_reader_t *br, uint8_t *out)
     }
 }
 
+/* Load one entropy byte into the accumulator (wave 10). Byte
+   extraction, 0xFF00 unstuffing and failure statuses are exactly
+   br_fill_byte as before, and pos advances only on success, so a
+   marker or the buffer end is never loaded as entropy data. */
+static fc_status_t br_load_byte(bit_reader_t *br)
+{
+    uint8_t b = 0;
+    fc_status_t st;
+    if (br->fill_blocked) {
+        return br->fill_err;
+    }
+    st = br_fill_byte(br, &b);
+    if (st != FC_OK) {
+        br->fill_blocked = 1;
+        br->fill_err = st;
+        return st;
+    }
+    /* Caller invariant: avail_bits <= 56, so the shift is in range
+       and avail_bits afterwards is at most 64. */
+    br->acc |= ((uint64_t)b) << (unsigned)(56 - br->avail_bits);
+    br->avail_bits += 8;
+    br->load_ends[br->nloads % FC_JPEG_HUFF_LUT_HISTORY] = br->pos;
+    br->nloads += 1u;
+    return FC_OK;
+}
+
+/* Fill until at least min_bits real bits are loaded or no further
+   entropy byte can be loaded. A failed load at this point is not
+   yet an error: it becomes one only if a consume asks for bits
+   past avail_bits, which is where the old reader failed too. */
+static void br_fill(bit_reader_t *br, int min_bits)
+{
+    while (br->avail_bits < min_bits && br->avail_bits <= 56) {
+        if (br_load_byte(br) != FC_OK) {
+            break;
+        }
+    }
+}
+
+/* 64-bit lookahead window: real bits at the top, zero padding below
+   avail_bits. Peeking loads bytes but consumes nothing. */
+static uint64_t br_peek64(bit_reader_t *br)
+{
+    br_fill(br, 64);
+    return br->acc;
+}
+
+/* Consume n already-loaded bits. Callers guarantee n <= avail_bits
+   (checked against avail_bits here as the guard for every path). */
+static void br_consume(bit_reader_t *br, int n)
+{
+    br->acc <<= (unsigned)n;
+    br->avail_bits -= n;
+}
+
 static fc_status_t br_get_bits(bit_reader_t *br, int n, uint32_t *out)
 {
-    while (br->bitcnt < n) {
-        uint8_t b = 0;
-        fc_status_t st = br_fill_byte(br, &b);
-        if (st != FC_OK) {
-            return st;
-        }
-        br->bitbuf = (br->bitbuf << 8) | (uint32_t)b;
-        br->bitcnt += 8;
-    }
     if (n == 0) {
         *out = 0;
         return FC_OK;
     }
-    {
-        int shift = br->bitcnt - n;
-        uint32_t mask = (n >= 32) ? 0xFFFFFFFFu : (((uint32_t)1u << (unsigned)n) - 1u);
-        *out = (br->bitbuf >> (unsigned)shift) & mask;
-        br->bitcnt -= n;
-        if (br->bitcnt == 0) {
-            br->bitbuf = 0;
-        } else {
-            br->bitbuf &= (((uint32_t)1u << (unsigned)br->bitcnt) - 1u);
-        }
+    br_fill(br, n);
+    if (br->avail_bits < n) {
+        /* Same status the old reader returned when its next byte
+           load failed (truncated at buffer end, invalid format at
+           a marker). fill_blocked caches that load outcome. */
+        return br_load_byte(br);
     }
+    *out = (uint32_t)(br->acc >> (unsigned)(64 - n));
+    br_consume(br, n);
     return FC_OK;
 }
 
@@ -333,8 +416,28 @@ static fc_status_t br_expect_restart(bit_reader_t *br)
 {
     size_t p;
     uint8_t m;
-    br->bitcnt = 0;
-    br->bitbuf = 0;
+    /* Rewind over whole bytes a peek loaded but no symbol consumed
+       (avail_bits/8 of them; any remaining avail_bits%8 bits belong
+       to the partially consumed byte the old reader also discarded
+       here). pos afterwards is the offset just past the byte
+       holding the last consumed bit, matching the old reader. */
+    {
+        int full = br->avail_bits / 8;
+        if (full > 0) {
+            int64_t target = (int64_t)br->nloads - (int64_t)full - 1;
+            if (target >= 0) {
+                br->pos = br->load_ends[(size_t)target % FC_JPEG_HUFF_LUT_HISTORY];
+            } else {
+                br->pos = br->start_pos;
+            }
+        }
+    }
+    br->acc = 0;
+    br->avail_bits = 0;
+    br->nloads = 0;
+    br->start_pos = br->pos;
+    br->fill_blocked = 0;
+    br->fill_err = FC_OK;
     if (br->pos >= br->len) {
         return FC_ERR_TRUNCATED;
     }
@@ -356,11 +459,77 @@ static fc_status_t br_expect_restart(bit_reader_t *br)
     return FC_OK;
 }
 
+/* Build the 9-bit lookup from the canonical codes in tab (wave 10,
+   called at SOS). A code of length L <= 9 fills every index whose
+   top L bits equal the code, so one peek resolves it. Codes longer
+   than 9 bits get no entry and keep the slow walk below. Any
+   overlap or out-of-range code (impossible for the canonical
+   assignment the DHT parser builds, but checked anyway) clears
+   lut_valid, which disables the fast path entirely. */
+static void huff_build_lut(huff_table_t *tab)
+{
+    int i;
+    for (i = 0; i < (int)FC_JPEG_HUFF_LUT_SIZE; ++i) {
+        tab->lut[i].sym = 0;
+        tab->lut[i].len = 0;
+    }
+    tab->lut_valid = 1;
+    for (i = 0; i < tab->nsyms; ++i) {
+        int len = (int)tab->lens[i];
+        uint32_t code;
+        uint32_t base;
+        uint32_t count;
+        uint32_t k;
+        if (len > (int)FC_JPEG_HUFF_LUT_BITS) {
+            continue;
+        }
+        if (len <= 0) {
+            tab->lut_valid = 0;
+            return;
+        }
+        code = (uint32_t)tab->codes[i];
+        if (code >= ((uint32_t)1u << (unsigned)len)) {
+            tab->lut_valid = 0;
+            return;
+        }
+        base = code << (FC_JPEG_HUFF_LUT_BITS - (uint32_t)len);
+        count = (uint32_t)1u << (FC_JPEG_HUFF_LUT_BITS - (uint32_t)len);
+        for (k = 0; k < count; ++k) {
+            if (tab->lut[base + k].len != 0) {
+                tab->lut_valid = 0;
+                return;
+            }
+            tab->lut[base + k].sym = tab->symbols[i];
+            tab->lut[base + k].len = (uint8_t)len;
+        }
+    }
+}
+
 static fc_status_t huff_decode(bit_reader_t *br, const huff_table_t *tab, uint8_t *sym)
 {
     uint32_t code = 0;
     int len;
     int i;
+    /* Fast path (wave 10): peek 9 bits without consuming. An entry
+       is taken only when its length fits in the real bits loaded
+       (len <= avail_bits), so zero padding below avail_bits can
+       never manufacture a match the slow walk would not also find
+       after reading exactly len bits. On a miss nothing has been
+       consumed and the original walk below runs unchanged,
+       including its error statuses at end of buffer or at a
+       marker. */
+    if (tab->lut_valid) {
+        uint64_t peek = br_peek64(br);
+        if (br->avail_bits > 0) {
+            huff_lut_entry_t entry =
+                tab->lut[(size_t)(peek >> (64u - FC_JPEG_HUFF_LUT_BITS))];
+            if (entry.len != 0 && (int)entry.len <= br->avail_bits) {
+                br_consume(br, (int)entry.len);
+                *sym = entry.sym;
+                return FC_OK;
+            }
+        }
+    }
     for (len = 1; len <= 16; ++len) {
         uint32_t bit = 0;
         fc_status_t st = br_get_bits(br, 1, &bit);
@@ -686,6 +855,7 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 tab = (tc == 0) ? &dc_tabs[th] : &ac_tabs[th];
                 tab->nsyms = total;
                 tab->defined = 1;
+                tab->lut_valid = 0; /* codes replaced; SOS rebuilds */
                 for (li = 0; li < 16; ++li) {
                     int j;
                     for (j = 0; j < (int)counts[li]; ++j) {
@@ -845,6 +1015,12 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                     goto done;
                 }
             }
+            /* Lookup tables for the tables this scan uses, built
+               from the canonical codes the DHT parser stored. */
+            for (i = 0; i < ncomp; ++i) {
+                huff_build_lut(&dc_tabs[comps[i].dc_id]);
+                huff_build_lut(&ac_tabs[comps[i].ac_id]);
+            }
 
             mcus_x =
                 (uint32_t)(((uint64_t)width + (uint64_t)(8u * hmax) - 1u) / (uint64_t)(8u * hmax));
@@ -956,8 +1132,7 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
             br.data = data;
             br.len = len;
             br.pos = seg_end;
-            br.bitbuf = 0;
-            br.bitcnt = 0;
+            br.start_pos = seg_end;
 
             /* Coefficient buffer for one MCU row only, in sequential
                MCU order within the row. The loop below entropy-decodes
@@ -1163,7 +1338,10 @@ typedef struct {
 
 typedef struct {
     fc_buffer_t *out;
-    uint32_t bitbuf; /* low bitcnt bits valid */
+    /* Low bitcnt bits valid, bitcnt < 32 between calls (wave 10):
+       bw_put flushes 4 bytes at a time, so the 64-bit accumulator
+       holds at most 31 buffered bits plus one code of up to 16. */
+    uint64_t bitbuf;
     int bitcnt;
 } bit_writer_t;
 
@@ -1189,33 +1367,51 @@ static void build_enc_table(const huff_spec_t *spec, enc_huff_t *tab)
     }
 }
 
+/* Emit nbytes (1..4) taken from the low bits of value, most
+   significant byte first, inserting the 0x00 stuffing byte after
+   every 0xFF exactly as the old per-byte writer did. The staged
+   bytes go out in one append, so the byte stream is identical;
+   only the append call count drops. */
+static fc_status_t bw_emit(bit_writer_t *bw, uint64_t value, int nbytes)
+{
+    uint8_t stage[8];
+    int nstage = 0;
+    int i;
+    for (i = 0; i < nbytes; ++i) {
+        uint8_t b = (uint8_t)((value >> (unsigned)(8 * (nbytes - 1 - i))) & 0xFFu);
+        stage[nstage] = b;
+        ++nstage;
+        if (b == 0xFF) {
+            stage[nstage] = 0x00;
+            ++nstage;
+        }
+    }
+    return fc_buffer_append(bw->out, stage, (size_t)nstage);
+}
+
 static fc_status_t bw_put(bit_writer_t *bw, uint32_t code, int nbits)
 {
-    uint32_t mask;
+    uint64_t mask;
     if (nbits == 0) {
         return FC_OK;
     }
-    mask = (((uint32_t)1u << (unsigned)nbits) - 1u);
-    bw->bitbuf = (bw->bitbuf << (unsigned)nbits) | (code & mask);
+    if (nbits < 0 || nbits > 32) {
+        return FC_ERR_INTERNAL;
+    }
+    mask = (nbits >= 32) ? 0xFFFFFFFFull : (((uint64_t)1u << (unsigned)nbits) - 1ull);
+    bw->bitbuf = (bw->bitbuf << (unsigned)nbits) | ((uint64_t)code & mask);
     bw->bitcnt += nbits;
-    while (bw->bitcnt >= 8) {
-        int shift = bw->bitcnt - 8;
-        uint8_t b = (uint8_t)((bw->bitbuf >> (unsigned)shift) & 0xFFu);
-        fc_status_t st = fc_buffer_append_u8(bw->out, b);
+    while (bw->bitcnt >= 32) {
+        int shift = bw->bitcnt - 32;
+        fc_status_t st = bw_emit(bw, bw->bitbuf >> (unsigned)shift, 4);
         if (st != FC_OK) {
             return st;
         }
-        if (b == 0xFF) {
-            st = fc_buffer_append_u8(bw->out, 0x00);
-            if (st != FC_OK) {
-                return st;
-            }
-        }
-        bw->bitcnt -= 8;
+        bw->bitcnt -= 32;
         if (bw->bitcnt == 0) {
             bw->bitbuf = 0;
         } else {
-            bw->bitbuf &= (((uint32_t)1u << (unsigned)bw->bitcnt) - 1u);
+            bw->bitbuf &= (((uint64_t)1u << (unsigned)bw->bitcnt) - 1ull);
         }
     }
     return FC_OK;
@@ -1223,14 +1419,28 @@ static fc_status_t bw_put(bit_writer_t *bw, uint32_t code, int nbits)
 
 static fc_status_t bw_flush(bit_writer_t *bw)
 {
+    int rem;
+    int nbytes;
+    fc_status_t st;
     if (bw->bitcnt == 0) {
         return FC_OK;
     }
-    {
-        int pad = 8 - bw->bitcnt;
-        uint32_t code = (((uint32_t)1u << (unsigned)pad) - 1u);
-        return bw_put(bw, code, pad);
+    /* Pad with one bits to a byte boundary, as before. bitcnt was
+       < 32, so the padded total is a multiple of 8 up to 32. */
+    rem = bw->bitcnt & 7;
+    if (rem != 0) {
+        int pad = 8 - rem;
+        bw->bitbuf = (bw->bitbuf << (unsigned)pad) | (((uint64_t)1u << (unsigned)pad) - 1ull);
+        bw->bitcnt += pad;
     }
+    nbytes = bw->bitcnt / 8;
+    st = bw_emit(bw, bw->bitbuf, nbytes);
+    if (st != FC_OK) {
+        return st;
+    }
+    bw->bitbuf = 0;
+    bw->bitcnt = 0;
+    return FC_OK;
 }
 
 static int coeff_size(int32_t v)

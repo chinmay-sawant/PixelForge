@@ -72,10 +72,11 @@ void fc_k_idct8x8_sse2(const float *src64, float *dst64)
         _mm_storeu_ps(&tmp[(size_t)v * 8u], acc0);
         _mm_storeu_ps(&tmp[v * 8 + 4], acc1);
     }
+    const __m128 quarter = _mm_set1_ps(0.25f);
+
     for (y = 0; y < 8; ++y) {
         __m128 acc0 = _mm_setzero_ps();
         __m128 acc1 = _mm_setzero_ps();
-        const __m128 quarter = _mm_set1_ps(0.25f);
         for (v = 0; v < 8; ++v) {
             const __m128 b = _mm_set1_ps(fc_k_idct_col[v][y]);
             acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(&tmp[(size_t)v * 8u]), b));

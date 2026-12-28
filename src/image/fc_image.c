@@ -499,6 +499,113 @@ typedef struct {
     fc_pixel_format_t dst_format;
 } fc_convert_ctx_t;
 
+/* Two-step kernel compositions for pairs with no direct kernel. Each
+ * row is processed in fixed-size chunks through a stack intermediate,
+ * so the buffer is per-call (safe under run_row_bands threads) and
+ * bounded no matter how wide the row is. The intermediate format is
+ * lossless for the channels the target keeps, per pair below. That is
+ * what makes composition identical to the generic get/set loop. */
+#define FC_CONVERT_CHUNK_PIXELS 512u
+
+/* RGB24/BGR24 -> GRAY_ALPHA8 via GRAY8.
+ * Generic: gray = BT.601 luma of the expanded pixel, alpha = 255
+ * because the source has no alpha channel. Step 1 computes that same
+ * luma (bgr_order selects the channel order), step 2 writes
+ * (gray, 255). Identical. */
+static void convert_rgb3_to_grayalpha_via_gray(const uint8_t *src_row, uint8_t *dst_row,
+                                               size_t width, int bgr_order)
+{
+    size_t offset;
+
+    for (offset = 0u; offset < width; offset += FC_CONVERT_CHUNK_PIXELS) {
+        uint8_t tmp[FC_CONVERT_CHUNK_PIXELS];
+        size_t n = width - offset;
+
+        if (n > FC_CONVERT_CHUNK_PIXELS) {
+            n = FC_CONVERT_CHUNK_PIXELS;
+        }
+        fc_k_rgb3_to_gray(src_row + offset * 3u, tmp, n, bgr_order);
+        fc_k_gray_to_grayalpha(tmp, dst_row + offset * 2u, n);
+    }
+}
+
+/* GRAY_ALPHA8 -> RGB24/BGR24 via GRAY8.
+ * Generic: the expanded pixel is (g, g, g, a) and an RGB/BGR target
+ * drops alpha, so every stored byte is g. Step 1 takes byte 0, which
+ * is g exactly and discards alpha the same way the target does.
+ * Step 2 replicates g; the same bytes serve RGB and BGR targets
+ * because r = g = b (the GRAY8 -> BGR24 branch below relies on the
+ * same fact). Identical. */
+static void convert_grayalpha_to_rgb_via_gray(const uint8_t *src_row, uint8_t *dst_row, size_t width)
+{
+    size_t offset;
+
+    for (offset = 0u; offset < width; offset += FC_CONVERT_CHUNK_PIXELS) {
+        uint8_t tmp[FC_CONVERT_CHUNK_PIXELS];
+        size_t n = width - offset;
+
+        if (n > FC_CONVERT_CHUNK_PIXELS) {
+            n = FC_CONVERT_CHUNK_PIXELS;
+        }
+        fc_k_grayalpha_to_gray(src_row + offset * 2u, tmp, n);
+        fc_k_gray_to_rgb(tmp, dst_row + offset * 3u, n);
+    }
+}
+
+/* RGBA32/BGRA32 -> BGR24 via RGB24.
+ * Generic: stored bytes are (b, g, r) and alpha is dropped. Step 1
+ * writes (r, g, b), dropping alpha exactly as the target does and
+ * preserving every colour byte. Step 2 swaps r and b, giving
+ * (b, g, r). RGB intermediate is lossless for a target with no alpha
+ * channel. Identical. */
+static void convert_rgba4_to_bgr_via_rgb(const uint8_t *src_row, uint8_t *dst_row, size_t width,
+                                         int bgr_src)
+{
+    size_t offset;
+
+    for (offset = 0u; offset < width; offset += FC_CONVERT_CHUNK_PIXELS) {
+        uint8_t tmp[FC_CONVERT_CHUNK_PIXELS * 3u];
+        size_t n = width - offset;
+
+        if (n > FC_CONVERT_CHUNK_PIXELS) {
+            n = FC_CONVERT_CHUNK_PIXELS;
+        }
+        if (bgr_src != 0) {
+            fc_k_bgra_to_rgb(src_row + offset * 4u, tmp, n);
+        } else {
+            fc_k_rgba_to_rgb(src_row + offset * 4u, tmp, n);
+        }
+        fc_k_rgb_to_bgr(tmp, dst_row + offset * 3u, n);
+    }
+}
+
+/* RGB24/BGR24 -> BGRA32 via RGBA32.
+ * Generic: the expanded pixel is (r, g, b, 255) because the source
+ * has no alpha, stored as (b, g, r, 255). Step 1 expands to RGBA
+ * holding those exact colour bytes plus alpha 255, so the RGBA
+ * intermediate loses nothing. Step 2 swaps r and b and keeps alpha,
+ * giving (b, g, r, 255). Identical. */
+static void convert_rgb3_to_bgra_via_rgba(const uint8_t *src_row, uint8_t *dst_row, size_t width,
+                                          int bgr_src)
+{
+    size_t offset;
+
+    for (offset = 0u; offset < width; offset += FC_CONVERT_CHUNK_PIXELS) {
+        uint8_t tmp[FC_CONVERT_CHUNK_PIXELS * 4u];
+        size_t n = width - offset;
+
+        if (n > FC_CONVERT_CHUNK_PIXELS) {
+            n = FC_CONVERT_CHUNK_PIXELS;
+        }
+        if (bgr_src != 0) {
+            fc_k_bgr_to_rgba(src_row + offset * 3u, tmp, n);
+        } else {
+            fc_k_rgb_to_rgba(src_row + offset * 3u, tmp, n);
+        }
+        fc_k_rgba_to_bgra(tmp, dst_row + offset * 4u, n);
+    }
+}
+
 static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, uint8_t *dst_row)
 {
     const fc_pixel_format_t src_format = ctx->src->format;
@@ -531,7 +638,14 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
     } else if (dst_format == FC_PIXFMT_GRAY_ALPHA8) {
         if (src_format == FC_PIXFMT_GRAY8) {
             fc_k_gray_to_grayalpha(src_row, dst_row, width);
+        } else if (src_format == FC_PIXFMT_RGB24) {
+            convert_rgb3_to_grayalpha_via_gray(src_row, dst_row, width, 0);
+        } else if (src_format == FC_PIXFMT_BGR24) {
+            convert_rgb3_to_grayalpha_via_gray(src_row, dst_row, width, 1);
         } else {
+            /* RGBA32/BGRA32 keep their alpha here. No kernel writes a
+             * gray-alpha pixel with a preserved alpha (the only one
+             * synthesizes 255), so no two-step composition is exact. */
             handled = 0;
         }
     } else if (dst_format == FC_PIXFMT_RGB24) {
@@ -543,6 +657,8 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
             fc_k_bgra_to_rgb(src_row, dst_row, width);
         } else if (src_format == FC_PIXFMT_BGR24) {
             fc_k_rgb_to_bgr(src_row, dst_row, width);
+        } else if (src_format == FC_PIXFMT_GRAY_ALPHA8) {
+            convert_grayalpha_to_rgb_via_gray(src_row, dst_row, width);
         } else {
             handled = 0;
         }
@@ -551,6 +667,12 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
             fc_k_gray_to_rgb(src_row, dst_row, width);
         } else if (src_format == FC_PIXFMT_RGB24) {
             fc_k_rgb_to_bgr(src_row, dst_row, width);
+        } else if (src_format == FC_PIXFMT_GRAY_ALPHA8) {
+            convert_grayalpha_to_rgb_via_gray(src_row, dst_row, width);
+        } else if (src_format == FC_PIXFMT_RGBA32) {
+            convert_rgba4_to_bgr_via_rgb(src_row, dst_row, width, 0);
+        } else if (src_format == FC_PIXFMT_BGRA32) {
+            convert_rgba4_to_bgr_via_rgb(src_row, dst_row, width, 1);
         } else {
             handled = 0;
         }
@@ -571,7 +693,13 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
             fc_k_gray_to_bgra(src_row, dst_row, width);
         } else if (src_format == FC_PIXFMT_RGBA32) {
             fc_k_rgba_to_bgra(src_row, dst_row, width);
+        } else if (src_format == FC_PIXFMT_RGB24) {
+            convert_rgb3_to_bgra_via_rgba(src_row, dst_row, width, 0);
+        } else if (src_format == FC_PIXFMT_BGR24) {
+            convert_rgb3_to_bgra_via_rgba(src_row, dst_row, width, 1);
         } else {
+            /* GRAY_ALPHA8 keeps its alpha here, and no kernel reads a
+             * gray-alpha alpha byte, so no composition is exact. */
             handled = 0;
         }
     } else {
@@ -580,10 +708,14 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
     if (handled) {
         return;
     }
-    /* Pairs with no kernel (gray-alpha colour targets, colour to
-     * gray-alpha, and the remaining alpha-adding/swapping pairs) keep
-     * the original get/set-pixel semantics, including BT.601 luma for
-     * gray destinations. */
+    /* Remaining pairs keep the original get/set-pixel semantics,
+     * including BT.601 luma for gray destinations. These are
+     * RGBA32/BGRA32 -> GRAY_ALPHA8 and GRAY_ALPHA8 -> RGBA32/BGRA32,
+     * where the generic loop preserves a real alpha byte. No existing
+     * kernel reads the alpha byte of a gray-alpha pixel (the only
+     * gray-alpha reader discards it) or writes one with a preserved
+     * alpha (the only writer synthesizes 255), so any kernel chain
+     * would lose that byte. No composition is exact for these four. */
     {
         const int dst_is_gray = format_is_gray(dst_format);
         uint32_t x;

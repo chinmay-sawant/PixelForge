@@ -35,7 +35,7 @@ typedef struct {
     const uint8_t *data;
     size_t len;
     size_t pos; /* next byte not yet loaded into bitbuf */
-    uint32_t bitbuf;
+    uint64_t bitbuf; /* low bitcnt bits valid, higher bits zero */
     int bitcnt;
 } fc_bit_reader_t;
 
@@ -46,6 +46,18 @@ static void fc_br_init(fc_bit_reader_t *br, const uint8_t *data, size_t len)
     br->pos = 0;
     br->bitbuf = 0;
     br->bitcnt = 0;
+}
+
+/* Load up to 8 bytes into the accumulator. Bits above bitcnt stay zero,
+ * so a peek past the end of the input reads as zero padding; callers
+ * check bitcnt before trusting a peeked value (see fc_huff_decode). */
+static void fc_br_fill(fc_bit_reader_t *br)
+{
+    while (br->bitcnt <= 56 && br->pos < br->len) {
+        br->bitbuf |= (uint64_t)br->data[br->pos] << (unsigned)br->bitcnt;
+        br->pos++;
+        br->bitcnt += 8;
+    }
 }
 
 static fc_status_t fc_br_bits(fc_bit_reader_t *br, int nbits, uint32_t *out)
@@ -59,12 +71,12 @@ static fc_status_t fc_br_bits(fc_bit_reader_t *br, int nbits, uint32_t *out)
         if (br->pos >= br->len) {
             return FC_ERR_TRUNCATED;
         }
-        br->bitbuf |= (uint32_t)br->data[br->pos] << br->bitcnt;
+        br->bitbuf |= (uint64_t)br->data[br->pos] << (unsigned)br->bitcnt;
         br->pos++;
         br->bitcnt += 8;
     }
     mask = (nbits >= 32) ? 0xFFFFFFFFu : ((1u << (unsigned)nbits) - 1u);
-    *out = br->bitbuf & mask;
+    *out = (uint32_t)br->bitbuf & mask;
     br->bitbuf >>= (unsigned)nbits;
     br->bitcnt -= nbits;
     return FC_OK;
@@ -133,9 +145,14 @@ static fc_status_t fc_out_append_bytes(fc_buffer_t *out, const uint8_t *data, si
 
 /* ------------------------------------------------------------- Huffman */
 
+/* lut holds 512 entries indexed by the bit-reversed next 9 stream bits.
+ * Entry 0 means no code of length <= 9 matches (slow walk decides).
+ * Otherwise entry is (code_len << 9) | (symbol + 1); symbol + 1 fits in
+ * 9 bits because there are at most 288 symbols in any table here. */
 typedef struct {
     uint16_t count[FC_MAXBITS + 1];
     uint16_t symbol[FC_LITLEN_SYMBOLS];
+    uint16_t lut[512];
 } fc_huffman_t;
 
 /* allow_single_incomplete: dist (and CL) trees may have a single 1-bit code.
@@ -185,31 +202,92 @@ static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
             offs[l]++;
         }
     }
+    /* Primary 9-bit lookup table, built from the same canonical codes
+     * the slow walk decodes. next[len] is the first code of that length
+     * (RFC 1951 section 3.2.2). A code of length L occupies the top L
+     * bits of the reversed peek (see fc_huff_decode), so it fills
+     * lut[code << (9 - L) .. (code + 1) << (9 - L)). Codes longer than
+     * 9 bits keep entry 0 in their range and take the slow walk. The
+     * table was zeroed with the rest of *h above; a validated prefix
+     * code assigns each entry at most once. */
+    {
+        uint32_t next[FC_MAXBITS + 1];
+        int bits;
+        next[1] = 0;
+        for (bits = 2; bits <= FC_MAXBITS; bits++) {
+            next[bits] = (next[bits - 1] + h->count[bits - 1]) << 1;
+        }
+        for (symbol = 0; symbol < n; symbol++) {
+            int l = lengths[symbol];
+            uint32_t code;
+            if (l == 0) {
+                continue;
+            }
+            code = next[l];
+            next[l]++;
+            if (l <= 9) {
+                uint32_t base = code << (unsigned)(9 - l);
+                uint32_t span = 1u << (unsigned)(9 - l);
+                uint32_t j;
+                for (j = 0; j < span; j++) {
+                    h->lut[base + j] = (uint16_t)(((uint16_t)l << 9) | (uint16_t)(symbol + 1));
+                }
+            }
+        }
+    }
     return FC_OK;
 }
 
 static fc_status_t fc_huff_decode(fc_bit_reader_t *br, const fc_huffman_t *h, int *out)
 {
-    uint32_t code = 0;
-    uint32_t first = 0;
-    int index = 0;
-    int len;
-    for (len = 1; len <= FC_MAXBITS; len++) {
-        uint32_t bit = 0;
-        fc_status_t st = fc_br_bits(br, 1, &bit);
-        if (st != FC_OK) {
-            return st;
+    /* Fast path: with at least 9 real bits buffered, peek them without
+     * consuming. Stream bits arrive MSB-of-code first, so reversing the
+     * 9-bit peek puts the code in the top bits, which is how fc_huff_build
+     * laid out the table. The bitcnt guard keeps zero padding past the
+     * end of input from ever matching: with fewer than 9 real bits the
+     * slow walk below decides (and reports truncation) exactly as before.
+     * A table miss also falls through to the slow walk unchanged, so
+     * codes longer than 9 bits and invalid inputs keep their old errors. */
+    fc_br_fill(br);
+    if (br->bitcnt >= 9) {
+        uint32_t peek = (uint32_t)br->bitbuf & 0x1FFu;
+        uint32_t rev = 0;
+        uint16_t entry;
+        int i;
+        for (i = 0; i < 9; i++) {
+            rev = (rev << 1) | ((peek >> (unsigned)i) & 1u);
         }
-        code |= bit;
-        if ((int)code - (int)h->count[len] < (int)first) {
-            *out = (int)h->symbol[index + ((int)code - (int)first)];
+        entry = h->lut[rev];
+        if (entry != 0) {
+            int clen = (int)(entry >> 9);
+            br->bitbuf >>= (unsigned)clen;
+            br->bitcnt -= clen;
+            *out = (int)(entry & 0x1FFu) - 1;
             return FC_OK;
         }
-        index += (int)h->count[len];
-        first = (first + (uint32_t)h->count[len]) << 1;
-        code <<= 1;
     }
-    return FC_ERR_INVALID_FORMAT;
+    {
+        uint32_t code = 0;
+        uint32_t first = 0;
+        int index = 0;
+        int len;
+        for (len = 1; len <= FC_MAXBITS; len++) {
+            uint32_t bit = 0;
+            fc_status_t st = fc_br_bits(br, 1, &bit);
+            if (st != FC_OK) {
+                return st;
+            }
+            code |= bit;
+            if ((int)code - (int)h->count[len] < (int)first) {
+                *out = (int)h->symbol[index + ((int)code - (int)first)];
+                return FC_OK;
+            }
+            index += (int)h->count[len];
+            first = (first + (uint32_t)h->count[len]) << 1;
+            code <<= 1;
+        }
+        return FC_ERR_INVALID_FORMAT;
+    }
 }
 
 /* ------------------------------------------------------- Length/dist tables */
@@ -343,12 +421,27 @@ static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
             if (st != FC_OK) {
                 return st;
             }
-            for (k = 0; k < length; k++) {
-                size_t src = out->len - (size_t)distance;
-                uint8_t b = out->data[src];
-                st = fc_buffer_append_u8(out, b);
+            if (length >= 8u && distance >= length) {
+                /* Non-overlapping: the source bytes are all already
+                 * produced, so one memcpy copies exactly the bytes the
+                 * byte loop would. Reserve first, then take the source
+                 * pointer, since reserve may realloc out->data. */
+                st = fc_buffer_reserve(out, (size_t)length);
                 if (st != FC_OK) {
                     return st;
+                }
+                // NOLINTNEXTLINE
+                memcpy(out->data + out->len, out->data + (out->len - (size_t)distance),
+                       (size_t)length);
+                out->len += (size_t)length;
+            } else {
+                for (k = 0; k < length; k++) {
+                    size_t src = out->len - (size_t)distance;
+                    uint8_t b = out->data[src];
+                    st = fc_buffer_append_u8(out, b);
+                    if (st != FC_OK) {
+                        return st;
+                    }
                 }
             }
         }
@@ -697,21 +790,55 @@ typedef struct {
 
 typedef struct {
     fc_buffer_t *out;
-    uint64_t bitbuf;
-    int bitcnt; /* bits buffered but not yet flushed; < 8 between calls */
+    uint32_t bitbuf;
+    int bitcnt; /* bits buffered but not yet flushed; < 32 between calls */
 } fc_cmp_bw_t;
 
-/* Appends the low nbits bits of value, least-significant bit first. */
+/* Flushes the low 32 buffered bits as 4 bytes, least-significant byte
+ * first: the same byte order fc_cmp_bw_put used to emit one by one. */
+static fc_status_t fc_cmp_bw_flush32(fc_cmp_bw_t *bw)
+{
+    uint8_t bytes[4];
+    int i;
+    for (i = 0; i < 4; i++) {
+        bytes[i] = (uint8_t)((bw->bitbuf >> (unsigned)(i * 8)) & 0xFFu);
+    }
+    bw->bitbuf = 0;
+    bw->bitcnt = 0;
+    return fc_buffer_append(bw->out, bytes, sizeof(bytes));
+}
+
+/* Appends the low nbits bits of value, least-significant bit first.
+ * Bits accumulate in the 32-bit buffer across calls and leave in
+ * batches of 4 bytes, so the emitted byte stream is unchanged. */
 static fc_status_t fc_cmp_bw_put(fc_cmp_bw_t *bw, uint32_t value, int nbits)
 {
     if (nbits <= 0) {
         return FC_OK;
     }
-    if (nbits < 32) {
-        value &= (1u << (unsigned)nbits) - 1u;
+    while (nbits > 0) {
+        int space = 32 - bw->bitcnt;
+        int take = nbits < space ? nbits : space;
+        uint32_t mask = take >= 32 ? 0xFFFFFFFFu : ((1u << (unsigned)take) - 1u);
+        bw->bitbuf |= (value & mask) << (unsigned)bw->bitcnt;
+        bw->bitcnt += take;
+        value = take >= 32 ? 0u : value >> (unsigned)take;
+        nbits -= take;
+        if (bw->bitcnt == 32) {
+            fc_status_t st = fc_cmp_bw_flush32(bw);
+            if (st != FC_OK) {
+                return st;
+            }
+        }
     }
-    bw->bitbuf |= (uint64_t)value << (unsigned)bw->bitcnt;
-    bw->bitcnt += nbits;
+    return FC_OK;
+}
+
+/* Pads with zero bits to the next byte boundary (stored-block align,
+ * and the final partial byte of the stream). Complete bytes still in
+ * the buffer leave first, then the padded partial byte if any. */
+static fc_status_t fc_cmp_bw_align(fc_cmp_bw_t *bw)
+{
     while (bw->bitcnt >= 8) {
         fc_status_t st = fc_buffer_append_u8(bw->out, (uint8_t)(bw->bitbuf & 0xFFu));
         if (st != FC_OK) {
@@ -720,21 +847,15 @@ static fc_status_t fc_cmp_bw_put(fc_cmp_bw_t *bw, uint32_t value, int nbits)
         bw->bitbuf >>= 8;
         bw->bitcnt -= 8;
     }
-    return FC_OK;
-}
-
-/* Pads with zero bits to the next byte boundary (stored-block align,
- * and the final partial byte of the stream). */
-static fc_status_t fc_cmp_bw_align(fc_cmp_bw_t *bw)
-{
-    fc_status_t st;
     if (bw->bitcnt == 0) {
         return FC_OK;
     }
-    st = fc_buffer_append_u8(bw->out, (uint8_t)(bw->bitbuf & 0xFFu));
-    bw->bitbuf = 0;
-    bw->bitcnt = 0;
-    return st;
+    {
+        fc_status_t st = fc_buffer_append_u8(bw->out, (uint8_t)(bw->bitbuf & 0xFFu));
+        bw->bitbuf = 0;
+        bw->bitcnt = 0;
+        return st;
+    }
 }
 
 static uint32_t fc_cmp_reverse_bits(uint32_t code, int len)
@@ -959,6 +1080,20 @@ static void fc_cmp_tokenize_block(fc_cmp_matcher_t *m, size_t start, size_t end,
                 toks[n].dist = (uint16_t)dist;
                 toks[n].lit = 0;
                 n++;
+                if (len >= 32 && m->inserted < i + (size_t)len - 1u) {
+                    /* Long match (zlib-style skip): do not insert hash
+                     * entries for the interior positions. Jump the
+                     * inserted cursor to the last matched position so
+                     * the insert below adds only that one, and the next
+                     * search still sees a candidate ending at i + len.
+                     * Later matches may be missed where an interior
+                     * position would have won, so output may grow
+                     * slightly; every token still encodes a real match
+                     * or literal, hence the stream stays valid.
+                     * Inserted still ends at i + len on this path,
+                     * keeping the entry invariant. */
+                    m->inserted = i + (size_t)len - 1u;
+                }
                 fc_cmp_insert_until(m, i + (size_t)len);
                 i += (size_t)len;
             }

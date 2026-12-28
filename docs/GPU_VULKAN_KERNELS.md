@@ -1042,3 +1042,64 @@ formats are exercised only through the internal RGBA32 conversion,
 not native-format kernels; and all results remain lavapipe-only —
 real-GPU (discrete/integrated ICD) validation is still pending, as
 is any performance claim.
+
+## Wave 10 test expansion (compile-only)
+
+Wave 10 added cases to `tests/test_gpu_vulkan.c` and checked that the
+file compiles. No test binary ran in this wave. The cases run in a
+later verification wave.
+
+Assertions mirror wave 7. A result on CPU must match the plain API
+bit for bit. A result on Vulkan may differ by at most 2 per channel.
+Cases past a cap must report CPU in every build. Cases inside a cap
+assert `backend_used` is Vulkan or CPU, so the GPU-OFF build passes
+and "Vulkan expected" below means Vulkan on a GPU-ON build with a
+device present, CPU otherwise. The wave 10 cases run before the
+thread pool shutdown and leak check in `main`, same as wave 7.
+
+Caps read from `src/gpu/fc_vulkan_compute.c`: bilinear support
+(`max(src/dst, 1)` per axis) <= 32, bicubic support <= 16, blur
+radius 1 to 8. Radius 0 returns `FC_ERR_UNSUPPORTED` from the Vulkan
+entry and falls back to CPU.
+
+18 success cases, counted by `WAVE10-SUMMARY cases=`:
+
+- Bicubic bands (3 cases). 128x128 to 32x32 bicubic, support 4.
+  Vulkan expected when present. 128x128 to 4x4 bicubic, support 32
+  over the 16 cap. CPU expected in every build. 32x32 to 64x64
+  bicubic, scale 0.5 so support is 1. Vulkan expected when present.
+- Odd sizes and strips (9 cases). 63x65 to 64x64, bilinear and
+  bicubic, plus a radius 3 blur on the 63x65 source. All Vulkan
+  expected when present. 1x64 to 16x32 and 64x1 to 32x16, each with
+  bilinear and bicubic and a radius 2 blur. Vulkan expected when
+  present.
+- Converted formats (4 cases). GRAY_ALPHA8 and BGRA32, 31x17 each,
+  bicubic resize to 13x9 and radius 2 blur. The Vulkan entry
+  converts these to RGBA32 internally, so Vulkan is expected when
+  present and CPU is accepted otherwise.
+- Blur boundary (2 cases). Radius 9 on a 32x32 gradient source is
+  over the Vulkan cap of 8, so CPU fallback. The call still
+  succeeds. Radius 0 on the same source must report CPU. These two
+  are success cases, not error cases.
+
+2 error cases, not counted in `WAVE10-SUMMARY`:
+
+- Resize with filter `(fc_resize_filter_t)99`, requested as CPU and
+  as Vulkan on an 8x8 RGBA32 source. Each request must return the
+  same code as `fc_image_resize` with filter 99, leave `*out` NULL,
+  and leave `*backend_used` unchanged. This re-pins the wave 7
+  invalid-filter check now that bicubic routes through the same
+  entry.
+
+Run instructions for the next wave, not this one:
+
+```
+flock /tmp/framecore-wave4.lock -c 'cmake --build /tmp/fc-w10-v23 --target fc_gpu_vulkan -j2 && ctest --test-dir /tmp/fc-w10-v23 -R gpu_vulkan --output-on-failure'
+flock /tmp/framecore-wave4.lock -c 'cmake --build <GPU-OFF build dir> --target fc_gpu_vulkan -j2 && ctest --test-dir <GPU-OFF build dir> -R gpu_vulkan --output-on-failure'
+```
+
+Check the `WAVE10-SUMMARY` line and the per-case `backend_used=`
+lines in the output. In the GPU-ON build with lavapipe, Vulkan is
+expected for every case except the three CPU cases above (the 32x
+bicubic downscale, blur radius 9, blur radius 0). In the GPU-OFF
+build every case must report CPU with maxdiff 0.

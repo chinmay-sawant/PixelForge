@@ -63,14 +63,17 @@
  *      prevention bytes retained verbatim (the convention of the
  *      libva sample apps and the Intel driver: the driver strips
  *      them itself, guided by slice_data_bit_offset). Submit with
- *      vaBeginPicture / vaRenderPicture / vaEndPicture /
- *      vaSyncSurface. vaSyncSurface has no timeout: it blocks until
- *      the picture completes or the driver errors, so a hung
- *      GPU/driver hangs this caller indefinitely. That is an
- *      accepted risk, shared with other VA-API decoders that call
- *      vaSyncSurface; libva 2.14 headers also declare a timed
- *      vaSyncSurface2, but that symbol is optional and unvalidated
- *      here without hardware (wave-9 audit, see docs/GPU_VAAPI.md).
+ *      vaBeginPicture / vaRenderPicture / vaEndPicture, then sync
+ *      through vaSyncSurface2 with a 2 second timeout when libva
+ *      resolves it, falling back to vaSyncSurface when the symbol
+ *      is absent or the driver reports it unimplemented. A timeout
+ *      from vaSyncSurface2 becomes FC_ERR_UNSUPPORTED rather than
+ *      retrying the unbounded call behind it (wave 10, see
+ *      docs/GPU_VAAPI.md). The untimed vaSyncSurface fallback still
+ *      blocks until the picture completes or the driver errors, so
+ *      on a libva build without the timed call a hung GPU or driver
+ *      hangs this caller indefinitely. That residual risk stays
+ *      only on the fallback path.
  *   8. Export the surface: vaDeriveImage (falling back to
  *      vaQueryImageFormats + vaCreateImage + vaGetImage), map NV12
  *      or I420/YV12 planes honoring pitches/offsets, convert
@@ -104,6 +107,11 @@ typedef int fc_vaapi_profile_t;         /* VAProfile */
 typedef int fc_vaapi_entrypoint_t;      /* VAEntrypoint */
 
 #define FC_VAAPI_STATUS_OK 0
+/* vaSyncSurface2 results (libva 2.14 va.h, verified wave 10). */
+#define FC_VAAPI_STATUS_UNIMPLEMENTED 0x14 /* VA_STATUS_ERROR_UNIMPLEMENTED */
+#define FC_VAAPI_STATUS_TIMEDOUT 0x26      /* VA_STATUS_ERROR_TIMEDOUT */
+/* vaSyncSurface2 timeout budget: 2 seconds in its nanosecond units. */
+#define FC_VAAPI_SYNC_TIMEOUT_NS 2000000000ULL
 #define FC_VAAPI_RT_FORMAT_YUV420 0x00000001u /* VA_RT_FORMAT_YUV420 */
 /* vaGetConfigAttributes sets an unsupported attribute to this
    (VA_ATTRIB_NOT_SUPPORTED); such a config must not be selected. */
@@ -120,7 +128,10 @@ typedef int fc_vaapi_entrypoint_t;      /* VAEntrypoint */
 #define FC_VAAPI_PROFILE_H264_HIGH 7         /* VAProfileH264High */
 #define FC_VAAPI_PROFILE_H264_CONSTRAINED 13 /* VAProfileH264ConstrainedBaseline */
 #define FC_VAAPI_ENTRYPOINT_VLD 1            /* VAEntrypointVLD: decode */
-/* vaCreateContext flag for progressive (non-interlaced) frames. */
+/* vaCreateContext flag for progressive (non-interlaced) frames:
+   VA_PROGRESSIVE is 0x1 in va.h, and va.h defines no interlaced
+   counterpart for this call. The SPS parser rejects
+   frame_mbs_only_flag == 0, so this is the only flag ever passed. */
 #define FC_VAAPI_PROGRESSIVE 1
 /* VABufferType values (libva 2.14 va.h, verified). */
 #define FC_VAAPI_BUF_PICTURE_PARAM 0 /* VAPictureParameterBufferType */
@@ -441,6 +452,10 @@ typedef fc_vaapi_status_t (*fc_vaapi_end_picture_fn)(fc_vaapi_display_t display,
                                                      fc_vaapi_context_id_t context_id);
 typedef fc_vaapi_status_t (*fc_vaapi_sync_surface_fn)(fc_vaapi_display_t display,
                                                       fc_vaapi_surface_id_t render_target);
+/* va.h: VAStatus vaSyncSurface2(VADisplay, VASurfaceID, uint64_t timeout_ns). */
+typedef fc_vaapi_status_t (*fc_vaapi_sync_surface2_fn)(fc_vaapi_display_t display,
+                                                       fc_vaapi_surface_id_t surface,
+                                                       uint64_t timeout_ns);
 typedef fc_vaapi_status_t (*fc_vaapi_create_image_fn)(fc_vaapi_display_t display,
                                                       fc_vaapi_image_format_t *format, int width,
                                                       int height, fc_vaapi_image_t *image);
@@ -484,6 +499,7 @@ typedef struct {
     fc_vaapi_render_picture_fn render_picture;
     fc_vaapi_end_picture_fn end_picture;
     fc_vaapi_sync_surface_fn sync_surface;
+    fc_vaapi_sync_surface2_fn sync_surface2;
     fc_vaapi_create_image_fn create_image;
     fc_vaapi_map_buffer_fn map_buffer;
     fc_vaapi_unmap_buffer_fn unmap_buffer;
@@ -617,6 +633,13 @@ static int fc_vaapi_resolve_all(fc_vaapi_session_t *session)
     }
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->sync_surface, (const void *)&raw, sizeof(raw));
+    /* vaSyncSurface2 is optional: libva 2.14 declares it, older builds
+       may not export it. Its absence keeps the untimed vaSyncSurface
+       above as the only sync path (see fc_vaapi_sync_surface). */
+    if (fc_vaapi_resolve(session->va_handle, "vaSyncSurface2", &raw)) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+        (void)memcpy((void *)&session->sync_surface2, (const void *)&raw, sizeof(raw));
+    }
     if (!fc_vaapi_resolve(session->va_handle, "vaCreateImage", &raw)) {
         return 0;
     }
@@ -707,6 +730,39 @@ static void fc_vaapi_session_teardown(fc_vaapi_session_t *session)
         session->va_handle = NULL;
     }
     session->display = NULL;
+}
+
+/* Sync the target surface, preferring the timed vaSyncSurface2 when
+   libva resolved it. A VA_STATUS_ERROR_TIMEDOUT after the 2 second
+   budget becomes FC_ERR_UNSUPPORTED with no retry: falling back to
+   the unbounded vaSyncSurface at that point would undo the timeout.
+   VA_STATUS_ERROR_UNIMPLEMENTED means the driver does not offer the
+   timed entry point, so the untimed call is used. When the symbol did
+   not resolve at all, vaSyncSurface is used directly and keeps its
+   unbounded wait (the residual risk noted in the file header). */
+static fc_status_t fc_vaapi_sync_surface(fc_vaapi_session_t *session)
+{
+    fc_vaapi_status_t status;
+
+    if (session == NULL || session->display == NULL || session->sync_surface == NULL) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    if (session->sync_surface2 != NULL) {
+        status =
+            session->sync_surface2(session->display, session->surface_id, FC_VAAPI_SYNC_TIMEOUT_NS);
+        if (status == FC_VAAPI_STATUS_OK) {
+            return FC_OK;
+        }
+        if (status == FC_VAAPI_STATUS_TIMEDOUT) {
+            return FC_ERR_UNSUPPORTED;
+        }
+        if (status != FC_VAAPI_STATUS_UNIMPLEMENTED) {
+            return FC_ERR_UNSUPPORTED;
+        }
+    }
+    return session->sync_surface(session->display, session->surface_id) == FC_VAAPI_STATUS_OK
+               ? FC_OK
+               : FC_ERR_UNSUPPORTED;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2470,10 +2526,7 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     if (session.end_picture(session.display, session.context_id) != FC_VAAPI_STATUS_OK) {
         goto cleanup_buffers;
     }
-    /* vaSyncSurface blocks until completion or error (no timeout on
-       this entry point); a hung driver hangs the caller. Accepted
-       risk, as documented in the file header. */
-    if (session.sync_surface(session.display, session.surface_id) != FC_VAAPI_STATUS_OK) {
+    if (fc_vaapi_sync_surface(&session) != FC_OK) {
         goto cleanup_buffers;
     }
 

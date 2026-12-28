@@ -251,12 +251,19 @@ void *fc_mem_realloc(const fc_allocator_t *alloc, void *ptr, size_t size)
         fc_mem_free(alloc, ptr);
         return NULL;
     }
+    raw_old = (uint8_t *)ptr - sizeof(fc_track_header_t);
+    old_size = ((const fc_track_header_t *)raw_old)->size;
+    if (size == old_size) {
+        /* Same-size realloc: returning the pointer unchanged is a valid
+           realloc result. The stats path below would add a zero delta,
+           so counters are identical too. Checked after the size == 0
+           case above, so a zero-size block still frees and returns NULL. */
+        return ptr;
+    }
     if (fc_checked_add_size(size, sizeof(fc_track_header_t), &total) != FC_OK) {
         fc_stats_note_failed();
         return NULL;
     }
-    raw_old = (uint8_t *)ptr - sizeof(fc_track_header_t);
-    old_size = ((const fc_track_header_t *)raw_old)->size;
     raw_new = eff->realloc_fn(eff->ctx, raw_old, total);
     if (raw_new == NULL) {
         fc_stats_note_failed();

@@ -903,3 +903,108 @@ broken on this host and glibc combination, proven by a 29 line
 mini reproducer across valgrind 3.18.1 through 3.28.1, and that
 TSan plus DRD stand in for it. Ticking it as a helgrind clean run
 would misstate what was run.
+
+## Wave 10 preparation
+
+Wave 10 prepared the run for a healthy host and ran nothing. No
+test binary, no valgrind, and no helgrind ran in this wave. The
+script below was only parsed with `bash -n`, which checks syntax
+without executing it. Shellcheck is not present on this host, so
+no shellcheck run happened either. The Phase 6 helgrind item
+stays unticked. The script is ready to execute on a host where
+the mini gate passes.
+
+### Script usage
+
+`scripts/run_helgrind.sh` takes one optional argument.
+
+```
+./scripts/run_helgrind.sh
+./scripts/run_helgrind.sh --skip-build
+HELGRIND_BUILD=/tmp/fc-helgrind ./scripts/run_helgrind.sh
+```
+
+The build directory defaults to `build-helgrind` in the repo root
+and is set with `HELGRIND_BUILD`. `--skip-build` reuses an
+existing build directory and requires both test binaries to
+already be there. Logs land in that build directory as
+`helgrind-fc_thread_pool.log` and
+`helgrind-fc_thread_pool_pipeline.log`. The script contains no
+flock. Serialize it in the caller if other work shares the host.
+Exit code 0 means both binaries finished clean. Exit code 1
+means a missing binary, a nonzero helgrind exit, or a log without
+a clean summary. Exit code 2 means the mini gate failed.
+
+### Gate logic
+
+The script runs the gate before it builds or runs anything real.
+
+1. It checks that `valgrind` is in `PATH` and prints
+   `valgrind --version`. Missing valgrind exits 1.
+2. It writes the mini pthread program into a `mktemp -d`
+   directory and compiles it dynamic with `-g -O0 -pthread`. The
+   program has a static mutex, one shared counter, and four
+   rounds of `pthread_create` and `pthread_join` on a stack
+   `pthread_t`. Each worker increments the counter 1,000 times
+   under the mutex, so the program needs thread creation, join
+   registration, and mutex tracking all working at once. A trap
+   removes the temp directory on exit.
+3. It runs helgrind on the mini first, with
+   `--error-exitcode=99` and a log file. The gate passes only
+   when the mini exits 0 and its last `ERROR SUMMARY` line reads
+   0 errors from 0 contexts. Anything else prints "helgrind
+   environment not viable (mini gate failed) — run on native
+   Linux with matched glibc/valgrind, see docs/HELGRIND.md",
+   shows the mini exit code and the last 20 log lines, and
+   exits 2. No real binary is built or run on that host.
+4. It builds plain Debug with no sanitizers into the build
+   directory, targets `fc_thread_pool` and
+   `fc_thread_pool_pipeline`.
+5. It runs each binary under helgrind one at a time with
+   `--error-exitcode=99`, prints each `ERROR SUMMARY` line and
+   exit code, and exits nonzero if either binary exits nonzero
+   or either summary is not 0 errors from 0 contexts.
+
+The gate is the point of the script. Waves 5 to 9 showed that a
+broken host either aborts at the first join or, for static
+builds, completes while seeing no locks. Both outcomes produce
+results that are worthless either way. A mini that finishes
+clean with real lock tracking is the cheapest proof that the
+host pairing works before the real binaries run.
+
+### Healthy host recipe
+
+Use native Linux on bare metal or in a VM, not WSL2. Install the
+distro valgrind and the matching libc debug package together, so
+the debuginfo matches the installed libc build. On Debian style
+systems that pair is:
+
+```
+sudo apt-get install -y valgrind libc6-dbg
+./scripts/run_helgrind.sh
+```
+
+One known good shape is a distro with glibc <=2.33, where the
+pthread symbols still live in `libpthread.so.0`, plus that
+distro's matched valgrind and `libc6-dbg` pair. The wave 5
+recipe named Ubuntu 22.04's valgrind 3.18.1 and `libc6-dbg` as
+the matched pair example. Treat those package names as the
+example, not as a guarantee. On this host that pair runs on
+glibc 2.35 and fails the mini, so the names alone prove nothing.
+A newer glibc pairing works the same way. It needs a newer
+distro valgrind build that passes the mini gate on that glibc.
+Upstream 3.26.0 and 3.28.1 both fail the mini on glibc 2.35
+here, so do not assume a newer version number fixes a given
+host. The mini gate on the target host decides.
+
+A clean script run exits 0, prints a clean `ERROR SUMMARY` for
+both binaries, and leaves both test PASS lines in the terminal
+output. At the wave 9 count that was 62 checks for the pool test
+and 88 for the pipeline test. Expect possible false positives on
+the C11 atomic counters from `fc_alloc` and the test files, as
+wave 5 noted, and judge those by access location before changing
+any code.
+
+Status after wave 10: still unticked, no helgrind evidence added,
+script ready. One command on a healthy host runs the gate, the
+build, and both helgrind runs in order.

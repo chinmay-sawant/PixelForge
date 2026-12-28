@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #include "framecore/fc_alloc.h"
 #include "framecore/fc_buffer.h"
 #include "framecore/fc_checked.h"
@@ -54,10 +58,55 @@ static void flac_br_init(flac_br_t *br, const uint8_t *data, size_t len, size_t 
 
 static void flac_br_refill(flac_br_t *br, uint32_t need)
 {
-    while (br->bitcnt < need && br->byte_pos < br->len && br->bitcnt <= 56u) {
-        br->bitbuf = (br->bitbuf << 8) | (uint64_t)br->data[br->byte_pos];
-        br->byte_pos++;
-        br->bitcnt += 8u;
+    while (br->bitcnt < need) {
+        uint32_t space_bytes = (64u - br->bitcnt) >> 3;
+        size_t remaining = br->len - br->byte_pos;
+
+        if (space_bytes == 0u || remaining == 0u) {
+            break;
+        }
+        if (remaining >= 8u) {
+            uint32_t nbytes = (space_bytes < 8u) ? space_bytes : 8u;
+            uint64_t word = 0;
+            uint64_t chunk = 0;
+
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memcpy(&word, br->data + br->byte_pos, sizeof(word));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) &&                                    \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            /* memcpy already puts the first stream byte in the top byte. */
+#elif (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&                             \
+       (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) ||                                             \
+    defined(_MSC_VER)
+            word = ((word & 0x00000000000000FFULL) << 56) | ((word & 0x000000000000FF00ULL) << 40) |
+                   ((word & 0x0000000000FF0000ULL) << 24) | ((word & 0x00000000FF000000ULL) << 8) |
+                   ((word & 0x000000FF00000000ULL) >> 8) | ((word & 0x0000FF0000000000ULL) >> 24) |
+                   ((word & 0x00FF000000000000ULL) >> 40) | ((word & 0xFF00000000000000ULL) >> 56);
+#else
+            word = ((uint64_t)br->data[br->byte_pos] << 56) |
+                   ((uint64_t)br->data[br->byte_pos + 1u] << 48) |
+                   ((uint64_t)br->data[br->byte_pos + 2u] << 40) |
+                   ((uint64_t)br->data[br->byte_pos + 3u] << 32) |
+                   ((uint64_t)br->data[br->byte_pos + 4u] << 24) |
+                   ((uint64_t)br->data[br->byte_pos + 5u] << 16) |
+                   ((uint64_t)br->data[br->byte_pos + 6u] << 8) |
+                   (uint64_t)br->data[br->byte_pos + 7u];
+#endif
+            chunk = (nbytes == 8u) ? word : (word >> (64u - 8u * nbytes));
+            /* nbytes == 8 only when bitcnt == 0, so skip the << 64. */
+            br->bitbuf = (nbytes == 8u) ? chunk : ((br->bitbuf << (8u * nbytes)) | chunk);
+            br->byte_pos += (size_t)nbytes;
+            br->bitcnt += 8u * nbytes;
+        } else {
+            uint32_t nbytes = (remaining < (size_t)space_bytes) ? (uint32_t)remaining : space_bytes;
+
+            do {
+                br->bitbuf = (br->bitbuf << 8) | (uint64_t)br->data[br->byte_pos];
+                br->byte_pos++;
+                br->bitcnt += 8u;
+                nbytes--;
+            } while (nbytes != 0u);
+        }
     }
 }
 
@@ -103,14 +152,26 @@ static fc_status_t flac_br_read_bit(flac_br_t *br, uint32_t *out)
     return st;
 }
 
-static uint32_t flac_u64_msb_index(uint64_t v)
+/* Leading zero count of a nonzero u64. Callers guarantee v != 0. */
+static uint32_t flac_clz64(uint64_t v)
 {
-    uint32_t i = 0;
-    while (v > 1u) {
-        v >>= 1;
-        i++;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_clzll((unsigned long long)v);
+#elif defined(_MSC_VER)
+    unsigned long index = 0;
+
+    (void)_BitScanReverse64(&index, v);
+    return 63u - (uint32_t)index;
+#else
+    uint32_t msb = 0;
+    uint64_t x = v;
+
+    while (x > 1u) {
+        x >>= 1;
+        msb++;
     }
-    return i;
+    return 63u - msb;
+#endif
 }
 
 /* Count zero bits up to and excluding the terminating one bit. */
@@ -122,7 +183,10 @@ static fc_status_t flac_br_count_unary_zeros(flac_br_t *br, uint64_t *out)
         return FC_ERR_INVALID_ARG;
     }
     for (;;) {
-        flac_br_refill(br, 8u);
+        uint32_t zeros = 0;
+        uint32_t consume = 0;
+
+        flac_br_refill(br, 64u);
         if (br->bitcnt == 0u) {
             return FC_ERR_TRUNCATED;
         }
@@ -133,21 +197,30 @@ static fc_status_t flac_br_count_unary_zeros(flac_br_t *br, uint64_t *out)
             br->bitbuf = 0;
             continue;
         }
-        {
-            uint32_t msb = flac_u64_msb_index(br->bitbuf);
-            uint32_t zeros = (br->bitcnt - 1u) - msb;
-            uint32_t consume = zeros + 1u;
-            count += (uint64_t)zeros;
-            br->bits_consumed += (uint64_t)consume;
-            br->bitcnt -= consume;
-            if (br->bitcnt == 0u) {
-                br->bitbuf = 0;
-            } else {
-                br->bitbuf &= ((1ULL << br->bitcnt) - 1ULL);
-            }
-            *out = count;
-            return FC_OK;
+        /* Valid bits sit in the low bitcnt bits, so the full-width clz
+           also counts the (64 - bitcnt) zero pad bits above them. */
+        zeros = flac_clz64(br->bitbuf) - (64u - br->bitcnt);
+        if (zeros >= br->bitcnt) {
+            /* No terminating one within the available bits. Unreachable
+               while bitbuf != 0, kept so a zero-padded peek can never
+               report a quotient past the end of the stream. */
+            count += (uint64_t)br->bitcnt;
+            br->bits_consumed += (uint64_t)br->bitcnt;
+            br->bitcnt = 0;
+            br->bitbuf = 0;
+            continue;
         }
+        consume = zeros + 1u;
+        count += (uint64_t)zeros;
+        br->bits_consumed += (uint64_t)consume;
+        br->bitcnt -= consume;
+        if (br->bitcnt == 0u) {
+            br->bitbuf = 0;
+        } else {
+            br->bitbuf &= ((1ULL << br->bitcnt) - 1ULL);
+        }
+        *out = count;
+        return FC_OK;
     }
 }
 
@@ -234,20 +307,85 @@ static fc_status_t flac_br_read_coded_number(flac_br_t *br, uint64_t *out)
 
 /* ---------- CRCs ---------- */
 
+/* Tables built from the same polynomials as the old bitwise loops
+   (CRC-8 poly 0x07, CRC-16 poly 0x8005, both MSB-first, init 0):
+   entry n is the 8-step result of starting from crc = n (CRC-8) or
+   crc = (uint16_t)n << 8 (CRC-16). */
+static const uint8_t flac_crc8_table[256] = {
+    0x00u, 0x07u, 0x0Eu, 0x09u, 0x1Cu, 0x1Bu, 0x12u, 0x15u,
+    0x38u, 0x3Fu, 0x36u, 0x31u, 0x24u, 0x23u, 0x2Au, 0x2Du,
+    0x70u, 0x77u, 0x7Eu, 0x79u, 0x6Cu, 0x6Bu, 0x62u, 0x65u,
+    0x48u, 0x4Fu, 0x46u, 0x41u, 0x54u, 0x53u, 0x5Au, 0x5Du,
+    0xE0u, 0xE7u, 0xEEu, 0xE9u, 0xFCu, 0xFBu, 0xF2u, 0xF5u,
+    0xD8u, 0xDFu, 0xD6u, 0xD1u, 0xC4u, 0xC3u, 0xCAu, 0xCDu,
+    0x90u, 0x97u, 0x9Eu, 0x99u, 0x8Cu, 0x8Bu, 0x82u, 0x85u,
+    0xA8u, 0xAFu, 0xA6u, 0xA1u, 0xB4u, 0xB3u, 0xBAu, 0xBDu,
+    0xC7u, 0xC0u, 0xC9u, 0xCEu, 0xDBu, 0xDCu, 0xD5u, 0xD2u,
+    0xFFu, 0xF8u, 0xF1u, 0xF6u, 0xE3u, 0xE4u, 0xEDu, 0xEAu,
+    0xB7u, 0xB0u, 0xB9u, 0xBEu, 0xABu, 0xACu, 0xA5u, 0xA2u,
+    0x8Fu, 0x88u, 0x81u, 0x86u, 0x93u, 0x94u, 0x9Du, 0x9Au,
+    0x27u, 0x20u, 0x29u, 0x2Eu, 0x3Bu, 0x3Cu, 0x35u, 0x32u,
+    0x1Fu, 0x18u, 0x11u, 0x16u, 0x03u, 0x04u, 0x0Du, 0x0Au,
+    0x57u, 0x50u, 0x59u, 0x5Eu, 0x4Bu, 0x4Cu, 0x45u, 0x42u,
+    0x6Fu, 0x68u, 0x61u, 0x66u, 0x73u, 0x74u, 0x7Du, 0x7Au,
+    0x89u, 0x8Eu, 0x87u, 0x80u, 0x95u, 0x92u, 0x9Bu, 0x9Cu,
+    0xB1u, 0xB6u, 0xBFu, 0xB8u, 0xADu, 0xAAu, 0xA3u, 0xA4u,
+    0xF9u, 0xFEu, 0xF7u, 0xF0u, 0xE5u, 0xE2u, 0xEBu, 0xECu,
+    0xC1u, 0xC6u, 0xCFu, 0xC8u, 0xDDu, 0xDAu, 0xD3u, 0xD4u,
+    0x69u, 0x6Eu, 0x67u, 0x60u, 0x75u, 0x72u, 0x7Bu, 0x7Cu,
+    0x51u, 0x56u, 0x5Fu, 0x58u, 0x4Du, 0x4Au, 0x43u, 0x44u,
+    0x19u, 0x1Eu, 0x17u, 0x10u, 0x05u, 0x02u, 0x0Bu, 0x0Cu,
+    0x21u, 0x26u, 0x2Fu, 0x28u, 0x3Du, 0x3Au, 0x33u, 0x34u,
+    0x4Eu, 0x49u, 0x40u, 0x47u, 0x52u, 0x55u, 0x5Cu, 0x5Bu,
+    0x76u, 0x71u, 0x78u, 0x7Fu, 0x6Au, 0x6Du, 0x64u, 0x63u,
+    0x3Eu, 0x39u, 0x30u, 0x37u, 0x22u, 0x25u, 0x2Cu, 0x2Bu,
+    0x06u, 0x01u, 0x08u, 0x0Fu, 0x1Au, 0x1Du, 0x14u, 0x13u,
+    0xAEu, 0xA9u, 0xA0u, 0xA7u, 0xB2u, 0xB5u, 0xBCu, 0xBBu,
+    0x96u, 0x91u, 0x98u, 0x9Fu, 0x8Au, 0x8Du, 0x84u, 0x83u,
+    0xDEu, 0xD9u, 0xD0u, 0xD7u, 0xC2u, 0xC5u, 0xCCu, 0xCBu,
+    0xE6u, 0xE1u, 0xE8u, 0xEFu, 0xFAu, 0xFDu, 0xF4u, 0xF3u,
+};
+static const uint16_t flac_crc16_table[256] = {
+    0x0000u, 0x8005u, 0x800Fu, 0x000Au, 0x801Bu, 0x001Eu, 0x0014u, 0x8011u,
+    0x8033u, 0x0036u, 0x003Cu, 0x8039u, 0x0028u, 0x802Du, 0x8027u, 0x0022u,
+    0x8063u, 0x0066u, 0x006Cu, 0x8069u, 0x0078u, 0x807Du, 0x8077u, 0x0072u,
+    0x0050u, 0x8055u, 0x805Fu, 0x005Au, 0x804Bu, 0x004Eu, 0x0044u, 0x8041u,
+    0x80C3u, 0x00C6u, 0x00CCu, 0x80C9u, 0x00D8u, 0x80DDu, 0x80D7u, 0x00D2u,
+    0x00F0u, 0x80F5u, 0x80FFu, 0x00FAu, 0x80EBu, 0x00EEu, 0x00E4u, 0x80E1u,
+    0x00A0u, 0x80A5u, 0x80AFu, 0x00AAu, 0x80BBu, 0x00BEu, 0x00B4u, 0x80B1u,
+    0x8093u, 0x0096u, 0x009Cu, 0x8099u, 0x0088u, 0x808Du, 0x8087u, 0x0082u,
+    0x8183u, 0x0186u, 0x018Cu, 0x8189u, 0x0198u, 0x819Du, 0x8197u, 0x0192u,
+    0x01B0u, 0x81B5u, 0x81BFu, 0x01BAu, 0x81ABu, 0x01AEu, 0x01A4u, 0x81A1u,
+    0x01E0u, 0x81E5u, 0x81EFu, 0x01EAu, 0x81FBu, 0x01FEu, 0x01F4u, 0x81F1u,
+    0x81D3u, 0x01D6u, 0x01DCu, 0x81D9u, 0x01C8u, 0x81CDu, 0x81C7u, 0x01C2u,
+    0x0140u, 0x8145u, 0x814Fu, 0x014Au, 0x815Bu, 0x015Eu, 0x0154u, 0x8151u,
+    0x8173u, 0x0176u, 0x017Cu, 0x8179u, 0x0168u, 0x816Du, 0x8167u, 0x0162u,
+    0x8123u, 0x0126u, 0x012Cu, 0x8129u, 0x0138u, 0x813Du, 0x8137u, 0x0132u,
+    0x0110u, 0x8115u, 0x811Fu, 0x011Au, 0x810Bu, 0x010Eu, 0x0104u, 0x8101u,
+    0x8303u, 0x0306u, 0x030Cu, 0x8309u, 0x0318u, 0x831Du, 0x8317u, 0x0312u,
+    0x0330u, 0x8335u, 0x833Fu, 0x033Au, 0x832Bu, 0x032Eu, 0x0324u, 0x8321u,
+    0x0360u, 0x8365u, 0x836Fu, 0x036Au, 0x837Bu, 0x037Eu, 0x0374u, 0x8371u,
+    0x8353u, 0x0356u, 0x035Cu, 0x8359u, 0x0348u, 0x834Du, 0x8347u, 0x0342u,
+    0x03C0u, 0x83C5u, 0x83CFu, 0x03CAu, 0x83DBu, 0x03DEu, 0x03D4u, 0x83D1u,
+    0x83F3u, 0x03F6u, 0x03FCu, 0x83F9u, 0x03E8u, 0x83EDu, 0x83E7u, 0x03E2u,
+    0x83A3u, 0x03A6u, 0x03ACu, 0x83A9u, 0x03B8u, 0x83BDu, 0x83B7u, 0x03B2u,
+    0x0390u, 0x8395u, 0x839Fu, 0x039Au, 0x838Bu, 0x038Eu, 0x0384u, 0x8381u,
+    0x0280u, 0x8285u, 0x828Fu, 0x028Au, 0x829Bu, 0x029Eu, 0x0294u, 0x8291u,
+    0x82B3u, 0x02B6u, 0x02BCu, 0x82B9u, 0x02A8u, 0x82ADu, 0x82A7u, 0x02A2u,
+    0x82E3u, 0x02E6u, 0x02ECu, 0x82E9u, 0x02F8u, 0x82FDu, 0x82F7u, 0x02F2u,
+    0x02D0u, 0x82D5u, 0x82DFu, 0x02DAu, 0x82CBu, 0x02CEu, 0x02C4u, 0x82C1u,
+    0x8243u, 0x0246u, 0x024Cu, 0x8249u, 0x0258u, 0x825Du, 0x8257u, 0x0252u,
+    0x0270u, 0x8275u, 0x827Fu, 0x027Au, 0x826Bu, 0x026Eu, 0x0264u, 0x8261u,
+    0x0220u, 0x8225u, 0x822Fu, 0x022Au, 0x823Bu, 0x023Eu, 0x0234u, 0x8231u,
+    0x8213u, 0x0216u, 0x021Cu, 0x8219u, 0x0208u, 0x820Du, 0x8207u, 0x0202u,
+};
+
 static uint8_t flac_crc8(const uint8_t *data, size_t start, size_t end)
 {
     uint8_t crc = 0;
     size_t i = 0;
     for (i = start; i < end; i++) {
-        int bit = 0;
-        crc = (uint8_t)(crc ^ data[i]);
-        for (bit = 0; bit < 8; bit++) {
-            if ((crc & 0x80u) != 0u) {
-                crc = (uint8_t)(((unsigned int)crc << 1) ^ 0x07u);
-            } else {
-                crc = (uint8_t)((unsigned int)crc << 1);
-            }
-        }
+        crc = flac_crc8_table[(unsigned int)crc ^ (unsigned int)data[i]];
     }
     return crc;
 }
@@ -257,15 +395,8 @@ static uint16_t flac_crc16(const uint8_t *data, size_t start, size_t end)
     uint16_t crc = 0;
     size_t i = 0;
     for (i = start; i < end; i++) {
-        int bit = 0;
-        crc = (uint16_t)(crc ^ ((uint16_t)data[i] << 8));
-        for (bit = 0; bit < 8; bit++) {
-            if ((crc & 0x8000u) != 0u) {
-                crc = (uint16_t)(((unsigned int)crc << 1) ^ 0x8005u);
-            } else {
-                crc = (uint16_t)((unsigned int)crc << 1);
-            }
-        }
+        unsigned int index = (unsigned int)((crc >> 8) ^ (uint16_t)data[i]);
+        crc = (uint16_t)(flac_crc16_table[index] ^ (uint16_t)((unsigned int)crc << 8));
     }
     return crc;
 }
@@ -323,17 +454,14 @@ static int64_t flac_shift_left_i64(int64_t v, uint32_t shift)
     return -(int64_t)shifted;
 }
 
-static int flac_sample_fits_bps(int64_t v, uint32_t bps)
+/* Signed range for bps bits. Callers pass eff_bps, already validated
+   nonzero and at most 33 (frame_bps is at most 32, plus one side bit,
+   minus wasted bits), so the shift is always in range and lo/hi are
+   the same values flac_sample_fits_bps used to recompute per sample. */
+static void flac_bps_bounds(uint32_t bps, int64_t *lo_out, int64_t *hi_out)
 {
-    int64_t lo = 0;
-    int64_t hi = 0;
-
-    if (bps == 0u || bps > 62u) {
-        return 0;
-    }
-    lo = -(int64_t)(1ULL << (bps - 1u));
-    hi = (int64_t)((1ULL << (bps - 1u)) - 1ULL);
-    return (v >= lo && v <= hi) ? 1 : 0;
+    *lo_out = -(int64_t)(1ULL << (bps - 1u));
+    *hi_out = (int64_t)((1ULL << (bps - 1u)) - 1ULL);
 }
 
 static fc_audio_format_t flac_format_for_bps(int bps)
@@ -578,6 +706,43 @@ static fc_status_t flac_parse_metadata(const uint8_t *data, size_t len, flac_str
 
 /* ---------- residual coding ---------- */
 
+/* One Rice-coded signed residual: unary quotient, rice_param remainder
+   bits, then the zigzag unfold. Arithmetic and error checks are the
+   same expressions the residual loop used inline before. */
+static inline fc_status_t flac_read_rice_signed(flac_br_t *restrict br, uint32_t rice_param,
+                                                int64_t *restrict out)
+{
+    uint64_t quotient = 0;
+    uint64_t remainder = 0;
+    uint64_t folded = 0;
+    int64_t residual = 0;
+    fc_status_t st = flac_br_count_unary_zeros(br, &quotient);
+
+    if (st != FC_OK) {
+        return st;
+    }
+    if (rice_param > 0u) {
+        st = flac_br_read(br, rice_param, &remainder);
+        if (st != FC_OK) {
+            return st;
+        }
+    }
+    if (quotient > (UINT64_MAX >> rice_param)) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    folded = (quotient << rice_param) | remainder;
+    if (folded > UINT64_C(0xFFFFFFFE)) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    if ((folded & 1ULL) == 0u) {
+        residual = (int64_t)(folded >> 1);
+    } else {
+        residual = -((int64_t)(folded >> 1) + 1);
+    }
+    *out = residual;
+    return FC_OK;
+}
+
 static fc_status_t flac_decode_residual(flac_br_t *br, uint32_t blocksize, uint32_t predictor_order,
                                         int64_t *out_residual)
 {
@@ -645,32 +810,11 @@ static fc_status_t flac_decode_residual(flac_br_t *br, uint32_t blocksize, uint3
         } else {
             uint32_t rice_param = (uint32_t)param;
             for (s = 0; s < count; s++) {
-                uint64_t quotient = 0;
-                uint64_t remainder = 0;
-                uint64_t folded = 0;
                 int64_t residual = 0;
 
-                st = flac_br_count_unary_zeros(br, &quotient);
+                st = flac_read_rice_signed(br, rice_param, &residual);
                 if (st != FC_OK) {
                     return st;
-                }
-                if (rice_param > 0u) {
-                    st = flac_br_read(br, rice_param, &remainder);
-                    if (st != FC_OK) {
-                        return st;
-                    }
-                }
-                if (quotient > (UINT64_MAX >> rice_param)) {
-                    return FC_ERR_INVALID_FORMAT;
-                }
-                folded = (quotient << rice_param) | remainder;
-                if (folded > UINT64_C(0xFFFFFFFE)) {
-                    return FC_ERR_INVALID_FORMAT;
-                }
-                if ((folded & 1ULL) == 0u) {
-                    residual = (int64_t)(folded >> 1);
-                } else {
-                    residual = -((int64_t)(folded >> 1) + 1);
                 }
                 out_residual[written++] = residual;
             }
@@ -744,8 +888,6 @@ static fc_status_t flac_decode_subframe(flac_br_t *br, uint32_t blocksize, int f
             }
         }
     } else if (type >= 8u && type <= 12u) {
-        static const int64_t fixed_coeff[5][4] = {
-            {0, 0, 0, 0}, {1, 0, 0, 0}, {2, -1, 0, 0}, {3, -3, 1, 0}, {4, -6, 4, -1}};
         uint32_t order = type - 8u;
         uint32_t nres = 0;
         int64_t *resid = NULL;
@@ -763,6 +905,11 @@ static fc_status_t flac_decode_subframe(flac_br_t *br, uint32_t blocksize, int f
         if (nres > 0u) {
             size_t resid_bytes = 0;
             uint32_t idx = 0;
+            int64_t lo = 0;
+            int64_t hi = 0;
+            int64_t *restrict out_p = out;
+            const int64_t *restrict resid_p = NULL;
+
             st = fc_checked_mul_size((size_t)nres, sizeof(int64_t), &resid_bytes);
             if (st != FC_OK) {
                 return st;
@@ -776,20 +923,86 @@ static fc_status_t flac_decode_subframe(flac_br_t *br, uint32_t blocksize, int f
                 fc_mem_free(NULL, resid);
                 return st;
             }
-            for (idx = 0; idx < nres; idx++) {
-                uint32_t n = order + idx;
-                int64_t pred = 0;
-                int64_t sample = 0;
-                uint32_t k = 0;
-                for (k = 0; k < order; k++) {
-                    pred += fixed_coeff[order][k] * out[n - 1u - k];
-                }
-                sample = pred + resid[idx];
-                if (!flac_sample_fits_bps(sample, eff_bps)) {
-                    fc_mem_free(NULL, resid);
-                    return FC_ERR_INVALID_FORMAT;
-                }
-                out[n] = sample;
+            resid_p = resid;
+            flac_bps_bounds(eff_bps, &lo, &hi);
+            /* One loop per order. Each prediction accumulates in the
+               same ascending coefficient order as the old inner loop
+               pred += coeff[k] * out[n-1-k] over the fixed table
+               (order 0: 0, 1: 1, 2: 2,-1, 3: 3,-3,1, 4: 4,-6,4,-1). */
+            switch (order) {
+                case 0u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sample = resid_p[idx];
+
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 1u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t pred = out_p[n - 1u];
+                        int64_t sample = pred + resid_p[idx];
+
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 2u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t pred = 2 * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        pred += -1 * out_p[n - 2u];
+                        sample = pred + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 3u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t pred = 3 * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        pred += -3 * out_p[n - 2u];
+                        pred += 1 * out_p[n - 3u];
+                        sample = pred + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                default:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t pred = 4 * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        pred += -6 * out_p[n - 2u];
+                        pred += 4 * out_p[n - 3u];
+                        pred += -1 * out_p[n - 4u];
+                        sample = pred + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
             }
             fc_mem_free(NULL, resid);
         }
@@ -839,6 +1052,10 @@ static fc_status_t flac_decode_subframe(flac_br_t *br, uint32_t blocksize, int f
         if (nres > 0u) {
             size_t resid_bytes = 0;
             uint32_t idx = 0;
+            int64_t lo = 0;
+            int64_t hi = 0;
+            int64_t *restrict out_p = out;
+            const int64_t *restrict resid_p = NULL;
             st = fc_checked_mul_size((size_t)nres, sizeof(int64_t), &resid_bytes);
             if (st != FC_OK) {
                 return st;
@@ -852,19 +1069,95 @@ static fc_status_t flac_decode_subframe(flac_br_t *br, uint32_t blocksize, int f
                 fc_mem_free(NULL, resid);
                 return st;
             }
-            for (idx = 0; idx < nres; idx++) {
-                uint32_t n = order + idx;
-                int64_t sum = 0;
-                int64_t sample = 0;
-                for (k = 0; k < order; k++) {
-                    sum += coeffs[k] * out[n - 1u - k];
-                }
-                sample = flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid[idx];
-                if (!flac_sample_fits_bps(sample, eff_bps)) {
-                    fc_mem_free(NULL, resid);
-                    return FC_ERR_INVALID_FORMAT;
-                }
-                out[n] = sample;
+            resid_p = resid;
+            flac_bps_bounds(eff_bps, &lo, &hi);
+            /* Orders 1-4 unroll the sum in the same ascending order
+               (sum += coeffs[k] * out[n-1-k]) as the generic loop;
+               other orders keep that loop. */
+            switch (order) {
+                case 1u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 2u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        sum += coeffs[1] * out_p[n - 2u];
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 3u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        sum += coeffs[1] * out_p[n - 2u];
+                        sum += coeffs[2] * out_p[n - 3u];
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 4u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        sum += coeffs[1] * out_p[n - 2u];
+                        sum += coeffs[2] * out_p[n - 3u];
+                        sum += coeffs[3] * out_p[n - 4u];
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                default:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = 0;
+                        int64_t sample = 0;
+
+                        for (k = 0; k < order; k++) {
+                            sum += coeffs[k] * out_p[n - 1u - k];
+                        }
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
             }
             fc_mem_free(NULL, resid);
         }

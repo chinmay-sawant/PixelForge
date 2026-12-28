@@ -1,6 +1,7 @@
 #include "fc_k_resize.h"
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__i386__) || defined(__x86_64__)
@@ -161,6 +162,79 @@ void fc_k_resize_v_f32_range_avx512(const float *src, size_t width, size_t src_l
         return;
     }
     fc_k_tap_params_t params = fc_k_resize_tap_params(src_len, dst_len, kind);
+    /* Prebuilt tap table for this range: the kernel weights depend only
+     * on the dst row, so each row's unmerged raw taps (clamped index,
+     * weight, sum) are evaluated once here instead of twice per row in
+     * the loops below (two sin() calls per tap for lanczos). The build
+     * runs the same first loop as before (same evaluations, same
+     * nonzero-tap sum order) and the accumulation applies the same
+     * (float)(w / sum) per tap in the same tap order, so every float
+     * operation is unchanged. Past the entry cap, or on allocation
+     * failure, the original two-evaluation per-row path runs. libc
+     * malloc/free: this may run on pool workers (see the scalar backend
+     * for why fc_mem_* is avoided here). */
+    size_t rows = dst_end - dst_begin;
+    size_t stride = 0u;
+    if (2.0 * params.radius + 3.0 <= 9007199254740992.0) {
+        /* +4 (not +2): taps per row are at most ceil(2r)+1 in exact
+         * arithmetic; the extra slack absorbs endpoint rounding in
+         * ceil(center-radius)/floor(center+radius). */
+        stride = (size_t)ceil(2.0 * params.radius) + 4u;
+    }
+    size_t *t_idx = NULL;
+    double *t_w = NULL;
+    double *t_sum = NULL;
+    size_t *t_cnt = NULL;
+    if (stride != 0u && rows != 0u && stride <= ((size_t)1u << 20) &&
+        rows <= (((size_t)1u << 20) / stride)) {
+        size_t total = rows * stride;
+        t_idx = (size_t *)malloc(total * sizeof(size_t));
+        if (t_idx != NULL) {
+            t_w = (double *)malloc(total * sizeof(double));
+            if (t_w != NULL) {
+                t_sum = (double *)malloc(rows * sizeof(double));
+                if (t_sum != NULL) {
+                    t_cnt = (size_t *)malloc(rows * sizeof(size_t));
+                    if (t_cnt == NULL) {
+                        free(t_sum);
+                        t_sum = NULL;
+                    }
+                }
+                if (t_sum == NULL) {
+                    free(t_w);
+                    t_w = NULL;
+                }
+            }
+            if (t_w == NULL) {
+                free(t_idx);
+                t_idx = NULL;
+            }
+        }
+        if (t_idx != NULL) {
+            size_t r = 0u;
+            for (r = 0u; r < rows; r++) {
+                double center = fc_k_resize_center(dst_begin + r, params.scale);
+                int64_t first = 0;
+                int64_t last = 0;
+                fc_k_resize_tap_range(center, params.radius, &first, &last);
+                double sum = 0.0;
+                size_t cnt = 0u;
+                int64_t s = 0;
+                for (s = first; s <= last; s++) {
+                    double w =
+                        fc_k_resize_kernel_eval(kind, ((double)s - center) / params.support);
+                    if (w != 0.0) {
+                        sum += w;
+                        t_w[r * stride + cnt] = w;
+                        t_idx[r * stride + cnt] = fc_k_resize_clamp_index(s, src_len);
+                        cnt++;
+                    }
+                }
+                t_sum[r] = sum;
+                t_cnt[r] = cnt;
+            }
+        }
+    }
     size_t dy = 0;
     for (dy = dst_begin; dy < dst_end; dy++) {
         float *dst_row = dst + dy * width;
@@ -170,10 +244,23 @@ void fc_k_resize_v_f32_range_avx512(const float *src, size_t width, size_t src_l
         fc_k_resize_tap_range(center, params.radius, &first, &last);
         double sum = 0.0;
         int64_t s = 0;
-        for (s = first; s <= last; s++) {
-            double w = fc_k_resize_kernel_eval(kind, ((double)s - center) / params.support);
-            if (w != 0.0) {
-                sum += w;
+        const double *tw = NULL;
+        const size_t *tidx = NULL;
+        size_t tcnt = 0u;
+        int have_table = 0;
+        if (t_idx != NULL) {
+            size_t r = dy - dst_begin;
+            sum = t_sum[r];
+            tw = t_w + r * stride;
+            tidx = t_idx + r * stride;
+            tcnt = t_cnt[r];
+            have_table = 1;
+        } else {
+            for (s = first; s <= last; s++) {
+                double w = fc_k_resize_kernel_eval(kind, ((double)s - center) / params.support);
+                if (w != 0.0) {
+                    sum += w;
+                }
             }
         }
         double sum_abs = sum < 0.0 ? -sum : sum;
@@ -187,13 +274,24 @@ void fc_k_resize_v_f32_range_avx512(const float *src, size_t width, size_t src_l
         /* dst_row is one width-float row of the dst plane. */
         // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(dst_row, 0, width * sizeof(float));
-        for (s = first; s <= last; s++) {
-            double w = fc_k_resize_kernel_eval(kind, ((double)s - center) / params.support);
-            if (w == 0.0) {
-                continue;
+        size_t ntaps = have_table ? tcnt : (size_t)(last - first + 1);
+        size_t tap = 0u;
+        for (; tap < ntaps; tap++) {
+            double w = 0.0;
+            size_t sidx = 0u;
+            if (have_table) {
+                w = tw[tap];
+                sidx = tidx[tap];
+            } else {
+                s = first + (int64_t)tap;
+                w = fc_k_resize_kernel_eval(kind, ((double)s - center) / params.support);
+                if (w == 0.0) {
+                    continue;
+                }
+                sidx = fc_k_resize_clamp_index(s, src_len);
             }
             float wn = (float)(w / sum);
-            const float *row = src + fc_k_resize_clamp_index(s, src_len) * width;
+            const float *row = src + sidx * width;
             __m512 wv = _mm512_set1_ps(wn);
             size_t x = 0u;
             for (; x + 16u <= width; x += 16u) {
@@ -207,6 +305,10 @@ void fc_k_resize_v_f32_range_avx512(const float *src, size_t width, size_t src_l
             }
         }
     }
+    free(t_idx);
+    free(t_w);
+    free(t_sum);
+    free(t_cnt);
 }
 
 void fc_k_resize_v_f32_avx512(const float *src, size_t width, size_t src_len, float *dst,

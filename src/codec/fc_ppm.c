@@ -234,37 +234,88 @@ fc_status_t fc_ppm_decode(const uint8_t *data, size_t len, fc_image_t **out)
     }
 
     if (!is_ascii) {
-        /* Raster start and length were validated before allocation above. */
+        /* Raster start and length were validated before allocation above.
+         * sample_count / height is the packed row size (exact division:
+         * sample_count == width * height * channels and height > 0). */
         const uint8_t *raster = data + raster_pos;
-        for (uint32_t y = 0; y < height; y++) {
-            uint8_t *dst_row = img->data + (size_t)y * img->stride;
-            for (uint32_t x = 0; x < width; x++) {
-                size_t pixel_index = (size_t)y * (size_t)width + (size_t)x;
-                for (uint32_t c = 0; c < channels; c++) {
-                    size_t sample_index = pixel_index * (size_t)channels + (size_t)c;
+        size_t packed_row = sample_count / (size_t)height;
+        if (bytes_per_sample == 1u && maxval == 255u) {
+            /* ppm_scale_sample is the identity on every byte value when
+             * maxval is 255 and samples are one byte, so the raster is
+             * already the decoded bytes: copy it straight across. */
+            if (img->stride == packed_row) {
+                memcpy(img->data, raster, sample_count);
+            } else {
+                for (uint32_t y = 0; y < height; y++) {
+                    memcpy(img->data + (size_t)y * img->stride, raster + (size_t)y * packed_row,
+                           packed_row);
+                }
+            }
+        } else if (img->stride == packed_row) {
+            uint8_t *dst = img->data;
+            if (bytes_per_sample == 1u) {
+                for (size_t i = 0; i < sample_count; i++) {
+                    *dst++ = ppm_scale_sample((uint32_t)*raster++, maxval);
+                }
+            } else {
+                for (size_t i = 0; i < sample_count; i++) {
+                    uint32_t v = ((uint32_t)raster[0] << 8) | (uint32_t)raster[1];
+                    raster += 2;
+                    *dst++ = ppm_scale_sample(v, maxval);
+                }
+            }
+        } else {
+            const uint8_t *src = raster;
+            for (uint32_t y = 0; y < height; y++) {
+                uint8_t *dst = img->data + (size_t)y * img->stride;
+                for (size_t i = 0; i < packed_row; i++) {
                     uint32_t v;
                     if (bytes_per_sample == 2u) {
-                        size_t off = sample_index * 2u;
-                        v = ((uint32_t)raster[off] << 8) | (uint32_t)raster[off + 1u];
+                        v = ((uint32_t)src[0] << 8) | (uint32_t)src[1];
+                        src += 2;
                     } else {
-                        v = (uint32_t)raster[sample_index];
+                        v = (uint32_t)*src++;
                     }
-                    dst_row[(size_t)x * (size_t)channels + (size_t)c] = ppm_scale_sample(v, maxval);
+                    *dst++ = ppm_scale_sample(v, maxval);
                 }
             }
         }
     } else {
+        /* ASCII raster. The fast path handles the common token shape
+         * (whitespace, then digits) inline with the same overflow test
+         * and the same result codes ppm_parse_uint uses. Anything else
+         * (# comments, a non-digit, end of input) falls through to
+         * ppm_parse_uint unchanged, so malformed-input errors match.
+         * Scaling still goes through ppm_scale_sample except at
+         * maxval 255, where its first branch is exactly a clamp. */
+        size_t row_samples = sample_count / (size_t)height;
         for (uint32_t y = 0; y < height; y++) {
-            uint8_t *dst_row = img->data + (size_t)y * img->stride;
-            for (uint32_t x = 0; x < width; x++) {
-                for (uint32_t c = 0; c < channels; c++) {
+            uint8_t *dst = img->data + (size_t)y * img->stride;
+            for (size_t s = 0; s < row_samples; s++) {
+                while (pos < len && ppm_is_ws(data[pos])) {
+                    pos++;
+                }
+                if (pos < len && data[pos] >= '0' && data[pos] <= '9') {
+                    uint32_t v = 0;
+                    while (pos < len && data[pos] >= '0' && data[pos] <= '9') {
+                        uint32_t digit = (uint32_t)(data[pos] - '0');
+                        if (v > (UINT32_MAX - digit) / 10u) {
+                            fc_image_destroy(img);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        v = v * 10u + digit;
+                        pos++;
+                    }
+                    *dst++ = (maxval == 255u) ? (uint8_t)(v > 255u ? 255u : v)
+                                              : ppm_scale_sample(v, maxval);
+                } else {
                     uint32_t v = 0;
                     st = ppm_parse_uint(data, len, &pos, &v);
                     if (st != FC_OK) {
                         fc_image_destroy(img);
                         return st;
                     }
-                    dst_row[(size_t)x * (size_t)channels + (size_t)c] = ppm_scale_sample(v, maxval);
+                    *dst++ = ppm_scale_sample(v, maxval);
                 }
             }
         }
@@ -353,14 +404,8 @@ fc_status_t fc_ppm_encode(const fc_image_t *image, fc_buffer_t *out)
         return FC_ERR_INTERNAL;
     }
 
-    fc_status_t st = fc_buffer_append(out, header, (size_t)header_len);
-    if (st != FC_OK) {
-        fc_image_destroy(converted);
-        return st;
-    }
-
     size_t row_bytes = 0;
-    st = fc_checked_mul_size((size_t)src->width, (size_t)channels, &row_bytes);
+    fc_status_t st = fc_checked_mul_size((size_t)src->width, (size_t)channels, &row_bytes);
     if (st != FC_OK) {
         fc_image_destroy(converted);
         return st;
@@ -368,6 +413,35 @@ fc_status_t fc_ppm_encode(const fc_image_t *image, fc_buffer_t *out)
     if (src->stride < row_bytes) {
         fc_image_destroy(converted);
         return FC_ERR_INTERNAL;
+    }
+
+    /* Reserve header plus raster up front so the row appends cannot
+     * realloc. Sizes and the stride check moved ahead of the header
+     * append, so on those errors the output buffer is now untouched
+     * where the old code had already appended the header; a successful
+     * encode writes the same header and rows in the same order. */
+    size_t raster_bytes = 0;
+    st = fc_checked_mul_size(row_bytes, (size_t)src->height, &raster_bytes);
+    if (st != FC_OK) {
+        fc_image_destroy(converted);
+        return st;
+    }
+    size_t total_bytes = 0;
+    st = fc_checked_add_size((size_t)header_len, raster_bytes, &total_bytes);
+    if (st != FC_OK) {
+        fc_image_destroy(converted);
+        return st;
+    }
+    st = fc_buffer_reserve(out, total_bytes);
+    if (st != FC_OK) {
+        fc_image_destroy(converted);
+        return st;
+    }
+
+    st = fc_buffer_append(out, header, (size_t)header_len);
+    if (st != FC_OK) {
+        fc_image_destroy(converted);
+        return st;
     }
     for (uint32_t y = 0; y < src->height; y++) {
         st = fc_buffer_append(out, src->data + (size_t)y * src->stride, row_bytes);

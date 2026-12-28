@@ -1,11 +1,14 @@
 # Draft release notes
 
-Draft per version notes for FrameCore milestones v0.1.0 to v0.6.0.
-These drafts were prepared 2026-12-28 and are documents only. No
-version here is tagged, no commit was created for them, and no draft
-is a release history. The repository has no tags. See
-`docs/RELEASING.md` for the release gates and the squashed first
-commit warning before planning any tag sequence.
+Per-version notes for FrameCore milestones v0.1.0 to v1.0.0.
+Snapshot tags v0.1.0, v0.2.0, v0.3.0, v0.4.0, v0.5.0, v0.6.0, v0.8.0
+and v0.9.0 were cut and pushed on 2026-12-28, all pointing at the
+wave-8 snapshot commit 4ceb626 (history is squashed snapshots, so
+each tag's tree also contains later milestones; see the snapshot
+note in each finalized file). v0.7.0 and v1.0.0 remain untagged
+drafts (v0.7.0: GPU backends lack target-hardware runtime evidence;
+v1.0.0: production-ready criteria not met). See `docs/RELEASING.md`
+for the release gates.
 
 Tick counts below were recounted from `plans/phase-*.md` with the
 command in `docs/RELEASING.md` step 1 and cross checked against
@@ -13,18 +16,20 @@ command in `docs/RELEASING.md` step 1 and cross checked against
 
 | Version | Milestone phases | Status |
 | --- | --- | --- |
-| v0.1.0 | Phase 1 foundation (8 of 8), Phase 2 memory (8 of 8) | Code complete, untagged. Draft in `v0.1.0.md`. |
-| v0.2.0 | Phase 3 image codecs (10 of 10) | Code complete, untagged. Draft in `v0.2.0.md`. One doc conflict to reconcile (DEFLATE compression wording). |
-| v0.3.0 | Phase 4 image processing (12 of 12) | Code complete, untagged. Draft in `v0.3.0.md`. |
-| v0.4.0 | Phase 5 SIMD (11 of 11), Phase 6 multithreading (8 of 9) | Partial, untagged. Draft in `v0.4.0.md`. Helgrind tick still open. Do not cut as planned until it closes or a written exception is recorded. |
-| v0.5.0 | Phase 7 audio (11 of 11) | Code complete, untagged. Draft in `v0.5.0.md`. Two doc conflicts to reconcile (AAC TNS wording, FLAC encoder comment). |
-| v0.6.0 | Phase 8 video (14 of 14) | Code complete per tick list, untagged. Draft in `v0.6.0.md`, marked DRAFT and not complete. Phase 12 baseline consolidation may amend its numbers. One bench crash rerun is still open in the records. |
+| v0.1.0 | Phase 1 foundation (8 of 8), Phase 2 memory (8 of 8) | Tagged snapshot 2026-12-28 at 4ceb626. Finalized in `v0.1.0.md`. |
+| v0.2.0 | Phase 3 image codecs (10 of 10) | Tagged snapshot 2026-12-28 at 4ceb626. Finalized in `v0.2.0.md` (DEFLATE wording reconciled to LZ77 fixed-Huffman). |
+| v0.3.0 | Phase 4 image processing (12 of 12) | Tagged snapshot 2026-12-28 at 4ceb626. Finalized in `v0.3.0.md`. |
+| v0.4.0 | Phase 5 SIMD (11 of 11), Phase 6 multithreading (8 of 9) | Tagged snapshot 2026-12-28 at 4ceb626. Finalized in `v0.4.0.md`. Phase 6 helgrind item remains open (tool broken on dev host; see docs/HELGRIND.md). |
+| v0.5.0 | Phase 7 audio (11 of 11) | Tagged snapshot 2026-12-28 at 4ceb626. Finalized in `v0.5.0.md` (AAC TNS and FLAC encoder wording reconciled). |
+| v0.6.0 | Phase 8 video (14 of 14) | Tagged snapshot 2026-12-28 at 4ceb626. Finalized in `v0.6.0.md` after the deblocking-fixture rerun passed. |
 
-Later milestones (v0.7.0 to v1.0.0, Phases 9 to 12) have no draft in
-this directory. Their status lives in `plans/README.md` and
-`docs/RELEASING.md`. Numbers measured for Phase 9 plumbing in
-`docs/GPU_BENCH.md` are lavapipe software Vulkan numbers only and are
-not quoted in these drafts.
+Later milestones: v0.7.0 draft in `v0.7.0.md` (untagged: six GPU
+backends lack target-hardware runtime evidence); v0.8.0 and v0.9.0
+tagged snapshots at 4ceb626 (finalized in their files); v1.0.0 draft
+in `v1.0.0.md` (untagged: production-ready criteria not yet met, see
+its Release blockers section). Numbers measured for Phase 9
+plumbing in `docs/GPU_BENCH.md` are lavapipe software Vulkan numbers
+only and are not quoted in these drafts as GPU performance.
 
 ## How to finalize at tag time
 

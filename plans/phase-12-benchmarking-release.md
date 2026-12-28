@@ -30,3 +30,38 @@ v0.8.0 and v0.9.0 tags were cut and pushed, v1.0.0 was withheld
 because production-ready criteria are not met (see
 docs/releases/v1.0.0.md blockers). Tree version strings still read
 0.1.0 at the tagged commit.
+
+Wave 10 note: two release items stay unticked and no tag moved.
+Wave-10 integration verified `git tag -l` locally and
+`git ls-remote --tags origin` remotely on 2026-12-28: both list
+exactly v0.1.0, v0.2.0, v0.3.0, v0.4.0, v0.5.0, v0.6.0, v0.8.0, and
+v0.9.0, with no v0.7.0 tag and no v1.0.0 tag anywhere, so the
+v0.7.0 item and the combined v0.8.0/v0.9.0/v1.0.0 item stay
+unticked as written. (The combined item was already satisfied in
+part by the wave-9 v0.8.0 and v0.9.0 snapshot tags; it stays
+unticked because v1.0.0 is withheld.) `docs/releases/v0.7.0.md`
+reconfirmed the do-not-tag decision in wave 10: six GPU backends
+still have no target-hardware runtime evidence. Agent 24
+consolidated `CHANGELOG.md` from `docs/releases/` in wave 10, with
+v0.7.0 and v1.0.0 recorded as unreleased drafts and the eight
+existing tags named. No benchmark ran this wave and the published
+baseline is unchanged: agents 16 to 22 recorded wave-10 perf edits
+in `docs/PERF_IMPROVEMENTS.md` (threading and allocator, FLAC, MP3
+and AAC, CRC and DCT and convert, JPEG, PNG and DEFLATE, blur
+kernels, PNG encode filters, BMP and PPM, WAV and FLAC encode),
+each section marked unmeasured and compile-only, with the
+byte-identity claims in those sections argued in the text and
+still pending a verification wave. Wave-10 integration compile
+verification (locked, `-j2`, compile only, no binary run): the
+plain `-DFC_WERROR=ON` build does not complete. A keep-going build
+shows exactly one error tree-wide, `src/audio/fc_mp3.c:2372:84`
+(pointers to arrays with different qualifiers, `-Werror=pedantic`)
+in the wave-10 MP3 Huffman lookup-table edit, which sits outside
+integration ownership and was not fixed here. The GPU-ON
+`fc_gpu_vulkan` and `fc_accel_fallback` targets are blocked by
+that same translation unit before linking; all GPU translation
+units compiled clean, and both targets appear in the generated
+target list, so no CMake wire-up was needed for the wave-10
+`tests/test_gpu_vulkan.c` expansion. The MinGW regression check
+passes: `src/gpu/fc_d3d12.c` and `src/gpu/fc_vulkan_compute.c`
+both compile clean with `x86_64-w64-mingw32-gcc` at `-Werror`.

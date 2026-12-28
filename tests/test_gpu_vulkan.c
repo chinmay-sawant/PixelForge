@@ -813,6 +813,262 @@ static void run_wave7_cases(void)
            g_wave7_maxdiff_cpu);
 }
 
+/* ---- Wave 10 test expansion (compile-only this wave; see
+ * docs/GPU_VULKAN_KERNELS.md, "Wave 10 test expansion"). Bicubic is
+ * implemented in the Vulkan entry (wave 6 kernels, caps in
+ * src/gpu/fc_vulkan_compute.c: bilinear support <= 32, bicubic
+ * support <= 16, blur radius 1..8). These cases pin the bicubic
+ * bands wave 7 left loose, odd sizes and 1xN / Nx1 strips, the two
+ * converted formats GRAY_ALPHA8 and BGRA32, and the blur radius 9
+ * and radius 0 boundary. Assertions mirror wave 7: backend_used CPU
+ * means bitwise, Vulkan means maxdiff <= 2 (both via verify_result),
+ * except over-cap and radius-0 cases which must report CPU in every
+ * build. In-cap cases stay disjunctive so the GPU-OFF build passes.
+ * Runs before the thread-pool shutdown and leak check in main. */
+
+static int g_wave10_cases = 0;
+static int g_wave10_cpu_used = 0;
+static int g_wave10_vulkan_used = 0;
+static int g_wave10_maxdiff_vulkan = 0;
+static int g_wave10_maxdiff_cpu = 0;
+
+static void wave10_verify_result(const char *op_name, fc_device_backend_t backend_used,
+                                 const fc_image_t *expected, const fc_image_t *got,
+                                 const char *detail, int expect_cpu)
+{
+    char label[320];
+    int diff = max_channel_diff(expected, got);
+
+    g_wave10_cases++;
+    if (backend_used == FC_DEVICE_VULKAN) {
+        g_wave10_vulkan_used++;
+        if (diff > g_wave10_maxdiff_vulkan) {
+            g_wave10_maxdiff_vulkan = diff;
+        }
+    } else if (backend_used == FC_DEVICE_CPU) {
+        g_wave10_cpu_used++;
+        if (diff > g_wave10_maxdiff_cpu) {
+            g_wave10_maxdiff_cpu = diff;
+        }
+    }
+    verify_result(op_name, FC_DEVICE_VULKAN, backend_used, expected, got, detail);
+    if (expect_cpu) {
+        snprintf(label, sizeof(label), "wave10 %s: over-cap reports backend_used=cpu (got %s)",
+                 detail, fc_device_backend_name(backend_used));
+        check(backend_used == FC_DEVICE_CPU, label);
+    } else {
+        snprintf(label, sizeof(label),
+                 "wave10 %s: backend_used is vulkan-or-cpu (got %s)", detail,
+                 fc_device_backend_name(backend_used));
+        check(backend_used == FC_DEVICE_VULKAN || backend_used == FC_DEVICE_CPU, label);
+    }
+}
+
+static void wave10_check_resize(const fc_image_t *src, uint32_t dw, uint32_t dh,
+                                fc_resize_filter_t filter, const char *detail, int expect_cpu)
+{
+    fc_image_t *expected = NULL;
+    fc_image_t *got = NULL;
+    fc_device_backend_t used = kUnknownBackend;
+    fc_status_t plain_status;
+    fc_status_t accel_status;
+    char label[256];
+
+    plain_status = fc_image_resize(src, dw, dh, filter, &expected);
+    snprintf(label, sizeof(label), "VULKAN resize %s: plain resize succeeds", detail);
+    check(plain_status == FC_OK && expected != NULL, label);
+    if (plain_status != FC_OK || expected == NULL) {
+        fc_image_destroy(expected);
+        return;
+    }
+    accel_status = fc_accel_resize(src, dw, dh, filter, FC_DEVICE_VULKAN, &got, &used);
+    snprintf(label, sizeof(label), "VULKAN resize %s: accel resize succeeds", detail);
+    check(accel_status == FC_OK && got != NULL, label);
+    if (accel_status == FC_OK && got != NULL) {
+        wave10_verify_result("resize", used, expected, got, detail, expect_cpu);
+    }
+    fc_image_destroy(expected);
+    fc_image_destroy(got);
+}
+
+static void wave10_check_blur(const fc_image_t *src, uint32_t radius, const char *detail,
+                              int expect_cpu)
+{
+    fc_image_t *expected = NULL;
+    fc_image_t *got = NULL;
+    fc_device_backend_t used = kUnknownBackend;
+    fc_status_t plain_status;
+    fc_status_t accel_status;
+    char label[256];
+
+    plain_status = fc_image_box_blur(src, radius, &expected);
+    snprintf(label, sizeof(label), "VULKAN box_blur %s: plain blur succeeds", detail);
+    check(plain_status == FC_OK && expected != NULL, label);
+    if (plain_status != FC_OK || expected == NULL) {
+        fc_image_destroy(expected);
+        return;
+    }
+    accel_status = fc_accel_box_blur(src, radius, FC_DEVICE_VULKAN, &got, &used);
+    snprintf(label, sizeof(label), "VULKAN box_blur %s: accel blur succeeds", detail);
+    check(accel_status == FC_OK && got != NULL, label);
+    if (accel_status == FC_OK && got != NULL) {
+        wave10_verify_result("box_blur", used, expected, got, detail, expect_cpu);
+    }
+    fc_image_destroy(expected);
+    fc_image_destroy(got);
+}
+
+static void run_wave10_error_cases(const fc_image_t *src)
+{
+    static const fc_device_backend_t requested_backends[] = {FC_DEVICE_CPU, FC_DEVICE_VULKAN};
+    size_t b;
+
+    for (b = 0; b < sizeof(requested_backends) / sizeof(requested_backends[0]); b++) {
+        fc_device_backend_t requested = requested_backends[b];
+        char label[192];
+        fc_image_t *out = kSentinel;
+        fc_device_backend_t used = FC_DEVICE_VAAPI;
+        fc_status_t plain_status;
+        fc_status_t accel_status;
+
+        plain_status = fc_image_resize(src, 13u, 9u, (fc_resize_filter_t)99, &out);
+        out = kSentinel;
+        used = FC_DEVICE_VAAPI;
+        accel_status = fc_accel_resize(src, 13u, 9u, (fc_resize_filter_t)99, requested, &out,
+                                       &used);
+        snprintf(label, sizeof(label), "%s wave10 resize invalid filter 99",
+                 requested_label(requested));
+        check_error_case(label, plain_status, accel_status, out, used);
+        if (out != NULL && out != kSentinel) {
+            fc_image_destroy(out);
+        }
+    }
+}
+
+static void run_wave10_cases(void)
+{
+    fc_image_t *down4_src = wave7_make_gradient_rgba(128u, 128u);
+    fc_image_t *small_src = wave7_make_gradient_rgba(32u, 32u);
+    fc_image_t *odd_src = wave7_make_gradient_rgba(63u, 65u);
+    fc_image_t *strip_h = wave7_make_gradient_rgba(64u, 1u);
+    fc_image_t *strip_v = wave7_make_gradient_rgba(1u, 64u);
+    fc_image_t *gray_alpha_src = wave7_make_generic(31u, 17u, FC_PIXFMT_GRAY_ALPHA8);
+    fc_image_t *bgra_src = wave7_make_generic(31u, 17u, FC_PIXFMT_BGRA32);
+    fc_image_t *err_src = NULL;
+
+    printf("\n== WAVE10 test expansion ==\n");
+    check(down4_src != NULL, "wave10 create gradientRGBA 128x128 bicubic source");
+    check(small_src != NULL, "wave10 create gradientRGBA 32x32 source");
+    check(odd_src != NULL, "wave10 create gradientRGBA 63x65 source");
+    check(strip_h != NULL, "wave10 create gradientRGBA 64x1 strip source");
+    check(strip_v != NULL, "wave10 create gradientRGBA 1x64 strip source");
+    check(gray_alpha_src != NULL, "wave10 create GRAY_ALPHA8 31x17 source");
+    check(bgra_src != NULL, "wave10 create BGRA32 31x17 source");
+
+    if (down4_src != NULL) {
+        /* 4x downscale: support 4 <= 16, Vulkan expected when present. */
+        wave10_check_resize(down4_src, 32u, 32u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=gradientRGBA 128x128->32x32 filter=bicubic "
+                            "support=4 expect=vulkan-or-cpu",
+                            0);
+        /* 32x downscale: support 32 > 16 bicubic cap, CPU in every build. */
+        wave10_check_resize(down4_src, 4u, 4u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=gradientRGBA 128x128->4x4 filter=bicubic "
+                            "support=32 expect=cpu",
+                            1);
+    }
+    if (small_src != NULL) {
+        /* 0.5x upscale: scale 0.5, support max(0.5, 1) = 1. */
+        wave10_check_resize(small_src, 64u, 64u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=gradientRGBA 32x32->64x64 filter=bicubic "
+                            "support=1 expect=vulkan-or-cpu",
+                            0);
+        /* Radius 9 is over the Vulkan cap of 8. CPU fallback must succeed. */
+        wave10_check_blur(small_src, 9u,
+                          "wave10 box_blur src=gradientRGBA 32x32 radius=9 expect=cpu", 1);
+        /* Radius 0 is the plain-API clone case. CPU in every build. */
+        wave10_check_blur(small_src, 0u,
+                          "wave10 box_blur src=gradientRGBA 32x32 radius=0 expect=cpu", 1);
+    }
+    if (odd_src != NULL) {
+        wave10_check_resize(odd_src, 64u, 64u, FC_RESIZE_BILINEAR,
+                            "wave10 resize src=gradientRGBA 63x65->64x64 filter=bilinear "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_resize(odd_src, 64u, 64u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=gradientRGBA 63x65->64x64 filter=bicubic "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_blur(odd_src, 3u,
+                          "wave10 box_blur src=gradientRGBA 63x65 radius=3 "
+                          "expect=vulkan-or-cpu",
+                          0);
+    }
+    if (strip_v != NULL) {
+        wave10_check_resize(strip_v, 16u, 32u, FC_RESIZE_BILINEAR,
+                            "wave10 resize src=gradientRGBA 1x64->16x32 filter=bilinear "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_resize(strip_v, 16u, 32u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=gradientRGBA 1x64->16x32 filter=bicubic "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_blur(strip_v, 2u,
+                          "wave10 box_blur src=gradientRGBA 1x64 radius=2 expect=vulkan-or-cpu",
+                          0);
+    }
+    if (strip_h != NULL) {
+        wave10_check_resize(strip_h, 32u, 16u, FC_RESIZE_BILINEAR,
+                            "wave10 resize src=gradientRGBA 64x1->32x16 filter=bilinear "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_resize(strip_h, 32u, 16u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=gradientRGBA 64x1->32x16 filter=bicubic "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_blur(strip_h, 2u,
+                          "wave10 box_blur src=gradientRGBA 64x1 radius=2 expect=vulkan-or-cpu",
+                          0);
+    }
+    if (gray_alpha_src != NULL) {
+        wave10_check_resize(gray_alpha_src, 13u, 9u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=GRAY_ALPHA8 31x17->13x9 filter=bicubic "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_blur(gray_alpha_src, 2u,
+                          "wave10 box_blur src=GRAY_ALPHA8 31x17 radius=2 expect=vulkan-or-cpu",
+                          0);
+    }
+    if (bgra_src != NULL) {
+        wave10_check_resize(bgra_src, 13u, 9u, FC_RESIZE_BICUBIC,
+                            "wave10 resize src=BGRA32 31x17->13x9 filter=bicubic "
+                            "expect=vulkan-or-cpu",
+                            0);
+        wave10_check_blur(bgra_src, 2u,
+                          "wave10 box_blur src=BGRA32 31x17 radius=2 expect=vulkan-or-cpu",
+                          0);
+    }
+
+    check(fc_image_create(8u, 8u, FC_PIXFMT_RGBA32, &err_src) == FC_OK && err_src != NULL,
+          "wave10 create source for error cases");
+    if (err_src != NULL) {
+        run_wave10_error_cases(err_src);
+        fc_image_destroy(err_src);
+    }
+
+    fc_image_destroy(down4_src);
+    fc_image_destroy(small_src);
+    fc_image_destroy(odd_src);
+    fc_image_destroy(strip_h);
+    fc_image_destroy(strip_v);
+    fc_image_destroy(gray_alpha_src);
+    fc_image_destroy(bgra_src);
+    printf("WAVE10-SUMMARY cases=%d cpu_used=%d vulkan_used=%d maxdiff_vulkan=%d "
+           "maxdiff_cpu=%d\n",
+           g_wave10_cases, g_wave10_cpu_used, g_wave10_vulkan_used, g_wave10_maxdiff_vulkan,
+           g_wave10_maxdiff_cpu);
+}
+
 int main(void)
 {
     static const pattern_t patterns[] = {
@@ -889,6 +1145,11 @@ int main(void)
      * boundary, format sweep and invalid-filter error path. Runs before
      * the pool shutdown / leak check below. */
     run_wave7_cases();
+
+    /* Wave 10 expansion: bicubic bands, odd sizes and strips, GRAY_ALPHA8
+     * and BGRA32, blur radius 9 and 0, invalid filter 99. Also runs
+     * before the pool shutdown / leak check below. */
+    run_wave10_cases();
 
     /* Consistency: a Vulkan result with no available Vulkan device in
      * the enumeration would mean backend_used does not describe reality. */

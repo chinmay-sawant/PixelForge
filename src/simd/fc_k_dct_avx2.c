@@ -61,9 +61,10 @@ void fc_k_idct8x8_avx2(const float *src64, float *dst64)
         }
         _mm256_storeu_ps(&tmp[(size_t)v * 8u], acc);
     }
+    const __m256 quarter = _mm256_set1_ps(0.25f);
+
     for (y = 0; y < 8; ++y) {
         __m256 acc = _mm256_setzero_ps();
-        const __m256 quarter = _mm256_set1_ps(0.25f);
         for (v = 0; v < 8; ++v) {
             const __m256 b = _mm256_set1_ps(fc_k_idct_col[v][y]);
             acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(&tmp[(size_t)v * 8u]), b));

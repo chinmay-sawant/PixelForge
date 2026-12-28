@@ -33,7 +33,12 @@
  *      D3D11_DECODER_PROFILE_H264* macro, checked by grep). Check
  *      the NV12 output format, pick decoder config 0,
  *      CreateVideoDecoder
- *      with coded dimensions and DXGI_FORMAT_NV12 output.
+ *      with coded dimensions and DXGI_FORMAT_NV12 output. The decoder
+ *      texture array is sized clamp(max_num_ref_frames + 1, 2, 16),
+ *      raised to ConfigMinRenderTargetBuffCount when the driver asks
+ *      for more (D3D11_VIDEO_DECODER_DESC has no OutputArraySize
+ *      field in mingw or MS SDK headers, so the texture ArraySize is
+ *      where the count lives); CurrPic is array slice 0.
  *   4. Fill the DXVA decoder buffers. NOTE on names: mingw/MS SDK
  *      <d3d11.h> has no D3D11_VIDEO_DECODER_BUFFER_PICTURE_
  *      PARAMETERS_H264 / _QUANTIZATION_MATRIX_H264 /
@@ -71,7 +76,10 @@
  *      fc_d3d_fill_qmatrix.
  *   5. Readback: the decoder writes an NV12 texture-array slice.
  *      An ID3D11VideoProcessor (enumerator checked for NV12 input
- *      and B8G8R8A8 output) blits that slice to a
+ *      and B8G8R8A8 output; content desc uses coded input and
+ *      display-cropped output dims, with the SPS VUI fixed frame
+ *      rate when sane and 60/1 otherwise, equal in and out so the
+ *      rate is always nonzero) blits that slice to a
  *      DXGI_FORMAT_B8G8R8A8_UNORM render-target texture sized to
  *      the displayed (cropped) dimensions, honouring SPS cropping
  *      via VideoProcessorSetStreamSourceRect. The BGRA texture is
@@ -315,6 +323,9 @@ typedef struct {
     int colour_primaries;
     int transfer_characteristics;
     int matrix_coeffs;
+    uint32_t timing_num_units_in_tick; /* VUI timing, 0 when absent */
+    uint32_t timing_time_scale;
+    int timing_fixed_frame_rate;
 } fc_d3d_sps_t;
 
 typedef struct {
@@ -870,9 +881,16 @@ static int fc_d3d_parse_sps(const uint8_t *rbsp, size_t len, fc_d3d_sps_t *sps)
         }
         FC_D3D_CHECK(fc_d3d_br_u1(&br, &flag)); /* timing_info_present_flag */
         if (flag != 0u) {
-            FC_D3D_CHECK(fc_d3d_br_bits(&br, 32, &v)); /* num_units_in_tick */
-            FC_D3D_CHECK(fc_d3d_br_bits(&br, 32, &v)); /* time_scale */
-            FC_D3D_CHECK(fc_d3d_br_u1(&br, &v));       /* fixed_frame_rate_flag */
+            uint32_t num_units = 0u;
+            uint32_t time_scale = 0u;
+            uint32_t fixed = 0u;
+
+            FC_D3D_CHECK(fc_d3d_br_bits(&br, 32, &num_units));
+            FC_D3D_CHECK(fc_d3d_br_bits(&br, 32, &time_scale));
+            FC_D3D_CHECK(fc_d3d_br_u1(&br, &fixed));
+            sps->timing_num_units_in_tick = num_units;
+            sps->timing_time_scale = time_scale;
+            sps->timing_fixed_frame_rate = (int)fixed;
         }
     }
     return 1;
@@ -1184,10 +1202,12 @@ static int fc_d3d_parse_slice(const fc_d3d_nal_t *nal, const fc_d3d_parse_t *set
             }
         }
         if (pps->entropy_coding_mode != 0) {
-            /* CABAC: cabac_alignment_one_bit pads the header to a
-             * byte boundary before slice_data. DXVA requires
-             * BitOffsetToSliceData % 8 == 0 in this case (mirrors the
-             * byte-align step in fc_h264.c before CABAC init). */
+            /* CABAC: slice_data() repeats cabac_alignment_one_bit
+             * while not byte-aligned, so the header pads up to the
+             * next byte boundary (zero alignment bits when it already
+             * ends on one). DXVA requires BitOffsetToSliceData % 8 == 0
+             * in this case (mirrors the byte-align step in fc_h264.c
+             * and FFmpeg's align_get_bits before CABAC init). */
             br.bitpos = (br.bitpos + 7u) & ~(size_t)7u;
             if (br.bitpos > rbsp_len * 8u) {
                 break;
@@ -1941,12 +1961,29 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
             decoder == NULL) {
             goto done;
         }
-        min_render = (UINT)decoder_config.ConfigMinRenderTargetBuffCount;
-        needed = (UINT)(sps->max_num_ref_frames + 1);
-        array_size = min_render > needed ? min_render : needed;
-        if (array_size == 0u) {
-            array_size = 1u;
+        /* Output surface count. D3D11_VIDEO_DECODER_DESC has no
+         * OutputArraySize field (mingw d3d11.h lines 2136-2141 list
+         * only Guid, SampleWidth, SampleHeight and OutputFormat, and
+         * the MS SDK struct is the same), so the count lives in the
+         * decoder texture ArraySize below. Drivers commonly require
+         * at least max_num_ref_frames + 1 surfaces even for intra-only
+         * decode, so size the array clamp(max_num_ref_frames + 1, 2,
+         * 16), then raise it to the config minimum when the driver
+         * asks for more. CurrPic stays surface index 0 (array slice
+         * 0); the extra slices are never named as references. */
+        {
+            int capped_refs = sps->max_num_ref_frames + 1;
+
+            if (capped_refs < 2) {
+                capped_refs = 2;
+            }
+            if (capped_refs > 16) {
+                capped_refs = 16;
+            }
+            needed = (UINT)capped_refs;
         }
+        min_render = (UINT)decoder_config.ConfigMinRenderTargetBuffCount;
+        array_size = min_render > needed ? min_render : needed;
         {
             D3D11_TEXTURE2D_DESC texture_desc;
             D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC view_desc;
@@ -2038,15 +2075,33 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC content_desc;
         D3D11_TEXTURE2D_DESC texture_desc;
         UINT format_flags = 0u;
+        UINT rate_num = 60u;
+        UINT rate_den = 1u;
 
+        /* Frame rates must be nonzero or enumerator creation can
+         * fail. When the SPS VUI signals fixed timing, the frame
+         * rate is time_scale / (2 * num_units_in_tick); use it for
+         * both input and output (a single-frame blit needs no rate
+         * conversion) when it lands in a sane 1..240 fps range.
+         * Otherwise fall back to 60/1, never 0/0. */
+        if (sps->timing_fixed_frame_rate != 0 && sps->timing_num_units_in_tick != 0u &&
+            sps->timing_time_scale != 0u && sps->timing_num_units_in_tick <= 0x7fffffffu) {
+            uint64_t den = 2ull * (uint64_t)sps->timing_num_units_in_tick;
+            uint64_t num = (uint64_t)sps->timing_time_scale;
+
+            if (num >= den && num <= den * 240ull) {
+                rate_num = (UINT)num;
+                rate_den = (UINT)den;
+            }
+        }
         memset(&content_desc, 0, sizeof(content_desc));
         content_desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        content_desc.InputFrameRate.Numerator = 1u;
-        content_desc.InputFrameRate.Denominator = 1u;
+        content_desc.InputFrameRate.Numerator = rate_num;
+        content_desc.InputFrameRate.Denominator = rate_den;
         content_desc.InputWidth = coded_width;
         content_desc.InputHeight = coded_height;
-        content_desc.OutputFrameRate.Numerator = 1u;
-        content_desc.OutputFrameRate.Denominator = 1u;
+        content_desc.OutputFrameRate.Numerator = rate_num;
+        content_desc.OutputFrameRate.Denominator = rate_den;
         content_desc.OutputWidth = sps->display_width;
         content_desc.OutputHeight = sps->display_height;
         content_desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;

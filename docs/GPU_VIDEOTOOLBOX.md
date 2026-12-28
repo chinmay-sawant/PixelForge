@@ -683,3 +683,163 @@ All under `flock /tmp/framecore-wave4.lock` as required.
 6. Only after a real frame decodes on the runner, flip the
    capability flags in `fc_device.c`/`fc_platform_backends.c`
    (separate files, separate change).
+
+## Wave 10: final pass audit (syntax-proven, unverified on macOS)
+
+This wave re-checked the five items below against the Apple header
+layouts and ownership rules. It proves syntax only: this host has no
+Apple SDK or hardware, the Apple-branch check is the forced-define
+`clang -D__APPLE__ -fblocks -fsyntax-only` under the lock, and every
+runtime statement is a documented-semantics reading the macOS runner
+still has to confirm. The CMake per-file `-fblocks` property for this
+file under `if(APPLE)` was re-verified present in `CMakeLists.txt`
+(lines 253-258). Only `src/gpu/fc_videotoolbox.c` and this document
+changed.
+
+### Audit verdicts, by item
+
+1. Session creation attributes / hardware spec dictionary —
+   verified, documented, no logic change. The specification is built
+   with `CFDictionaryCreateMutable(NULL, 1, &kCFTypeDictionaryKeyCallBacks,
+   &kCFTypeDictionaryValueCallBacks)` (callback structs passed by
+   address, as they are the struct case, not the data-ref case) and
+   one entry is set with `CFDictionarySetValue`. Key/value type
+   consistency: the key
+   `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`
+   is a CFStringRef global and the value `kCFBooleanTrue` is a
+   CFBooleanRef global; both are dereferenced data symbols modelled
+   here as the `void *` type `fc_vtb_cf_type_ref_t`, and the real
+   `CFDictionarySetValue` takes `(const void *key, const void *value)`,
+   so the modelled types line up with the real ones. The type
+   callbacks retain the key and value on set; this file takes no
+   separate retain on them, and releasing the dictionary balances
+   those retains (both constants are immortal singletons regardless).
+   Release timing: `decoder_spec` is released exactly once,
+   immediately after `VTDecompressionSessionCreate` returns and
+   before the status check branches to teardown, so both paths are
+   covered — on success the session is assumed to have copied/
+   retained the specification it needs during the create call (the
+   CF create-rule assumption this file has always made, now stated
+   at both the helper and the call site), and on failure this
+   function still owns the dictionary and the same release frees it.
+   `decoder_spec` is not referenced again after that release. The
+   runner must confirm the copy/retain assumption empirically (a
+   use-after-release would show up as a crash or a wrong decoder
+   choice under ASan on the first hardware-spec decode).
+2. `CMTime` / `CMSampleTimingInfo` layout — one type fixed.
+   Real `CMTime` is `{CMTimeValue value (int64_t), CMTimeScale
+   timescale (uint32_t), CMTimeFlags flags (uint32_t), CMTimeEpoch
+   epoch (int64_t)}`: field order value, timescale, flags, epoch,
+   with epoch last (not swapped with flags). The local struct had
+   the right order but declared `timescale` as `int32_t`; the size
+   and offsets were already identical, only the signedness was
+   wrong, and it is now `uint32_t` to match `CMTimeScale` exactly
+   (the two assignments changed to `1u` to match). `CMSampleTimingInfo`
+   order presentation, decode, duration was already correct and is
+   unchanged. Timing values audited at the call site: the exact-size
+   `memset` zeroes every field including both epochs and the whole
+   duration `CMTime` (flags 0 there, i.e. invalid duration, as
+   intended); presentation and decode then get value 0, timescale 1,
+   flags 1 (`kCMTimeFlags_Valid`). Compile-time asserts now pin the
+   layout on LP64 targets (all current Apple platforms):
+   `sizeof(CMTime) == 24`, offsets timescale 8 / flags 12 / epoch 16,
+   `sizeof(CMSampleTimingInfo) == 72`. A non-LP64 target would skip
+   the asserts rather than fail on `int64_t` alignment differences.
+3. Format description creation — verified, documented, no logic
+   change. `CMFormatDescriptionCreateFromH264ParameterSets` copies
+   the SPS/PPS bytes into the format description it creates, so the
+   `sps`/`pps` views (pointing into caller-owned `data` /
+   `codec_private`) and the stack `param_ptrs`/`param_sizes` arrays
+   only need to live for that call; the views outlive the call
+   anyway because the caller buffers do. Failure modes, both
+   branches: a nonzero status or a NULL `format_desc` goes to
+   teardown with the result still `FC_ERR_UNSUPPORTED` (CPU
+   fallback, which surfaces genuinely invalid parameter sets itself)
+   and `format_desc` stays NULL so nothing is released; a
+   successful create owns its copy of the parameter sets from that
+   point on. This is now commented at the call site.
+4. Pixel-buffer format acceptance / fourcc packing — verified
+   correct, pinned with asserts, no constant changed. OSType-style
+   fourccs are packed big-endian (first character most significant):
+   `'420v'` is `('4'<<24)|('2'<<16)|('0'<<8)|'v'` = `0x34323076`,
+   not the little-endian byte reversal `0x76323034`. Checked values:
+   `'h264'` = `0x68323634`, `'y420'` = (`'y'<<24)|('4'<<16)|('2'<<8)|'0'`
+   = `0x79343230`, `'420v'` = `0x34323076`, `'420f'` = `0x34323066`,
+   `'f420'` = `0x66343230`. Every define already matched that
+   packing (the suspected little-endian bug was not present), and
+   `_Static_assert`s in the form `CONST == (('a'<<24)|...)` now pin
+   all five so a future edit cannot silently reverse one. Acceptance
+   is unchanged: only `'y420'` (planar) and `'420v'` (bi-planar)
+   have conversion branches; `'420f'`/`'f420'` full-range, 10-bit,
+   and every other format stay `FC_ERR_UNSUPPORTED` for CPU fallback.
+5. clang-tidy (forced Apple) — re-measured, no new suppressions
+   needed. Baseline before this wave's edits and the result after
+   are identical: 0 unsuppressed warnings in this file, 26
+   `clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+   reports suppressed via the 7 wave-9 `NOLINTNEXTLINE` lines (1 in
+   the `FC_VTB_RESOLVE` macro covering its 20 expansions, 6 at direct
+   exact-size calls), and 474 suppressed warnings in non-user
+   headers. The new `_Static_assert`s and the `uint32_t` timescale
+   change add no findings, so no further exact-size-copy suppressions
+   were added.
+
+### Compile checks done on this Linux host
+
+All under `flock /tmp/framecore-wave4.lock`, compile-only, no tests
+run and no benchmarks:
+
+- `gcc` and `clang -O2 -std=c17` with
+  `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wconversion
+  -Wsign-conversion -Werror`, plain and with `-DFC_GPU_ENABLED`.
+  All clean; the Linux stub is untouched by this wave's logic
+  changes (the fixed typedef and asserts are inside the Apple
+  branch, which the stub compile does not parse).
+- Forced Apple branch, syntax only: `clang -std=c17
+  -D__APPLE__ -DFC_GPU_ENABLED -fblocks -fsyntax-only` with the
+  same warning set. Clean (mandatory check for this wave). This is
+  also the check that proves the new fourcc and `CMTime` layout
+  `_Static_assert`s hold.
+- `clang-tidy` (repo `.clang-tidy`, 18.1.8) with the forced-Apple
+  defines, before and after the edits: 0 unsuppressed warnings in
+  this file both times; 26 NOLINT-suppressed insecureAPI reports
+  and 474 non-user-header warnings suppressed.
+
+### Remaining macOS-runner verification checklist
+
+1. Build with `FC_ENABLE_GPU=ON` under Xcode; confirm the `-fblocks`
+   per-file property links (block runtime) and the first block
+   invocation works. Record OS/Xcode versions. This also
+   type-checks the `uint32_t` timescale and the asserts against the
+   real SDK headers instead of the local model.
+2. Probe the data symbols with a small standalone program:
+   `kCFBooleanTrue`, `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`,
+   `kCFTypeDictionaryKeyCallBacks`, `kCFTypeDictionaryValueCallBacks`
+   all resolve; the one-entry hardware specification dictionary is
+   accepted. (The code falls back to NULL silently, so observation
+   needs the probe.)
+3. Confirm the wave-10 item-1 assumption empirically: after
+   `VTDecompressionSessionCreate` returns and the caller releases
+   the specification dictionary, the session still decodes
+   correctly (ideally under ASan, repeated calls). If the session
+   were borrowing the dictionary instead of copying/retaining it,
+   this is where it would crash.
+4. Decode a real intra H.264 frame (avcC) and compare against
+   `fc_h264_decode_frame` with tolerance. Observe which pixel
+   format the session returns with NULL attributes; confirm
+   `'420v'` Cb-first order and, if it ever appears, `'y420'`;
+   confirm full-range `'420f'`/`'f420'` falls back to CPU rather
+   than decoding with the wrong (BT.601 limited) range. Include an
+   emulation-prevention frame (`00 00 03` in slices, settles the
+   sample-form choice) and an odd-sized/cropped frame (pixel-buffer
+   dimensions versus the format description's clean aperture is
+   still unchecked here).
+5. Stress the callback path: repeated single-frame calls under
+   ASan; garbage input must return an error, never crash; confirm
+   the atomic release/acquire handler synchronisation plus the
+   always-wait drain hold up under repetition, including
+   `CMFormatDescriptionCreateFromH264ParameterSets` failure on
+   garbage SPS/PPS (must fall back, never dereference a NULL
+   format description).
+6. Only after a real frame decodes on the runner, flip the
+   capability flags in `fc_device.c`/`fc_platform_backends.c`
+   (separate files, separate change).

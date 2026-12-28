@@ -253,7 +253,7 @@ static int fc_mc_resolve(void *handle, const char *name, void *out)
         return 0;
     }
     /* memcpy avoids a pedantic object to function pointer cast. */
-    (void)memcpy(out, &symbol, sizeof(symbol));
+    (void)memcpy(out, (void *)&symbol, sizeof(symbol));
     return 1;
 }
 
@@ -267,35 +267,38 @@ static int fc_mc_load(fc_mc_api_t *api)
     memset(api, 0, sizeof(*api));
     api->handle = handle;
     if (!fc_mc_resolve(handle, "AMediaCodec_createDecoderByType",
-                       &api->create_decoder) ||
-        !fc_mc_resolve(handle, "AMediaCodec_configure", &api->configure) ||
-        !fc_mc_resolve(handle, "AMediaCodec_start", &api->start) ||
-        !fc_mc_resolve(handle, "AMediaCodec_stop", &api->stop) ||
-        !fc_mc_resolve(handle, "AMediaCodec_delete", &api->delete_codec) ||
+                       (void *)&api->create_decoder) ||
+        !fc_mc_resolve(handle, "AMediaCodec_configure",
+                       (void *)&api->configure) ||
+        !fc_mc_resolve(handle, "AMediaCodec_start", (void *)&api->start) ||
+        !fc_mc_resolve(handle, "AMediaCodec_stop", (void *)&api->stop) ||
+        !fc_mc_resolve(handle, "AMediaCodec_delete",
+                       (void *)&api->delete_codec) ||
         !fc_mc_resolve(handle, "AMediaCodec_dequeueInputBuffer",
-                       &api->dequeue_input) ||
+                       (void *)&api->dequeue_input) ||
         !fc_mc_resolve(handle, "AMediaCodec_getInputBuffer",
-                       &api->get_input_buffer) ||
+                       (void *)&api->get_input_buffer) ||
         !fc_mc_resolve(handle, "AMediaCodec_queueInputBuffer",
-                       &api->queue_input) ||
+                       (void *)&api->queue_input) ||
         !fc_mc_resolve(handle, "AMediaCodec_dequeueOutputBuffer",
-                       &api->dequeue_output) ||
+                       (void *)&api->dequeue_output) ||
         !fc_mc_resolve(handle, "AMediaCodec_getOutputBuffer",
-                       &api->get_output_buffer) ||
+                       (void *)&api->get_output_buffer) ||
         !fc_mc_resolve(handle, "AMediaCodec_releaseOutputBuffer",
-                       &api->release_output) ||
+                       (void *)&api->release_output) ||
         !fc_mc_resolve(handle, "AMediaCodec_getOutputFormat",
-                       &api->get_output_format) ||
-        !fc_mc_resolve(handle, "AMediaFormat_new", &api->format_new) ||
-        !fc_mc_resolve(handle, "AMediaFormat_delete", &api->format_delete) ||
+                       (void *)&api->get_output_format) ||
+        !fc_mc_resolve(handle, "AMediaFormat_new", (void *)&api->format_new) ||
+        !fc_mc_resolve(handle, "AMediaFormat_delete",
+                       (void *)&api->format_delete) ||
         !fc_mc_resolve(handle, "AMediaFormat_setString",
-                       &api->format_set_string) ||
+                       (void *)&api->format_set_string) ||
         !fc_mc_resolve(handle, "AMediaFormat_setInt32",
-                       &api->format_set_int32) ||
+                       (void *)&api->format_set_int32) ||
         !fc_mc_resolve(handle, "AMediaFormat_setBuffer",
-                       &api->format_set_buffer) ||
+                       (void *)&api->format_set_buffer) ||
         !fc_mc_resolve(handle, "AMediaFormat_getInt32",
-                       &api->format_get_int32)) {
+                       (void *)&api->format_get_int32)) {
         (void)dlclose(handle);
         memset(api, 0, sizeof(*api));
         return 0;
@@ -1737,12 +1740,14 @@ static fc_status_t fc_mc_build_csd(const uint8_t *nal, size_t len,
    layout) -- in some vendor/OEM notes. Both shapes cannot be the
    one documented contract; the Android MediaCodec reference table
    is the primary source and this code follows it (all-in-one).
-   No device run here settles vendor variance. If a device rejects
-   HEVC configure while H.264 works, retrying the split layout on a
-   freshly created codec is the first device-side experiment; it
-   is not implemented here because a failed configure leaves the
-   codec state unreliable and would need a recreate-and-retry path
-   validated on hardware first. */
+   No device run here settles vendor variance. Wave 10 implements
+   the bounded fallback for that variance: if configure() rejects
+   this all-in-one layout, the decode entry point deletes the
+   codec, creates a fresh one, and retries once with the split
+   layout (csd-0 = VPS+SPS, csd-1 = PPS, built by
+   fc_mc_build_csd_hevc_vps_sps plus fc_mc_build_csd). A failed
+   configure leaves codec state unreliable, so the retry never
+   reuses the first codec or its format. */
 static fc_status_t fc_mc_build_csd_hevc(const fc_mc_params_t *params,
                                         uint8_t **out, size_t *out_len)
 {
@@ -1773,6 +1778,41 @@ static fc_status_t fc_mc_build_csd_hevc(const fc_mc_params_t *params,
     fc_mc_append_annexb(buffer, &offset, params->pps, params->pps_len,
                         params->pps_has_header, fc_mc_hdr_pps_hevc,
                         sizeof(fc_mc_hdr_pps_hevc));
+    *out = buffer;
+    *out_len = offset;
+    return FC_OK;
+}
+
+/* Split HEVC retry layout (wave 10): csd-0 carries VPS then SPS, each
+   in Annex B form. The matching csd-1 (the PPS alone, also Annex B)
+   is built by the caller through fc_mc_build_csd, exactly as H.264
+   builds its csd-1. Used only when configure() rejects the
+   all-in-one csd-0 above. */
+static fc_status_t fc_mc_build_csd_hevc_vps_sps(const fc_mc_params_t *params,
+                                                uint8_t **out,
+                                                size_t *out_len)
+{
+    size_t total = 4u + params->vps_len +
+                   (size_t)(params->vps_has_header ? 0
+                                                    : sizeof(fc_mc_hdr_vps_hevc)) +
+                   4u + params->sps_len +
+                   (size_t)(params->sps_has_header ? 0
+                                                    : sizeof(fc_mc_hdr_sps_hevc));
+    uint8_t *buffer = NULL;
+    size_t offset = 0u;
+
+    *out = NULL;
+    *out_len = 0u;
+    buffer = (uint8_t *)fc_mem_alloc(NULL, total);
+    if (buffer == NULL) {
+        return FC_ERR_OOM;
+    }
+    fc_mc_append_annexb(buffer, &offset, params->vps, params->vps_len,
+                        params->vps_has_header, fc_mc_hdr_vps_hevc,
+                        sizeof(fc_mc_hdr_vps_hevc));
+    fc_mc_append_annexb(buffer, &offset, params->sps, params->sps_len,
+                        params->sps_has_header, fc_mc_hdr_sps_hevc,
+                        sizeof(fc_mc_hdr_sps_hevc));
     *out = buffer;
     *out_len = offset;
     return FC_OK;
@@ -2124,7 +2164,13 @@ static void fc_mc_pick_output_dims(int has_stride, int32_t stride_value,
    site, as a size-0 buffer flagged
    AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM (= 4), and dequeue attempts
    then continue to the bound; still nothing by exhaustion returns
-   FC_ERR_UNSUPPORTED and the caller keeps its CPU path. */
+   FC_ERR_UNSUPPORTED and the caller keeps its CPU path.
+   Wave 10 re-verified the flag values against the
+   AMediaCodecBufferInfo constants in NdkMediaCodec.h:
+   AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG = 1,
+   AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM = 4, and
+   AMEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME = 8. Only END_OF_STREAM is
+   used here; the other two are recorded so the 4 is not a guess. */
 #define FC_MC_DEQUEUE_TIMEOUT_US 10000
 #define FC_MC_INPUT_TRIES 10
 #define FC_MC_OUTPUT_TRIES 100
@@ -2195,6 +2241,10 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
     uint8_t *csd1 = NULL;
     size_t csd0_len = 0u;
     size_t csd1_len = 0u;
+    uint8_t *split_csd0 = NULL;
+    uint8_t *split_csd1 = NULL;
+    size_t split_csd0_len = 0u;
+    size_t split_csd1_len = 0u;
     const char *mime = NULL;
     fc_mc_colour_t colour;
     fc_mc_image_t *aimage = NULL;
@@ -2319,6 +2369,12 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
                 FC_MC_AHBU_CPU_READ_OFTEN, FC_MC_READER_MAX_IMAGES,
                 &image_reader);
         }
+        if (reader_status != 0 && image_reader != NULL) {
+            /* A failed first creator must not leave a partial reader
+               behind for the fallback call below to overwrite. */
+            api.reader_delete(image_reader);
+            image_reader = NULL;
+        }
         if (reader_status != 0 && api.reader_new != NULL) {
             reader_status = api.reader_new((int32_t)width, (int32_t)height,
                                            FC_MC_FORMAT_YUV_420_888,
@@ -2347,8 +2403,61 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
     }
     if (api.configure(codec, format, use_surface ? surface : NULL, NULL,
                       0u) != 0) {
-        status = FC_ERR_UNSUPPORTED;
-        goto done;
+        if (!params.is_hevc) {
+            status = FC_ERR_UNSUPPORTED;
+            goto done;
+        }
+        /* HEVC csd fallback (wave 10), bounded to one retry: the
+           all-in-one csd-0 above is the documented layout, but some
+           vendor decoders only accept the split layout (csd-0 =
+           VPS+SPS, csd-1 = PPS). A failed configure leaves the codec
+           in an untrusted state, so this deletes the codec and its
+           format and retries on a freshly created pair. The
+           AImageReader and its window stay alive across the retry:
+           the failed codec never started and produced no frame, the
+           fresh codec is configured with the same borrowed window,
+           and the done cleanup still deletes the codec before the
+           reader that owns the window. */
+        status = fc_mc_build_csd_hevc_vps_sps(&params, &split_csd0,
+                                              &split_csd0_len);
+        if (status == FC_OK) {
+            status = fc_mc_build_csd(params.pps, params.pps_len,
+                                     params.pps_has_header,
+                                     fc_mc_hdr_pps_hevc,
+                                     sizeof(fc_mc_hdr_pps_hevc), &split_csd1,
+                                     &split_csd1_len);
+        }
+        if (status != FC_OK) {
+            goto done;
+        }
+        if (codec != NULL && api.delete_codec != NULL) {
+            api.delete_codec(codec);
+        }
+        codec = NULL;
+        if (format != NULL && api.format_delete != NULL) {
+            api.format_delete(format);
+        }
+        format = NULL;
+        codec = api.create_decoder(mime);
+        if (codec == NULL) {
+            status = FC_ERR_UNSUPPORTED;
+            goto done;
+        }
+        format = api.format_new();
+        if (format == NULL) {
+            status = FC_ERR_UNSUPPORTED;
+            goto done;
+        }
+        api.format_set_string(format, "mime", mime);
+        api.format_set_int32(format, "width", (int32_t)width);
+        api.format_set_int32(format, "height", (int32_t)height);
+        api.format_set_buffer(format, "csd-0", split_csd0, split_csd0_len);
+        api.format_set_buffer(format, "csd-1", split_csd1, split_csd1_len);
+        if (api.configure(codec, format, use_surface ? surface : NULL, NULL,
+                          0u) != 0) {
+            status = FC_ERR_UNSUPPORTED;
+            goto done;
+        }
     }
     if (api.start(codec) != 0) {
         status = FC_ERR_UNSUPPORTED;
@@ -2512,6 +2621,10 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
            fails the whitelist in fc_mc_copy_yuv: it is NOT fallen
            back to planar. */
         color_format = -1;
+        /* Wave 10 audit: nothing was fetched or cached during the
+           dequeue loop, so this post-output fetch is the required
+           re-query after any FORMAT_CHANGED (-2) result and the
+           dimensions below cannot be pre-change ones. */
         output_format = api.get_output_format(codec);
         if (output_format != NULL) {
             has_stride = api.format_get_int32(output_format, "stride",
@@ -2584,6 +2697,8 @@ done:
     }
     fc_mem_free(NULL, csd0);
     fc_mem_free(NULL, csd1);
+    fc_mem_free(NULL, split_csd0);
+    fc_mem_free(NULL, split_csd1);
     fc_mem_free(NULL, owned_input);
     if (api.reader_handle != NULL) {
         (void)dlclose(api.reader_handle);

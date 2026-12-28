@@ -13,14 +13,17 @@
  * are only issued where the whole chunk (plus/minus the tap offsets
  * used) lies inside the plane.
  *
- * Box H: for radius <= 16 the middle region uses direct unrolled tap
- * accumulates in epi16 lanes (max sum 33*255 fits); the edges (and the
- * middle tail) use the scalar prefix-sum formula. radius > 16 or a
- * NULL scratch delegates the whole row to the scalar backend.
+ * Box H: for radius <= 16 the middle region uses vector epi32 prefix
+ * differences (two prefix loads and one subtract per chunk); the edges
+ * (and the middle tail) use the scalar prefix-sum formula. radius > 16
+ * or a NULL scratch delegates the whole row to the scalar backend.
  * Box V: sliding column sums are accumulated whole rows at a time in
  * epi32 lanes; the per-lane division by count is scalar (no vector
- * integer divide in SSE2). Initial column sums are built scalar.
- * Gaussian: mul+add over taps (no FMA in SSE2); edges/tails scalar.
+ * integer divide in SSE2). Initial sums add rows in epi32 lanes for
+ * full chunks and stay scalar for the multiply rows (no PMULLD in
+ * SSE2) and the tail.
+ * Gaussian: mul+add over taps (no FMA in SSE2), two chunks per weight
+ * broadcast; edges/tails scalar.
  * Sobel: int16 gx/gy lanes, then the scalar sqrt/clamp per pixel. */
 
 static size_t clamp_index(int64_t v, size_t dim)
@@ -37,20 +40,39 @@ static size_t clamp_index(int64_t v, size_t dim)
     return (size_t)v;
 }
 
+static __m128i widen_u8x4_to_epi32(const uint8_t *p)
+{
+    uint32_t word = 0u;
+    __m128i zero = _mm_setzero_si128();
+    __m128i b;
+    __m128i wide16;
+    /* Exactly the 4-byte word being widened. */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memcpy(&word, p, sizeof(word));
+    b = _mm_cvtsi32_si128((int)word);
+    wide16 = _mm_unpacklo_epi8(b, zero);
+    return _mm_unpacklo_epi16(wide16, zero);
+}
+
 static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
                                 uint32_t radius, uint32_t *scratch)
 {
+    /* Every element is assigned below before any read, so the old zero
+     * pass was dead. The repeated row adds run in epi32 lanes for full
+     * chunks; each lane adds rows in ascending t order, as scalar. The
+     * multiply rows (top_mult, extra, and the height == 1 count row)
+     * stay scalar because SSE2 has no epi32 multiply. */
     size_t x = 0u;
     size_t t = 0u;
+    size_t vec_cols = 0u;
 
-    for (x = 0u; x < width; x++) {
-        scratch[x] = 0u;
-    }
     if (width == 0u || height == 0u) {
         return;
     }
+    vec_cols = (width / 4u) * 4u;
     if (height == 1u) {
         uint64_t count = 2u * (uint64_t)radius + 1u;
+
         for (x = 0u; x < width; x++) {
             scratch[x] = (uint32_t)(count * (uint64_t)src[x]);
         }
@@ -66,13 +88,20 @@ static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
         }
         for (t = 1u; t <= last_included; t++) {
             const uint8_t *row = src + t * width;
-            for (x = 0u; x < width; x++) {
+
+            for (x = 0u; x < vec_cols; x += 4u) {
+                __m128i sums = _mm_loadu_si128((const __m128i *)(scratch + x));
+                sums = _mm_add_epi32(sums, widen_u8x4_to_epi32(row + x));
+                _mm_storeu_si128((__m128i *)(scratch + x), sums);
+            }
+            for (; x < width; x++) {
                 scratch[x] += (uint32_t)row[x];
             }
         }
         if ((uint64_t)radius >= (uint64_t)(height - 1u)) {
             uint64_t extra = (uint64_t)radius - (uint64_t)(height - 1u);
             const uint8_t *row = src + (height - 1u) * width;
+
             if (extra != 0u) {
                 for (x = 0u; x < width; x++) {
                     scratch[x] += (uint32_t)(extra * (uint64_t)row[x]);
@@ -129,47 +158,36 @@ void fc_k_box_h_plane_sse2(const uint8_t *src, uint8_t *dst, size_t width,
         size_t mid_begin = rad;
         size_t mid_end = width > 2u * rad ? width - rad : mid_begin;
         uint64_t count = 2u * (uint64_t)radius + 1u;
-        __m128i zero = _mm_setzero_si128();
 
         for (x = 0u; x < mid_begin && x < width; x++) {
             dst[x] = box_h_prefix_pixel(src, width, radius, scratch, x);
         }
         x = mid_begin;
-        while (x < mid_end && mid_end - x >= 8u) {
-            __m128i acc = zero;
-            int64_t tap = 0;
+        /* Prefix difference per lane: P[x+i+rad+1] - P[x+i-rad] is the
+           exact window sum (epi32 subtraction wraps modulo 2^32 exactly
+           as the uint32_t scalar prefix difference; the sum itself is
+           at most 33*255 under the radius <= 16 gate above). Loads stay
+           within scratch[0..width]: the chunk lies in the middle, so
+           x+3 < width-rad bounds both prefix indices. The half add and
+           the scalar division are the old expressions. */
+        while (x < mid_end && mid_end - x >= 4u) {
+            __m128i hi_pref = _mm_loadu_si128((const __m128i *)(scratch + x + rad + 1u));
+            __m128i lo_pref = _mm_loadu_si128((const __m128i *)(scratch + x - rad));
+            __m128i sums = _mm_sub_epi32(hi_pref, lo_pref);
+            uint32_t vals[4];
             size_t i = 0u;
-            uint16_t tmp[8];
-            for (tap = -(int64_t)radius; tap <= (int64_t)radius; tap++) {
-                size_t off = (size_t)((int64_t)x + tap);
-                __m128i b = _mm_loadl_epi64((const __m128i *)(src + off));
-                acc = _mm_add_epi16(acc, _mm_unpacklo_epi8(b, zero));
+
+            sums = _mm_add_epi32(sums, _mm_set1_epi32((int)(count / 2u)));
+            _mm_storeu_si128((__m128i *)vals, sums);
+            for (i = 0u; i < 4u; i++) {
+                dst[x + i] = (uint8_t)((uint64_t)vals[i] / count);
             }
-            acc = _mm_add_epi16(acc, _mm_set1_epi16((short)(count / 2u)));
-            _mm_storeu_si128((__m128i *)tmp, acc);
-            for (i = 0u; i < 8u; i++) {
-                dst[x + i] = (uint8_t)((uint64_t)tmp[i] / count);
-            }
-            x += 8u;
+            x += 4u;
         }
         for (; x < width; x++) {
             dst[x] = box_h_prefix_pixel(src, width, radius, scratch, x);
         }
     }
-}
-
-static __m128i widen_u8x4_to_epi32(const uint8_t *p)
-{
-    uint32_t word = 0u;
-    __m128i zero = _mm_setzero_si128();
-    __m128i b;
-    __m128i wide16;
-    /* Exactly the 4-byte word being widened. */
-    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
-    memcpy(&word, p, sizeof(word));
-    b = _mm_cvtsi32_si128((int)word);
-    wide16 = _mm_unpacklo_epi8(b, zero);
-    return _mm_unpacklo_epi16(wide16, zero);
 }
 
 void fc_k_box_v_plane_sse2(const uint8_t *src, uint8_t *dst, size_t width, size_t height,
@@ -279,6 +297,24 @@ void fc_k_gauss_h_plane_sse2(const float *src, float *dst, size_t width,
             dst[x] = gauss_h_pixel(src, width, weights, kernel_len, x);
         }
         x = mid_begin;
+        /* Two chunks share each weight broadcast. Each accumulator
+           still adds taps in ascending k order, mul+add unchanged. */
+        while (x < mid_end && mid_end - x >= 8u) {
+            __m128 acc0 = _mm_setzero_ps();
+            __m128 acc1 = _mm_setzero_ps();
+            size_t k = 0u;
+
+            for (k = 0u; k < kernel_len; k++) {
+                __m128 w = _mm_set1_ps(weights[k]);
+                acc0 = _mm_add_ps(
+                    acc0, _mm_mul_ps(w, _mm_loadu_ps(src + (x - left_off) + k)));
+                acc1 = _mm_add_ps(
+                    acc1, _mm_mul_ps(w, _mm_loadu_ps(src + (x + 4u - left_off) + k)));
+            }
+            _mm_storeu_ps(dst + x, acc0);
+            _mm_storeu_ps(dst + x + 4u, acc1);
+            x += 8u;
+        }
         while (x < mid_end && mid_end - x >= 4u) {
             __m128 acc = _mm_setzero_ps();
             size_t k = 0u;
@@ -320,6 +356,22 @@ void fc_k_gauss_v_plane_sse2(const float *src, float *dst, size_t width, size_t 
                 continue;
             }
             x = 0u;
+            while (width - x >= 8u) {
+                __m128 acc0 = _mm_setzero_ps();
+                __m128 acc1 = _mm_setzero_ps();
+                size_t k = 0u;
+
+                for (k = 0u; k < kernel_len; k++) {
+                    size_t ys = y + k - top_off;
+                    const float *p = src + ys * width + x;
+                    __m128 w = _mm_set1_ps(weights[k]);
+                    acc0 = _mm_add_ps(acc0, _mm_mul_ps(w, _mm_loadu_ps(p)));
+                    acc1 = _mm_add_ps(acc1, _mm_mul_ps(w, _mm_loadu_ps(p + 4u)));
+                }
+                _mm_storeu_ps(drow + x, acc0);
+                _mm_storeu_ps(drow + x + 4u, acc1);
+                x += 8u;
+            }
             while (width - x >= 4u) {
                 __m128 acc = _mm_setzero_ps();
                 size_t k = 0u;

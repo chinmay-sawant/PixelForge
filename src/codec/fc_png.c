@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "framecore/fc_buffer.h"
@@ -34,13 +35,11 @@ static int fc_png_paeth(int a, int b, int c)
     int pa = p > a ? p - a : a - p;
     int pb = p > b ? p - b : b - p;
     int pc = p > c ? p - c : c - p;
-    if (pa <= pb && pa <= pc) {
-        return a;
-    }
-    if (pb <= pc) {
-        return b;
-    }
-    return c;
+    /* Conditional expressions instead of early returns: the tests and
+     * their order are unchanged (pa wins ties, then pb), so the chosen
+     * predictor is the same for every input, and the compiler can emit
+     * conditional moves instead of branches. */
+    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
 }
 
 static uint8_t fc_png_extract_subbyte(const uint8_t *row, uint32_t x, int bitdepth)
@@ -75,6 +74,12 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
     size_t palette_entries = 0;
     size_t pos = 8;
     int first_chunk = 1;
+    /* Single-IDAT fast path: keep a pointer into the caller's buffer
+     * instead of copying; materialize the concatenated buffer only
+     * when a second IDAT chunk shows up. */
+    const uint8_t *idat_single = NULL;
+    size_t idat_single_len = 0;
+    int idat_chunks = 0;
 
     fc_buffer_init(&idat);
     fc_buffer_init(&raw);
@@ -241,10 +246,27 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 status = FC_ERR_INVALID_FORMAT;
                 goto fail;
             }
-            status = fc_buffer_append(&idat, chunk_data, chunk_len);
-            if (status != FC_OK) {
-                goto fail;
+            if (idat_chunks == 0) {
+                idat_single = chunk_data;
+                idat_single_len = chunk_len;
+            } else if (idat_chunks == 1) {
+                /* Second IDAT: fall back to the concatenated copy so the
+                 * inflater still sees one contiguous stream. */
+                status = fc_buffer_append(&idat, idat_single, idat_single_len);
+                if (status != FC_OK) {
+                    goto fail;
+                }
+                status = fc_buffer_append(&idat, chunk_data, chunk_len);
+                if (status != FC_OK) {
+                    goto fail;
+                }
+            } else {
+                status = fc_buffer_append(&idat, chunk_data, chunk_len);
+                if (status != FC_OK) {
+                    goto fail;
+                }
             }
+            idat_chunks++;
             seen_idat = 1;
         } else if (memcmp(type_ptr, "IEND", 4) == 0) {
             if (chunk_len != 0) {
@@ -272,7 +294,7 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
         status = FC_ERR_INVALID_FORMAT;
         goto fail;
     }
-    if (!seen_idat || idat.len == 0) {
+    if (!seen_idat || (idat_chunks == 1 ? idat_single_len : idat.len) == 0) {
         status = FC_ERR_INVALID_FORMAT;
         goto fail;
     }
@@ -310,7 +332,13 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
             goto fail;
         }
 
-        status = fc_zlib_decompress_bounded(idat.data, idat.len, expected_raw, &raw);
+        if (idat_chunks == 1) {
+            /* One IDAT: inflate straight from the caller's buffer. The
+             * bytes are the same ones the copy path would have made. */
+            status = fc_zlib_decompress_bounded(idat_single, idat_single_len, expected_raw, &raw);
+        } else {
+            status = fc_zlib_decompress_bounded(idat.data, idat.len, expected_raw, &raw);
+        }
         if (status == FC_ERR_OVERFLOW) {
             /* Output beyond expected_raw is excess data: report it as
              * invalid format, matching the exact-size check below
@@ -368,7 +396,6 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
             uint8_t *row = raw.data + (size_t)y * row_total + 1;
             const uint8_t *prev = NULL;
             uint8_t filter_type = row[-1];
-            size_t i;
             if (y > 0) {
                 prev = raw.data + ((size_t)y - 1u) * row_total + 1;
             }
@@ -376,29 +403,76 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 status = FC_ERR_INVALID_FORMAT;
                 goto fail;
             }
-            for (i = 0; i < row_bytes; i++) {
-                int a = (i >= bpp_filter) ? row[i - bpp_filter] : 0;
-                int b = (prev != NULL) ? prev[i] : 0;
-                int c = (prev != NULL && i >= bpp_filter) ? prev[i - bpp_filter] : 0;
-                int predictor = 0;
-                switch (filter_type) {
-                case 0:
-                    predictor = 0;
-                    break;
-                case 1:
-                    predictor = a;
-                    break;
-                case 2:
-                    predictor = b;
-                    break;
-                case 3:
-                    predictor = (a + b) / 2;
-                    break;
-                default:
-                    predictor = fc_png_paeth(a, b, c);
-                    break;
+            /* One loop per filter type, chosen once per row, instead of
+             * a per-byte switch. Each loop adds the same predictor the
+             * old unified loop computed: for i < bpp_filter the left and
+             * upper-left predictors are 0 (the head segments below),
+             * past that a is the reconstructed byte bpp_filter back and
+             * b and c come from the row above. */
+            switch (filter_type) {
+            case 0: /* None: predictor 0, row already holds the bytes. */
+                break;
+            case 1: { /* Sub */
+                /* Positions with the same index mod bpp_filter form a
+                 * chain whose predictor is the previous reconstructed
+                 * byte in that chain; chains never interact, so running
+                 * each chain front to back (restrict row_r) gives the
+                 * same bytes as one ascending pass. The first bpp_filter
+                 * bytes have predictor 0 and stay unchanged. */
+                uint8_t *restrict row_r = row;
+                size_t r;
+                for (r = 0; r < bpp_filter; r++) {
+                    size_t i;
+                    for (i = r + bpp_filter; i < row_bytes; i += bpp_filter) {
+                        row_r[i] = (uint8_t)(row_r[i] + row_r[i - bpp_filter]);
+                    }
                 }
-                row[i] = (uint8_t)(((int)row[i] + predictor) & 0xFF);
+                break;
+            }
+            case 2: { /* Up */
+                if (prev != NULL) {
+                    uint8_t *restrict row_r = row;
+                    const uint8_t *restrict prev_r = prev;
+                    size_t i;
+                    for (i = 0; i < row_bytes; i++) {
+                        row_r[i] = (uint8_t)(row_r[i] + prev_r[i]);
+                    }
+                }
+                break;
+            }
+            case 3: { /* Average */
+                uint8_t *restrict row_r = row;
+                size_t head = row_bytes < bpp_filter ? row_bytes : bpp_filter;
+                size_t i;
+                for (i = 0; i < head; i++) {
+                    int b = (prev != NULL) ? (int)prev[i] : 0;
+                    row_r[i] = (uint8_t)(((int)row_r[i] + b / 2) & 0xFF);
+                }
+                for (i = head; i < row_bytes; i++) {
+                    int a = (int)row_r[i - bpp_filter];
+                    int b = (prev != NULL) ? (int)prev[i] : 0;
+                    row_r[i] = (uint8_t)(((int)row_r[i] + (a + b) / 2) & 0xFF);
+                }
+                break;
+            }
+            default: { /* Paeth */
+                uint8_t *restrict row_r = row;
+                size_t head = row_bytes < bpp_filter ? row_bytes : bpp_filter;
+                size_t i;
+                for (i = 0; i < head; i++) {
+                    int b = (prev != NULL) ? (int)prev[i] : 0;
+                    int predictor = fc_png_paeth(0, b, 0);
+                    row_r[i] = (uint8_t)(((int)row_r[i] + predictor) & 0xFF);
+                }
+                for (i = head; i < row_bytes; i++) {
+                    int a = (int)row_r[i - bpp_filter];
+                    int b = (prev != NULL) ? (int)prev[i] : 0;
+                    int c = (prev != NULL) ? (int)prev[i - bpp_filter] : 0;
+                    int predictor = fc_png_paeth(a, b, c);
+                    row_r[i] = (uint8_t)(((int)row_r[i] + predictor) & 0xFF);
+                }
+                break;
+            }
             }
         }
 
@@ -514,6 +588,53 @@ static fc_status_t fc_png_append_chunk(fc_buffer_t *out, const char *type, const
     return fc_buffer_append_u32be(out, crc);
 }
 
+/* Apply one PNG filter to a row and return its MSAD score: the sum of
+ * the absolute values of the filtered bytes read as signed int8
+ * (the libpng heuristic). Filtered byte is (raw - predictor) mod 256,
+ * with predictors taken from the original (unfiltered) left and prior
+ * bytes, mirroring the decoder's reconstruction exactly:
+ *   None (0): predictor 0
+ *   Sub  (1): predictor cur[i-bpp]              (0 when i < bpp)
+ *   Up   (2): predictor prev[i]                 (0 when no prior row)
+ *   Paeth(4): predictor Paeth(left, prior, upper-left), each 0 when
+ *             out of range (no prior row, or i < bpp).
+ * prev may be NULL for the first row. bpp is bytes per pixel (channels
+ * for the 8-bit depths this encoder writes). */
+static uint64_t fc_png_filter_row(uint8_t filter, const uint8_t *cur, const uint8_t *prev,
+                                  size_t row_bytes, size_t bpp, uint8_t *out)
+{
+    uint64_t score = 0;
+    size_t i;
+    for (i = 0; i < row_bytes; i++) {
+        int predictor = 0;
+        uint8_t filtered;
+        int signed_byte;
+        switch (filter) {
+        case 1: /* Sub */
+            predictor = (i >= bpp) ? (int)cur[i - bpp] : 0;
+            break;
+        case 2: /* Up */
+            predictor = (prev != NULL) ? (int)prev[i] : 0;
+            break;
+        case 4: { /* Paeth */
+            int a = (i >= bpp) ? (int)cur[i - bpp] : 0;
+            int b = (prev != NULL) ? (int)prev[i] : 0;
+            int c = (prev != NULL && i >= bpp) ? (int)prev[i - bpp] : 0;
+            predictor = fc_png_paeth(a, b, c);
+            break;
+        }
+        default: /* None: predictor 0 */
+            predictor = 0;
+            break;
+        }
+        filtered = (uint8_t)((int)cur[i] - predictor);
+        out[i] = filtered;
+        signed_byte = ((int)filtered < 128) ? (int)filtered : (int)filtered - 256;
+        score += (uint64_t)(signed_byte < 0 ? -signed_byte : signed_byte);
+    }
+    return score;
+}
+
 fc_status_t fc_png_encode(const fc_image_t *image, fc_buffer_t *out)
 {
     static const uint8_t signature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
@@ -526,6 +647,9 @@ fc_status_t fc_png_encode(const fc_image_t *image, fc_buffer_t *out)
     uint32_t y;
     size_t packed_row_bytes = 0;
     uint8_t ihdr[13];
+    uint8_t *best_row = NULL;
+    uint8_t *cand_row = NULL;
+    size_t bpp = 0;
 
     fc_buffer_init(&raw);
     fc_buffer_init(&compressed);
@@ -636,15 +760,63 @@ fc_status_t fc_png_encode(const fc_image_t *image, fc_buffer_t *out)
         }
     }
 
-    for (y = 0; y < effective->height; y++) {
-        status = fc_buffer_append_u8(&raw, 0u); /* filter: None */
-        if (status != FC_OK) {
+    {
+        int channels = fc_image_num_channels(effective->format);
+        if (channels <= 0 || packed_row_bytes == 0) {
+            status = FC_ERR_INVALID_ARG;
             goto done;
         }
-        status = fc_buffer_append(&raw, effective->data + (size_t)y * effective->stride,
-                                  packed_row_bytes);
-        if (status != FC_OK) {
+        /* 8-bit depths only: bytes per pixel equals the channel count. */
+        bpp = (size_t)channels;
+        best_row = (uint8_t *)malloc(packed_row_bytes);
+        cand_row = (uint8_t *)malloc(packed_row_bytes);
+        if (best_row == NULL || cand_row == NULL) {
+            status = FC_ERR_OOM;
             goto done;
+        }
+    }
+
+    /* Per-row adaptive filter selection over {None, Sub, Up, Paeth}
+     * (Average not evaluated). Candidates are tried in the order
+     * None, Sub, Up, Paeth and a candidate replaces the incumbent only
+     * on a strictly lower MSAD score, so earlier filters win ties;
+     * this deterministic order is the tie-break rule. Paeth and Sub
+     * predictors use the original (unfiltered) left and prior-row
+     * bytes, so any choice decodes byte-identically (see
+     * fc_png_filter_row).
+     * UNVERIFIED: no roundtrip was executed for this wave; verify with
+     * fc_png_deflate roundtrip tests next verification wave. */
+    {
+        static const uint8_t candidates[4] = {0u, 1u, 2u, 4u};
+        for (y = 0; y < effective->height; y++) {
+            const uint8_t *cur = effective->data + (size_t)y * effective->stride;
+            const uint8_t *prev = NULL;
+            uint8_t best_filter = 0u;
+            uint64_t best_score;
+            size_t ci;
+            if (y > 0) {
+                prev = effective->data + (size_t)(y - 1u) * effective->stride;
+            }
+            best_score = fc_png_filter_row(candidates[0], cur, prev, packed_row_bytes, bpp,
+                                           best_row);
+            for (ci = 1; ci < 4u; ci++) {
+                uint64_t score = fc_png_filter_row(candidates[ci], cur, prev,
+                                                   packed_row_bytes, bpp, cand_row);
+                if (score < best_score) {
+                    best_score = score;
+                    best_filter = candidates[ci];
+                    memcpy(best_row, cand_row, packed_row_bytes);
+                }
+            }
+            (void)best_score;
+            status = fc_buffer_append_u8(&raw, best_filter);
+            if (status != FC_OK) {
+                goto done;
+            }
+            status = fc_buffer_append(&raw, best_row, packed_row_bytes);
+            if (status != FC_OK) {
+                goto done;
+            }
         }
     }
 
@@ -678,6 +850,8 @@ fc_status_t fc_png_encode(const fc_image_t *image, fc_buffer_t *out)
     }
 
 done:
+    free(best_row);
+    free(cand_row);
     fc_buffer_free(&raw);
     fc_buffer_free(&compressed);
     fc_image_destroy(converted);

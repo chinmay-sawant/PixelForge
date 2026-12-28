@@ -54,7 +54,6 @@ static void fc_aac_bits_init(fc_aac_bits_t *br, const uint8_t *data, size_t len)
 static uint32_t fc_aac_getbits(fc_aac_bits_t *br, int n)
 {
     uint32_t v = 0;
-    int i = 0;
     if (n <= 0) {
         return 0;
     }
@@ -65,9 +64,43 @@ static uint32_t fc_aac_getbits(fc_aac_bits_t *br, int n)
         br->err = 1;
         return 0;
     }
-    for (i = 0; i < n; i++) {
-        size_t bp = br->bitpos++;
-        uint32_t bit = ((uint32_t)br->data[bp >> 3u] >> (7u - (bp & 7u))) & 1u;
+    /* Whole-byte-chunk extraction under the same upfront overrun check:
+     * same returned value and same final bitpos as the per-bit loop. */
+    {
+        size_t p = br->bitpos;
+        int rem = n;
+        while (rem > 0) {
+            int off = (int)(p & 7u);
+            int take = 8 - off;
+            uint32_t chunk;
+            if (take > rem) {
+                take = rem;
+            }
+            chunk = (uint32_t)((br->data[p >> 3u] >> (8 - off - take)) & ((1u << take) - 1u));
+            v = (v << take) | chunk;
+            p += (size_t)take;
+            rem -= take;
+        }
+        br->bitpos = p;
+    }
+    return v;
+}
+
+/* Peek the next 9 bits without advancing bitpos or setting err. Bits at
+ * or past the end peek as zero; the caller commits a peeked codeword
+ * only when its length fits in the remaining real bits, so padding
+ * bits can never manufacture a codeword the stream does not contain. */
+static uint32_t fc_aac_peek9(const fc_aac_bits_t *br)
+{
+    uint32_t v = 0;
+    int i = 0;
+    size_t total = br->len * 8u;
+    for (i = 0; i < 9; i++) {
+        size_t bp = br->bitpos + (size_t)i;
+        uint32_t bit = 0;
+        if (bp < total) {
+            bit = ((uint32_t)br->data[bp >> 3u] >> (7u - (bp & 7u))) & 1u;
+        }
         v = (v << 1) | bit;
     }
     return v;
@@ -515,6 +548,19 @@ typedef struct {
     int16_t sym; /* >=0: leaf symbol; -1: internal */
 } fc_aac_huff_node_t;
 
+/* One 9-bit primary-lookup entry: a codeword of len bits (1..9) decoding
+ * to sym. len == 0 means "no codeword within 9 bits here" and the caller
+ * falls back to the trie walk, which decides long/invalid codes exactly
+ * as before. Entries are filled from the same codes/lens tables the
+ * trie is built from, so a hit yields the same symbol consuming the
+ * same number of bits by construction. Only the Huffman symbol index
+ * is looked up; sign bits and (book 11) escape extensions are read by
+ * the unchanged caller logic afterwards. */
+typedef struct {
+    int16_t sym;
+    uint8_t len;
+} fc_aac_huff_lut_entry_t;
+
 typedef struct fc_aac_ctx {
     fc_aac_huff_node_t *sf_nodes;
     size_t sf_nnodes;
@@ -522,6 +568,8 @@ typedef struct fc_aac_ctx {
     fc_aac_huff_node_t *book_nodes[11];
     size_t book_nnodes[11];
     int book_built[11];
+    fc_aac_huff_lut_entry_t sf_lut[512];
+    fc_aac_huff_lut_entry_t book_lut[11][512];
     double *cos_long;  /* 8*1024 entries */
     double *cos_short; /* 8*128 entries */
     double win_long[2][1024];  /* rising halves: [0]=sine, [1]=KBD */
@@ -582,12 +630,65 @@ static fc_status_t fc_aac_huff_build(fc_aac_huff_node_t **out, size_t *out_n,
     return FC_OK;
 }
 
+/* Fill a 512-entry primary LUT from codes/lens. Returns 1 on success.
+ * On any table anomaly (code wider than its length, or two codewords
+ * claiming one prefix -- impossible for the normative prefix tables)
+ * the LUT is zeroed and 0 returned, which disables the fast path; the
+ * trie walk remains the sole authority, so behaviour is unchanged. */
+static int fc_aac_huff_lut_build(fc_aac_huff_lut_entry_t lut[512], const uint32_t *codes,
+                                 const uint8_t *lens, size_t n)
+{
+    size_t i = 0;
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * 512u);
+    for (i = 0; i < n; i++) {
+        int len = lens[i];
+        uint32_t base = 0;
+        uint32_t count = 0;
+        uint32_t j = 0;
+        if (len <= 0 || len > 9) {
+            continue; /* longer codewords are served by the trie walk */
+        }
+        if (codes[i] >= (1u << len)) {
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * 512u);
+            return 0;
+        }
+        base = codes[i] << (9 - len);
+        count = 1u << (9 - len);
+        for (j = 0; j < count; j++) {
+            fc_aac_huff_lut_entry_t *e = &lut[base + j];
+            if (e->len != 0 && (e->sym != (int16_t)i || e->len != (uint8_t)len)) {
+                // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+                memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * 512u);
+                return 0;
+            }
+            e->sym = (int16_t)i;
+            e->len = (uint8_t)len;
+        }
+    }
+    return 1;
+}
+
 static fc_status_t fc_aac_huff_decode(fc_aac_bits_t *br, const fc_aac_huff_node_t *nodes,
-                                       size_t nnodes, int maxlen, int *out_sym)
+                                       size_t nnodes, int maxlen, int *out_sym,
+                                       const fc_aac_huff_lut_entry_t lut[512])
 {
     size_t node = 0;
     int steps = 0;
     (void)nnodes;
+    if (lut != NULL && !br->err) {
+        const fc_aac_huff_lut_entry_t *e = &lut[fc_aac_peek9(br)];
+        size_t total = br->len * 8u;
+        size_t remaining = (br->bitpos <= total) ? (total - br->bitpos) : 0u;
+        if (e->len != 0 && (size_t)e->len <= remaining) {
+            br->bitpos += e->len;
+            *out_sym = e->sym;
+            return FC_OK;
+        }
+        /* Long codeword, invalid prefix, or truncated stream: the trie
+         * walk below consumes bits and reports errors as before. */
+    }
     for (;;) {
         int bit = 0;
         if (br->err) {
@@ -629,6 +730,11 @@ static fc_status_t fc_aac_ctx_book(fc_aac_ctx_t *ctx, int book,
         if (st != FC_OK) {
             return st;
         }
+        (void)fc_aac_huff_lut_build(
+            ctx->book_lut[book - 1], fc_aac_book_codes[book - 1], fc_aac_book_lens[book - 1],
+            (book == 1 || book == 2 || book == 3 || book == 4 || book == 5 || book == 6)
+                ? 81u
+                : (book == 7 || book == 8) ? 64u : (book == 9 || book == 10) ? 169u : 289u);
         ctx->book_built[book - 1] = 1;
     }
     *out_nodes = ctx->book_nodes[book - 1];
@@ -643,6 +749,7 @@ static fc_status_t fc_aac_ctx_sf(fc_aac_ctx_t *ctx, const fc_aac_huff_node_t **o
         if (st != FC_OK) {
             return st;
         }
+        (void)fc_aac_huff_lut_build(ctx->sf_lut, fc_aac_sf_codes, fc_aac_sf_lens, 121u);
         ctx->sf_built = 1;
     }
     *out_nodes = ctx->sf_nodes;
@@ -751,13 +858,32 @@ static void fc_aac_imdct(const fc_aac_ctx_t *ctx, const double *x, int n_half, d
     int period = 8 * n_half;
     int n = 0;
     int k = 0;
+    /* The cosine index for fixed n is j_k = (a*(2k+1)) mod period with
+     * a = 2n+1+n_half. Consecutive k advance it by the constant step
+     * (2a) mod period, so j is maintained incrementally (one conditional
+     * subtract per k; j and the step are both < period in magnitude
+     * after the mod, so their sum is < 2*period) instead of a multiply
+     * and modulo per term. The index sequence is identical by induction
+     * on k (j_0 = a mod period = a, since a <= 5*n_half-1 < period), the
+     * k-ascending accumulation and zero-skip are unchanged, so every
+     * float partial sum -- and hence every output sample -- is
+     * bit-identical to the direct form. FFT-based IMDCT was considered
+     * and deferred this wave (see docs/PERF_IMPROVEMENTS.md): fc_fft is
+     * float while this transform is double, so switching would be a
+     * tolerance-class change that cannot be verified compile-only. */
     for (n = 0; n < 2 * n_half; n++) {
         int a = 2 * n + 1 + n_half;
+        int step = (2 * a) % period;
+        int j = a;
         double s = 0.0;
         for (k = 0; k < n_half; k++) {
-            if (x[k] != 0.0) {
-                int j = (a * (2 * k + 1)) % period;
-                s += x[k] * tab[j];
+            double xk = x[k];
+            if (xk != 0.0) {
+                s += xk * tab[j];
+            }
+            j += step;
+            if (j >= period) {
+                j -= period;
             }
         }
         y[n] = s / (double)n_half;
@@ -1041,7 +1167,8 @@ static fc_status_t fc_aac_decode_tuple(fc_aac_ctx_t *ctx, fc_aac_bits_t *br, int
     if (st != FC_OK) {
         return st;
     }
-    st = fc_aac_huff_decode(br, nodes, ctx->book_nnodes[book - 1], maxlen_tab[book], &idx);
+    st = fc_aac_huff_decode(br, nodes, ctx->book_nnodes[book - 1], maxlen_tab[book], &idx,
+                            ctx->book_lut[book - 1]);
     if (st != FC_OK) {
         return st;
     }
@@ -1102,7 +1229,7 @@ static fc_status_t fc_aac_huff_sf_delta(fc_aac_ctx_t *ctx, fc_aac_bits_t *br, in
     if (st != FC_OK) {
         return st;
     }
-    st = fc_aac_huff_decode(br, nodes, ctx->sf_nnodes, 19, &sym);
+    st = fc_aac_huff_decode(br, nodes, ctx->sf_nnodes, 19, &sym, ctx->sf_lut);
     if (st != FC_OK) {
         return st;
     }

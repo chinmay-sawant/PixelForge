@@ -736,3 +736,224 @@ merge them:
    bare command line tool finds a device through the wave 7
    `dlopen` fallback. Only after steps 1 to 5 pass does the
    probe in `fc_platform_backends.c` change, and not before.
+
+## Wave 10 (final pass)
+
+Status is unchanged. **Not compiled against an Apple SDK, not
+run on Apple hardware, not validated.** This wave made the two
+code-level changes its brief asked for (the bundle-library
+refinement and an MPS probe), re-audited the wave 9 items it
+named, and re-ran the locked compile/tidy checks. No benchmarks
+and no harness executions this wave, per the brief. This file
+only: `src/gpu/fc_metal.c` and this section changed.
+
+On the brief's first check: the CMake Apple `-fblocks` lines are
+present (`CMakeLists.txt`, `if(APPLE)` block setting
+`COMPILE_OPTIONS -fblocks`), but they are scoped to
+`src/gpu/fc_videotoolbox.c` only, whose VideoToolbox
+declarations use block callback types. `fc_metal.c` forms no
+blocks, so it needs no such property; if a future completion
+handler ever lands here, give this file the same per-file
+property in the same block.
+
+### Bundle-library refinement (newDefaultLibrary deprecation)
+
+Wave 9 item 2 above flagged that `newDefaultLibrary` is
+deprecated in favour of `newDefaultLibraryWithBundle:error:`.
+The chain in `fc_metal_init_pipeline_cache()` is now, in order:
+
+1. `newDefaultLibrary` (wave 9), with the kernel confirmed by
+   `newFunctionWithName:` before it counts as a hit.
+2. **New:** only when step 1 returned nil (not on a function
+   miss in a non-nil library -- the main-bundle library is the
+   same metallib that miss just searched, so retrying it through
+   the bundle would miss again), `fc_metal_new_bundle_default_library()`:
+   `[NSBundle mainBundle]`, then
+   `newDefaultLibraryWithBundle:error:` on the device
+   (the documented macOS 10.13+ replacement), then -- probed
+   second, because the brief named it -- a guarded
+   `[bundle defaultLibrary]` getter. The library counts only
+   when the kernel is found in it, exactly like step 1.
+3. The embedded-source compile (wave 9 fallback, unchanged).
+
+Every selector in steps 1-2 that is version-gated is now sent
+only after a `respondsToSelector:` check
+(`fc_metal_responds()`), because sending an unimplemented
+selector raises rather than returning nil: if a future OS
+removes `newDefaultLibrary`, step 1 now misses cleanly into
+step 2 instead of aborting (the wave 9 text predicted removal
+would be harmless; unguarded, it would not have been). The
+bundle attempt is nil-checked at every step (missing NSBundle
+class, no `mainBundle`, nil bundle, nil library) and collapses
+to the source compile on any miss.
+
+Ownership follows the existing rule per step. `newDefaultLibrary`
+and `newDefaultLibraryWithBundle:error:` are `new*` selectors
+(+1: released on a miss, cache-retained on a hit, and covered by
+the wave 9 pipeline-failure retry -- a bundle-hit function that
+yields no pipeline is discarded and creation retries once from
+source, with locals nulled against double-release).
+`mainBundle` and a `defaultLibrary` getter are +0: the bundle
+itself is the pool-drained singleton, and a getter hit is
+normalised to +1 with an explicit `retain`
+(`fc_metal_retain()`) before it joins the same discipline. The
+bundle attempt's `NSError` out-param is discarded (pool-drained,
+never noted): a bundle miss is silent, like the wave 9
+default-library miss, and the source path remains the recorded
+error. Cache creation stays inside its one autorelease pool;
+the bundle block adds no early return or `goto`, and every
+failure still exits through the shared cleanup that releases
+partial +1s and drains last (re-audited below).
+
+### MPS: probe skeleton shipped, encode deliberately not wired
+
+Implemented: `fc_metal_mps_probe()`. It `dlopen`s
+`MetalPerformanceShaders.framework` (handle never `dlclose`d,
+mirroring wave 7's Metal-framework handle), resolves
+`MPSImageLanczosScale` and `MPSImageGaussianBlur` with
+`objc_getClass`, and requires each class's instances to answer
+its creation selector (`initWithDevice:` /
+`initWithDevice:sigma:`) and
+`encodeToCommandBuffer:sourceTexture:destinationTexture:` via
+`instancesRespondToSelector:` -- the exact selectors an encode
+path would send. It creates no retained objects. It is called
+from `fc_metal_run_rgba()` only when the cached pipeline is nil
+on a device-present host (the brief's pipeline-failure trigger);
+a successful probe records an internal last-error note
+(`metal MPS available; encode path not wired (wave 10)`) and
+the run still returns `FC_ERR_UNSUPPORTED` into the CPU
+fallback. A failed probe records nothing, leaving the
+cache-creation note untouched. Until encode wiring caches it,
+the probe runs per failed call; re-`dlopen` of a loaded image
+is a dyld cache hit.
+
+**Skipped, with reasons: the actual MPS encode path** (textures,
+descriptor, `newTextureWithDescriptor:offset:bytesPerRow:`
+readback, commit/wait). The brief allowed this if the design
+exploded, and judged against uncompiled Apple code it does:
+
+- Correctness over coverage. The texture half needs values this
+  host cannot verify against an SDK: the `MTLPixelFormat` enum
+  integer for RGBA8Unorm, the `MTLTextureDescriptor` property
+  setters (`storageMode`, `usage`, `cpuCacheMode`) as typed
+  sends, and the `MTLRegion`-by-value `getBytes:` readback ABI
+  (a 48-byte struct through `objc_msgSend`, unlike the pinned
+  `MTLSize` dispatch). A wrong-but-live MPS path produces wrong
+  pixels or crashes on hardware where the CPU fallback is
+  correct today; an absent path cannot. Forced-`__APPLE__`
+  compiles on Linux prove syntax only (see verification).
+- Semantics. `MPSImageGaussianBlur` is Gaussian, not the box
+  blur `fc_gpu_metal_box_blur` contracts: substituting it would
+  silently change results beyond the `+-2` tolerance. Only
+  Lanczos is an exact-match MPS candidate, and the resize entry
+  still returns `FC_ERR_UNSUPPORTED` for lanczos before
+  `fc_metal_run_rgba()` is reached, so the probe's pipeline-
+  failure trigger cannot serve it yet either.
+
+The future encode design, for the macOS job to implement
+against the SDK rather than from memory here: extend the probe
+result into the run (both resize-lanczos and the
+pipeline-failure point); build source/destination textures
+from the existing shared `MTLBuffer`s with
+`[buffer newTextureWithDescriptor:offset:bytesPerRow:]` over a
+`texture2DDescriptorWithPixelFormat:width:height:mipped:`
+descriptor set to the confirmed RGBA8Unorm enum and shared
+storage; alloc/init the kernel (`initWithDevice:` for both
+classes, `initWithDevice:sigma:` for blur if a Gaussian entry
+point is ever wanted -- it is not box blur); encode into the
+per-run command buffer alongside the existing queue/commit/
+wait/error-check sequence; read the destination texture back
+(`getBytes:bytesPerRow:fromRegion:mipLevel:` with
+`MTLRegion{{0,0,0},{w,h,1}}`, or copy texture-to-buffer first);
+release kernel/textures as +1s and drain, unchanged. Every
+failure stays `FC_ERR_UNSUPPORTED`.
+
+### Wave 9 items re-audited
+
+**Cache latching vs. a later-appearing library: accepted, now
+documented.** `pthread_once` freezes whichever path won the
+first creation. If that creation failed outright, the slot
+stays NULL even if a default/bundle metallib only became
+available later in the process (a `dlopen`ed plugin, say); if it
+succeeded from source, a later metallib is never consulted. No
+retry mechanism is added, deliberately: a bundle's metallib set
+is fixed at launch in every real host, a latched miss is a
+correct CPU fallback rather than a wrong result, and the wave 6
+reason for latching -- never recompiling a failing library per
+call -- still stands. The cache comment now states this
+interaction where the next reader will look.
+
+**Autorelease-pool drain on the new paths: re-audited, no leak
+and no skipped drain.** In cache creation the pool still begins
+after the device check (the device-absent early return owns no
+pool in that function; the device init drained its own), the
+bundle block contains no exit, and all failures still join the
+one cleanup that releases partial +1s then drains. The bundle
+helper's +0s (`mainBundle`, any `defaultLibrary` getter result
+before its `retain`, the discarded `NSError`) are all reclaimed
+by that drain; its +1s follow release-or-cache-retain. The MPS
+probe runs inside the run path's pool, creates no pool objects
+and `note_error` with a NULL error composes only a stack buffer
+under the existing mutex (now documented as the second writer
+the wave 9 comment previously denied). A NULL pool from
+`fc_metal_pool_begin()` failure still degrades to the host
+pool, as before.
+
+### clang-tidy (this file only)
+
+Re-run locked, single file. Linux stub: 0 warnings. Forced
+Apple (`-D__APPLE__` with `FC_GPU_ENABLED`, `-fblocks`): the
+same 17
+`clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+bounded-copy notices and the same 2 `misc-include-cleaner`
+false positives (`pthread_once_t`, `pthread_mutex_t`) as wave
+9, and no other warning. No new warning was suppressed: the
+wave 10 wrappers deliberately use the direct variadic
+`objc_msgSend` (pointer argument, low-byte BOOL result) instead
+of new `memcpy`-routed typed sends, so the bounded-copy count
+did not grow.
+
+### Verification on this host (locked, no execution)
+
+- Linux `gcc` and `clang`, `-c` single TU with and without
+  `FC_GPU_ENABLED`, project warning set (`-Wall -Wextra
+  -Wpedantic -Wshadow -Wformat=2 -Wconversion -Wsign-conversion`)
+  plus `-Werror`: clean.
+- Forced `__APPLE__` syntax compile, both compilers, `-Werror`:
+  clang with `-fblocks` clean; gcc clean without `-fblocks`
+  (gcc does not accept the clang-only flag). Syntax/type level
+  only, against Linux headers -- proves nothing about the
+  bundle selectors, `newDefaultLibraryWithBundle:error:`
+  availability, BOOL-return extraction, MPS class registration,
+  or any runtime behaviour.
+- No harness or binary was executed this wave, per the brief;
+  the stub-behaviour items from earlier waves are unchanged
+  (no stub code was touched).
+
+### Remaining macOS-only verification (additions)
+
+On top of the wave 9 list (SDK compile, tolerance matrix, leak
+loop, `-lobjc` wiring, probe flip gate):
+
+1. Confirm the bundle chain's three shapes on current OS
+   versions: no library anywhere (source compile, as today);
+   `newDefaultLibrary` nil but a main-bundle metallib built
+   from the embedded sources (bundle hit, kernel found, source
+   compile skipped); metallib present but without these kernels
+   (silent miss into source). Record which of
+   `newDefaultLibraryWithBundle:error:` / the probed
+   `defaultLibrary` getter actually answered, and that the
+   responds-guarded `newDefaultLibrary` send survives on an OS
+   where the selector is absent or refuses.
+2. Confirm the MPS probe on a device-present host whose MSL
+   compile is made to fail: framework path and binary name
+   (`MetalPerformanceShaders.framework/MetalPerformanceShaders`)
+   load, both classes register, and the four probed instance
+   selectors answer. Only then is the encode design above worth
+   implementing, against the SDK's confirmed pixel-format enum
+   and `MTLRegion` ABI.
+3. Confirm the latching behaviour is the accepted one in
+   practice: first creation with no metallib latches the source
+   compile for the process, and a failed first creation never
+   retries -- both observed via the internal note, both falling
+   back correctly.

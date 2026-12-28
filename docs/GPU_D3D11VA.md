@@ -307,3 +307,122 @@ Remaining Windows-runtime steps (no Windows runner here):
   `DXVA2_ModeH264_VLD_NoFGT` spelling under MSVC + MS SDK
   headers; consider detecting the `Reserved16Bits` driver
   workarounds (0 / `0x34c`) if a runtime driver misbehaves.
+
+## Wave 10 final pass
+
+Audit of `src/gpu/fc_d3d11va.c` against mingw-w64 `<d3d11.h>` and
+`<dxva.h>` on the development host. Two items needed fixes. One
+fix differs from the form the task described, for a reason stated
+in item 3 below.
+
+1. **Buffer descriptors. Correct, no change.** The
+   `D3D11_VIDEO_DECODER_BUFFER_TYPE` enum at `d3d11.h` lines
+   830-840 is `PICTURE_PARAMETERS` 0, `MACROBLOCK_CONTROL` 1,
+   `RESIDUAL_DIFFERENCE` 2, `DEBLOCKING_CONTROL` 3,
+   `INVERSE_QUANTIZATION_MATRIX` 4, `SLICE_CONTROL` 5, `BITSTREAM`
+   6, `MOTION_VECTOR` 7 and `FILM_GRAIN` 8. The code uses the named
+   enum members at every `GetDecoderBuffer` site and in all four
+   `D3D11_VIDEO_DECODER_BUFFER_DESC` entries. A grep for a numeric
+   `BufferType` assignment or a cast to
+   `D3D11_VIDEO_DECODER_BUFFER_TYPE` finds nothing. The descriptor
+   struct at lines 2286-2301 also has `BufferIndex`, `DataOffset`,
+   `FirstMBaddress`, `Width`, `Height`, `Stride`, `ReservedBits`,
+   `pIV`, `IVSize`, `PartialEncryption` and `EncryptedBlockInfo`.
+   The descriptors are memset to zero, then `BufferType`,
+   `DataSize` and `NumMBsInBuffer` are set, so every other field
+   stays zero as the wave 9 audit recorded.
+2. **`BitOffsetToSliceData`. Correct, no code change.** Grep of
+   `<dxva.h>` for `BitOffset` finds only the bare `USHORT
+   BitOffsetToSliceData` member at line 210, with no defining
+   comment, so this still rests on the DXVA spec formula and
+   FFmpeg behaviour, as wave 9 recorded. The code path is the
+   slice header parser in `fc_d3d_parse_slice`. After the
+   deblocking fields it stores `br.bitpos`, the RBSP-relative bit
+   count from the first slice header bit to the first slice data
+   bit, with emulation prevention bytes before slice data excluded
+   because the reader runs on the stripped copy. For CABAC it
+   first applies `(bitpos + 7) & ~7`. The H.264 `slice_data()`
+   syntax repeats `cabac_alignment_one_bit` while not byte
+   aligned, so the count of alignment bits is the padding to the
+   next byte boundary, and zero when the header already ends on a
+   boundary. Rounding up gives exactly that count in both cases.
+   Rounding down, or always adding a full byte, would be wrong.
+   CAVLC keeps the exact bit count. The comment at that site now
+   states the repeated-bit rule explicitly. The remaining
+   uncertainty is unchanged from wave 9. It needs a Windows run to
+   settle.
+3. **Decoder output array size. Fixed, in texture form.** The
+   task described a `D3D11_VIDEO_DECODER_DESC.OutputArraySize`
+   field. That field does not exist in the header on this host.
+   The struct at `d3d11.h` lines 2136-2141 has only `Guid`,
+   `SampleWidth`, `SampleHeight` and `OutputFormat`, and a grep
+   for `OutputArraySize` across the whole mingw include tree finds
+   no matches. Writing `decoder_desc.OutputArraySize` would fail
+   the compile. The surface count in D3D11VA lives in the decoder
+   texture `ArraySize` instead. The old code set that to the
+   larger of `ConfigMinRenderTargetBuffCount` and
+   `max_num_ref_frames + 1`, with a fallback of 1, so an SPS with
+   `max_num_ref_frames` equal to 0 and a config minimum of 0 got a
+   single surface. Drivers often reject that even for intra-only
+   decode. The array is now sized
+   `clamp(max_num_ref_frames + 1, 2, 16)`, raised to
+   `ConfigMinRenderTargetBuffCount` when the driver minimum is
+   larger, since a stated driver minimum overrides the cap of 16.
+   The output view still uses array slice 0, and `CurrPic` is
+   still surface index 0, so the two agree. The extra slices are
+   never named in `RefFrameList`, which stays all `0xFF`.
+4. **Video processor content desc. Rates fixed, other fields
+   correct.** The struct at `d3d11.h` lines 2171-2180 is
+   `InputFrameFormat`, `InputFrameRate`, `InputWidth`,
+   `InputHeight`, `OutputFrameRate`, `OutputWidth`,
+   `OutputHeight` and `Usage`. The code already set coded input
+   dimensions, display cropped output dimensions, progressive
+   format and `PLAYBACK_NORMAL`, and those values stand. The old
+   rates were hardcoded 1/1 for both input and output. That is
+   nonzero, so it would not fail on the zero rate case, but it is
+   a nonsense rate and the SPS parser discarded the VUI timing
+   fields entirely. The parser now stores `num_units_in_tick`,
+   `time_scale` and `fixed_frame_rate_flag`. The content desc
+   uses `time_scale / (2 * num_units_in_tick)` for both rates when
+   the fixed flag is set, both values are nonzero, the
+   denominator fits in a `UINT`, and the result is between 1 and
+   240 fps. Otherwise both rates fall back to 60/1. The rates are
+   therefore never zero, and equal input and output rates mean
+   the single frame blit asks for no rate conversion.
+5. **Fence query. Correct, kept.** The bounded poll is unchanged
+   at 200 attempts with `Sleep(2)` between them, about 400 ms
+   worst case. `S_OK` means signalled, `S_FALSE` means still
+   pending, and any other result fails the decode into
+   `FC_ERR_UNSUPPORTED`.
+
+Wave 10 verification was compile only, under
+`flock /tmp/framecore-wave4.lock`. MinGW-w64 gcc with
+`-std=gnu17 -O1 -Iinclude -DFC_GPU_ENABLED -Wall -Wextra -Werror`
+compiles the `_WIN32` block clean. The same file also compiles
+clean under the project warning set (`-Wpedantic -Wshadow
+-Wformat=2 -Wconversion -Wsign-conversion`) on MinGW, and on
+Linux with gcc and with clang, in the stub configuration.
+`clang-format --dry-run --Werror` is clean on
+`src/gpu/fc_d3d11va.c`. No tests were run and no test files were
+changed in this wave.
+
+Remaining Windows steps, in addition to the wave 9 list:
+
+- Decode an IDR whose SPS signals `max_num_ref_frames` equal to 0.
+  The decoder array now has 2 surfaces. Check that
+  `CreateVideoDecoder` and `DecoderBeginFrame` accept it.
+- Decode a stream whose SPS signals more than 15 reference frames.
+  The array caps at 16 surfaces, or the driver minimum when that
+  is larger, while `DXVA_PicParams_H264.num_ref_frames` still
+  carries the SPS value. This path is intra only and names no
+  references, but check the driver accepts the combination.
+- Decode a CABAC stream whose slice header ends exactly on a byte
+  boundary before the alignment bits, and one that does not. The
+  first case has zero alignment bits and is the case most likely
+  to expose an off-by-one error in the offset.
+- Decode a stream with fixed VUI timing at a fractional rate, such
+  as 60000/2002, and check that `CreateVideoProcessorEnumerator`
+  accepts the unreduced rational. Decode a stream with no VUI
+  timing and check the 60/1 fallback path the same way.
+- Compile under MSVC with the Microsoft SDK headers and confirm
+  the same four field `D3D11_VIDEO_DECODER_DESC` there.

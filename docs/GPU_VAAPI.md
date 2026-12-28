@@ -213,3 +213,113 @@ behind it fails the same way an absent node does, at `open` or
 7. Only after the above passes, set `supports_video_decode` for
    VA-API in `fc_device.c` and report the backend available in the
    platform probe on hosts with a render node.
+
+## Wave 10 final pass
+
+Wave 10 settled the deferred `vaSyncSurface2` decision and rechecked
+the wave 9 edits against the real headers. The only code change is in
+`src/gpu/fc_vaapi.c`. Nothing ran on hardware in this wave and no test
+binary executed. Verification was compile only, under
+`flock /tmp/framecore-wave4.lock`: gcc and clang with the project
+warning set plus `-Werror` compile `fc_vaapi.c` with and without
+`FC_GPU_ENABLED`, `tests/test_gpu_vaapi.c` compiles with both
+compilers, and clang-tidy 18.1.8 reports zero warnings in both
+configs. The file has 44 NOLINT lines now (43 `insecureAPI`
+suppressions plus the reserved identifier one), up from 43 in wave 9
+for the one new optional symbol resolution.
+
+- Header cross-check, rerun. The wave 9 TU at `/tmp/va_cross9.c`
+  (real libva 2.14 `va.h` from `/tmp/va-headers3/extracted` plus
+  `fc_vaapi.c` in one translation unit) recompiled with `-c` only.
+  It has a `main` that prints at runtime, so it was not executed.
+  Its checks are `_Static_assert` on size and offset, so compiling
+  it is the check, and it passes against the wave 10 file. A new
+  `/tmp/va_cross10.c` with no `main` adds static asserts for the
+  wave 10 constants (`VA_PROGRESSIVE`, `VA_RT_FORMAT_YUV420`,
+  `VA_STATUS_ERROR_TIMEDOUT`, `VA_STATUS_ERROR_UNIMPLEMENTED`, the
+  H.264 profiles, `VAEntrypointVLD`, buffer types, and the NV12,
+  I420, and YV12 fourccs) and compile-time signature checks that
+  `typeof(&vaSyncSurface2)`, `typeof(&vaSyncSurface)`, and
+  `typeof(&vaCreateContext)` match the local function pointer
+  typedefs. It compiles with gcc and clang. Both cross-checks used
+  `-Wno-deprecated-declarations` because va.h deprecates
+  `VAProfileH264Baseline` and the picture parameter FMO words that
+  the mirror still has to lay out correctly.
+- Timed sync adopted. `vaSyncSurface2` is resolved optionally in
+  `fc_vaapi_resolve_all`, after the required `vaSyncSurface`
+  resolution. A new helper, `fc_vaapi_sync_surface`, is the only sync
+  call site. When the symbol resolved, it calls
+  `vaSyncSurface2(display, surface, 2000000000)` for a 2 second
+  budget, matching the va.h signature (`uint64_t timeout_ns`) that
+  the cross-check asserts. `VA_STATUS_ERROR_TIMEDOUT` (0x26) returns
+  `FC_ERR_UNSUPPORTED` with no retry and no fallback, because
+  falling back to `vaSyncSurface` after already waiting out the
+  budget would restore the unbounded wait. `VA_STATUS_ERROR_UNIMPLEMENTED`
+  (0x14), which va.h lists for drivers that do not offer the timed
+  entry point, falls back to `vaSyncSurface`. An absent symbol also
+  uses `vaSyncSurface`. The unbounded wait therefore remains only on
+  libva builds or drivers without the timed call. The 2 second budget
+  has no hardware evidence behind it yet. One IDR picture should
+  finish well inside it, and the hardware steps below include
+  confirming that under load.
+- Context flag audit. va.h defines `VA_PROGRESSIVE` as 0x1 and the
+  mirror passes 1. va.h has no interlaced counterpart for
+  `vaCreateContext`. The `VA_ENC_INTERLACED_*` flags are for encode
+  configs and the `VA_TOP_FIELD*` flags are for `vaPutSurface`. The
+  SPS parser rejects `frame_mbs_only_flag` of 0, and
+  `mb_adaptive_frame_field_flag` only appears in the SPS when
+  `frame_mbs_only_flag` is 0, so every accepted stream is a
+  progressive frame picture and the picture parameter builder always
+  sends that bit as 0. Passing `VA_PROGRESSIVE` unconditionally is
+  correct for the scope this backend accepts. Verdict: value matches,
+  no code change beyond the comment at the define.
+- Surface format audit. The backend creates exactly one surface with
+  `vaCreateSurfaces(display, FC_VAAPI_RT_FORMAT_YUV420, width, height,
+  &surface_id, 1, NULL, 0)`. The mirror value 0x00000001 matches va.h.
+  One surface is enough for this call shape. It is a stateless
+  one-shot IDR decode with no DPB, every reference frame is invalid,
+  and the single surface is both the render target and the export
+  source. Teardown destroys that one surface. Verdict: value and
+  count match, no code change.
+- Profile array error paths, refreshed. In
+  `fc_vaapi_select_profile` the capacity defaults to 256, takes the
+  `vaMaxNumProfiles` result when that symbol resolved and reported a
+  positive count, and clamps it to 64 through 1024 entries. A failed
+  `fc_mem_calloc` returns `VAProfileNone` before anything is
+  allocated, and the caller then runs normal session teardown. A
+  failed `vaQueryConfigProfiles` or a returned count of 0 or less
+  frees the array and returns `VAProfileNone`. A returned count
+  above capacity is clamped before the loop reads it. The preference
+  loop only continues or breaks, never returns, so every path past
+  the allocation reaches the final `fc_mem_free`. No leak found. One
+  assumption stays. va.h asks for room for at least
+  `vaMaxNumProfiles()` entries, so the 1024 entry upper clamp rests
+  on libva drivers treating the input count as the array capacity,
+  which they do, and on reported counts staying far below 1024,
+  which holds while the profile enum space stays small. The image
+  format array in the export fallback follows the same shape and was
+  rechecked with it. Its allocation failure returns
+  `FC_ERR_OOM` before any image exists, and the query path frees the
+  array before the no-format-chosen return.
+
+## Remaining steps after wave 10
+
+The list above still stands except item 5, which wave 10 settled in
+code. What hardware still has to prove is narrower now:
+
+1. Run the x264 fixture on a host with `/dev/dri/renderD128`. Confirm
+   the decode takes the `vaSyncSurface2` path on that libva and
+   driver, and that the 2 second budget is never hit for a normal
+   IDR picture, including under load.
+2. Force a timeout once, with a temporary tiny budget in a scratch
+   build, and confirm the call returns `FC_ERR_UNSUPPORTED`, leaves
+   `*out` NULL, and tears the session down without leaks. Then put
+   the 2 second budget back.
+3. On a driver that returns `VA_STATUS_ERROR_UNIMPLEMENTED` for
+   `vaSyncSurface2`, confirm the `vaSyncSurface` fallback decodes
+   the same fixture. The absent symbol case needs an old libva or a
+   `dlsym` interposition shim to exercise.
+4. Keep the cropped and odd sized stream checks from the earlier
+   list. They are still the first place a coded versus cropped
+   dimension mismatch between the surface, the context, and the
+   picture parameters would show up.

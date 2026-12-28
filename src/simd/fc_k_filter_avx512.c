@@ -9,11 +9,13 @@
 
 /* AVX-512F/BW backends (compile-only on hosts without AVX-512; the
  * dispatcher never selects them there). Same algorithms as the AVX2
- * file with wider lanes: box H radius <= 16 direct epi16 tap
- * accumulates in the middle (scalar prefix edges/tail, scalar whole
- * row for radius > 16), box V sliding epi32 column sums, gaussian
- * mul+add over taps, Sobel int16 gx/gy then scalar sqrt/clamp.
- * Vector loads never read past the end of a row/plane. */
+ * file with wider lanes: box H radius <= 16 vector epi32 prefix
+ * differences in the middle (scalar prefix edges/tail, scalar whole
+ * row for radius > 16), box V sliding epi32 column sums with vector
+ * initial row adds/multiplies for full chunks, gaussian mul+add over
+ * taps with two chunks per weight broadcast, Sobel int16 gx/gy then
+ * scalar sqrt/clamp. Vector loads never read past the end of a
+ * row/plane. */
 
 static size_t clamp_index(int64_t v, size_t dim)
 {
@@ -32,18 +34,29 @@ static size_t clamp_index(int64_t v, size_t dim)
 static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
                                 uint32_t radius, uint32_t *scratch)
 {
+    /* Every element is assigned below (height == 1 assigns count*byte,
+     * height > 1 assigns top_mult*byte) before any read, so the old
+     * zero pass was dead. Vector chunks use epi32 mullo_epi32, whose
+     * low 32 bits equal the scalar (uint32_t) product for every lane.
+     * Each lane still adds rows in ascending t order, as scalar. */
     size_t x = 0u;
     size_t t = 0u;
+    size_t vec_cols = 0u;
 
-    for (x = 0u; x < width; x++) {
-        scratch[x] = 0u;
-    }
     if (width == 0u || height == 0u) {
         return;
     }
+    vec_cols = (width / 16u) * 16u;
     if (height == 1u) {
         uint64_t count = 2u * (uint64_t)radius + 1u;
-        for (x = 0u; x < width; x++) {
+        __m512i cnt = _mm512_set1_epi32((int)(uint32_t)count);
+
+        for (x = 0u; x < vec_cols; x += 16u) {
+            __m512i b =
+                _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(src + x)));
+            _mm512_storeu_si512((void *)(scratch + x), _mm512_mullo_epi32(b, cnt));
+        }
+        for (; x < width; x++) {
             scratch[x] = (uint32_t)(count * (uint64_t)src[x]);
         }
         return;
@@ -52,21 +65,44 @@ static void box_v_init_col_sums(const uint8_t *src, size_t width, size_t height,
         uint64_t top_mult = (uint64_t)radius + 1u;
         size_t last_included =
             (uint64_t)radius < (uint64_t)(height - 1u) ? (size_t)radius : height - 1u;
+        __m512i top = _mm512_set1_epi32((int)(uint32_t)top_mult);
 
-        for (x = 0u; x < width; x++) {
+        for (x = 0u; x < vec_cols; x += 16u) {
+            __m512i b =
+                _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(src + x)));
+            _mm512_storeu_si512((void *)(scratch + x), _mm512_mullo_epi32(b, top));
+        }
+        for (; x < width; x++) {
             scratch[x] = (uint32_t)(top_mult * (uint64_t)src[x]);
         }
         for (t = 1u; t <= last_included; t++) {
             const uint8_t *row = src + t * width;
-            for (x = 0u; x < width; x++) {
+
+            for (x = 0u; x < vec_cols; x += 16u) {
+                __m512i sums = _mm512_loadu_si512((const void *)(scratch + x));
+                __m512i b =
+                    _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(row + x)));
+                _mm512_storeu_si512((void *)(scratch + x), _mm512_add_epi32(sums, b));
+            }
+            for (; x < width; x++) {
                 scratch[x] += (uint32_t)row[x];
             }
         }
         if ((uint64_t)radius >= (uint64_t)(height - 1u)) {
             uint64_t extra = (uint64_t)radius - (uint64_t)(height - 1u);
             const uint8_t *row = src + (height - 1u) * width;
+
             if (extra != 0u) {
-                for (x = 0u; x < width; x++) {
+                __m512i ex = _mm512_set1_epi32((int)(uint32_t)extra);
+
+                for (x = 0u; x < vec_cols; x += 16u) {
+                    __m512i sums = _mm512_loadu_si512((const void *)(scratch + x));
+                    __m512i b =
+                        _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(row + x)));
+                    _mm512_storeu_si512((void *)(scratch + x),
+                                         _mm512_add_epi32(sums, _mm512_mullo_epi32(b, ex)));
+                }
+                for (; x < width; x++) {
                     scratch[x] += (uint32_t)(extra * (uint64_t)row[x]);
                 }
             }
@@ -126,22 +162,27 @@ void fc_k_box_h_plane_avx512(const uint8_t *src, uint8_t *dst, size_t width,
             dst[x] = box_h_prefix_pixel(src, width, radius, scratch, x);
         }
         x = mid_begin;
-        while (x < mid_end && mid_end - x >= 32u) {
-            __m512i acc = _mm512_setzero_si512();
-            int64_t tap = 0;
+        /* Prefix difference per lane: P[x+i+rad+1] - P[x+i-rad] is the
+           exact window sum (epi32 subtraction wraps modulo 2^32 exactly
+           as the uint32_t scalar prefix difference; the sum itself is
+           at most 33*255 under the radius <= 16 gate above). Loads stay
+           within scratch[0..width]: the chunk lies in the middle, so
+           x+15 < width-rad bounds both prefix indices. The half add and
+           the scalar division are the old expressions. */
+        while (x < mid_end && mid_end - x >= 16u) {
+            __m512i hi_pref =
+                _mm512_loadu_si512((const void *)(scratch + x + rad + 1u));
+            __m512i lo_pref = _mm512_loadu_si512((const void *)(scratch + x - rad));
+            __m512i sums = _mm512_sub_epi32(hi_pref, lo_pref);
+            uint32_t vals[16];
             size_t i = 0u;
-            uint16_t tmp[32];
-            for (tap = -(int64_t)radius; tap <= (int64_t)radius; tap++) {
-                size_t off = (size_t)((int64_t)x + tap);
-                __m256i b = _mm256_loadu_si256((const __m256i *)(src + off));
-                acc = _mm512_add_epi16(acc, _mm512_cvtepu8_epi16(b));
+
+            sums = _mm512_add_epi32(sums, _mm512_set1_epi32((int)(count / 2u)));
+            _mm512_storeu_si512((void *)vals, sums);
+            for (i = 0u; i < 16u; i++) {
+                dst[x + i] = (uint8_t)((uint64_t)vals[i] / count);
             }
-            acc = _mm512_add_epi16(acc, _mm512_set1_epi16((short)(count / 2u)));
-            _mm512_storeu_si512((void *)tmp, acc);
-            for (i = 0u; i < 32u; i++) {
-                dst[x + i] = (uint8_t)((uint64_t)tmp[i] / count);
-            }
-            x += 32u;
+            x += 16u;
         }
         for (; x < width; x++) {
             dst[x] = box_h_prefix_pixel(src, width, radius, scratch, x);
@@ -258,6 +299,24 @@ void fc_k_gauss_h_plane_avx512(const float *src, float *dst, size_t width,
             dst[x] = gauss_h_pixel(src, width, weights, kernel_len, x);
         }
         x = mid_begin;
+        /* Two chunks share each weight broadcast. Each accumulator
+           still adds taps in ascending k order, mul+add unchanged. */
+        while (x < mid_end && mid_end - x >= 32u) {
+            __m512 acc0 = _mm512_setzero_ps();
+            __m512 acc1 = _mm512_setzero_ps();
+            size_t k = 0u;
+
+            for (k = 0u; k < kernel_len; k++) {
+                __m512 w = _mm512_set1_ps(weights[k]);
+                acc0 = _mm512_add_ps(
+                    acc0, _mm512_mul_ps(w, _mm512_loadu_ps(src + (x - left_off) + k)));
+                acc1 = _mm512_add_ps(
+                    acc1, _mm512_mul_ps(w, _mm512_loadu_ps(src + (x + 16u - left_off) + k)));
+            }
+            _mm512_storeu_ps(dst + x, acc0);
+            _mm512_storeu_ps(dst + x + 16u, acc1);
+            x += 32u;
+        }
         while (x < mid_end && mid_end - x >= 16u) {
             __m512 acc = _mm512_setzero_ps();
             size_t k = 0u;
@@ -299,6 +358,22 @@ void fc_k_gauss_v_plane_avx512(const float *src, float *dst, size_t width, size_
                 continue;
             }
             x = 0u;
+            while (width - x >= 32u) {
+                __m512 acc0 = _mm512_setzero_ps();
+                __m512 acc1 = _mm512_setzero_ps();
+                size_t k = 0u;
+
+                for (k = 0u; k < kernel_len; k++) {
+                    size_t ys = y + k - top_off;
+                    const float *p = src + ys * width + x;
+                    __m512 w = _mm512_set1_ps(weights[k]);
+                    acc0 = _mm512_add_ps(acc0, _mm512_mul_ps(w, _mm512_loadu_ps(p)));
+                    acc1 = _mm512_add_ps(acc1, _mm512_mul_ps(w, _mm512_loadu_ps(p + 16u)));
+                }
+                _mm512_storeu_ps(drow + x, acc0);
+                _mm512_storeu_ps(drow + x + 16u, acc1);
+                x += 32u;
+            }
             while (width - x >= 16u) {
                 __m512 acc = _mm512_setzero_ps();
                 size_t k = 0u;

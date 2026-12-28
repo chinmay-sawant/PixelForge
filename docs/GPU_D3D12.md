@@ -586,3 +586,179 @@ D3D12 debug layer; and inject a device removal plus a fence
 timeout to confirm the fallback and the leak-on-timeout path
 behave as written. Until those run green, the Windows path stays
 compile-checked only.
+
+## Wave 10 update: final completeness pass
+
+Wave 10 is the last planned pass over `src/gpu/fc_d3d12.c` before
+Windows runtime validation. It re-audited the descriptor heap, the
+root signature, and the upload and copy stages, and made two code
+changes: an optimisation level for `D3DCompile` and a
+device-removed gate before the upload `Map`. Runtime status is
+unchanged. This code has still never run on Windows. Verification
+is compile-only, under the wave lock file, one translation unit at
+a time. Nothing here is runtime proof.
+
+Descriptor heap sizing checks out, no change beyond a comment.
+The heap is created per call against the cached device
+(`src/gpu/fc_d3d12.c:973`) with exactly two descriptors
+(`NumDescriptors = 2`, `src/gpu/fc_d3d12.c:970`): slot 0 is the SRV
+(root parameter 0) and slot 1 is the UAV (root parameter 1), one
+descriptor each, matching the two root signature ranges
+(`src/gpu/fc_d3d12.c:344` and `src/gpu/fc_d3d12.c:351`). Root
+parameter 2 is five 32-bit constants, which travel in the command
+stream and never occupy a heap slot, so the count is 2 and not 3.
+The increment still comes from `GetDescriptorHandleIncrementSize`
+with a zero increment rejected, and the same increment addresses
+both slots on the CPU side when the views are created and on the
+GPU side when the tables are bound. A comment at the heap
+description now states this arithmetic where the literal `2u`
+sits, so the next reader does not have to re-derive it.
+
+Release ordering against the cached device also checks out. The
+heap stays per call even though the device is cached, because two
+concurrent calls each need their own shader-visible heap. It is
+released in the `done:` cleanup only when `submitted` is clear
+(`src/gpu/fc_d3d12.c:1186`), and `submitted` is set at execute
+time (`src/gpu/fc_d3d12.c:1109`) and cleared only after the fence
+wait completes and the device-removed checks pass
+(`src/gpu/fc_d3d12.c:1160`). So on the success path the fence wait
+finishes before any per-call object, heap included, is released.
+On the timeout path the wait expires with `submitted` still set
+and the cleanup deliberately leaks the per-call allocator, list,
+buffers, heap, and event rather than freeing objects the pending
+GPU work may still reference. That is the documented wave 9 rule
+and it is unchanged. The same conservative leak covers a failed
+`Signal` after execute, a failed `SetEventOnCompletion`, wait
+errors, and the device-removed sentinel exit, all of which reach
+`done:` with `submitted` still set. Failures before submission
+(upload `Map`, list `Reset` or `Close`) reach `done:` with
+`submitted` clear and release normally, which is safe because no
+executed list references the heap yet.
+
+Root signature ordering checks out, no change needed. The builder
+fills `root_params[0]` as the SRV descriptor table
+(`src/gpu/fc_d3d12.c:356`), `root_params[1]` as the UAV descriptor
+table (`src/gpu/fc_d3d12.c:362`), and `root_params[2]` as the
+32-bit constants (`src/gpu/fc_d3d12.c:368`), serializes that order
+with `D3D12SerializeRootSignature` at version 1.0, and creates the
+root signature from the blob on node 0. The ranges bind register 0
+in space 0 for both tables and the constants bind register 0
+(b0) with count `FC_D3D12_PARAM_COUNT`. The command list binds in
+the same order: `SetComputeRootDescriptorTable(0, ...)` for the
+SRV slot, `(1, ...)` for the UAV slot at heap start plus one
+increment, and `SetComputeRoot32BitConstants(2, ...)`
+(`src/gpu/fc_d3d12.c:1072` to `src/gpu/fc_d3d12.c:1076`). Both HLSL
+sources declare `register(b0)`, `register(t0)`, and `register(u0)`
+to match (resize at `src/gpu/fc_d3d12.c:654`,
+`src/gpu/fc_d3d12.c:661`, and `src/gpu/fc_d3d12.c:662`; box blur at
+`src/gpu/fc_d3d12.c:739`, `src/gpu/fc_d3d12.c:746`, and
+`src/gpu/fc_d3d12.c:747`). Parameter order, register binding, and
+bind order agree.
+
+HLSL compile flags changed. `fc_d3d12_compile_shader` passed
+flags `0` before, which is the compiler default optimisation
+level 1. It now passes `FC_D3D12_COMPILE_FLAGS`
+(`src/gpu/fc_d3d12.c:307`), defined as
+`D3DCOMPILE_OPTIMIZATION_LEVEL3` when the header provides it
+(`src/gpu/fc_d3d12.c:130`, 0x8000 in both the SDK and MinGW
+headers) and as `0` otherwise (`src/gpu/fc_d3d12.c:132`), so a
+header without the macro still builds. Level 3 costs more at
+compile time and less at dispatch time. This backend compiles
+each kernel at most once per process because the pipeline states
+are cached, so that cost is paid once and the faster shader is
+reused on every later call. No debug flag is set. This path only
+ships optimised pipelines for opportunistic CPU fallback, and
+debug info would need a symbol path to be useful. The effect
+flags argument stays `0`.
+
+Device removal during upload and copy now has an explicit gate.
+Before wave 10 the only `GetDeviceRemovedReason` check sat after
+the fence wait. The upload path relied on the `Map` HRESULT alone:
+correct, because a removed device fails `Map` and the code checks
+it, but a cached device that died between buffer creation and the
+`Map` would still be caught only there. A small helper,
+`fc_d3d12_device_removed` (`src/gpu/fc_d3d12.c:837`), wraps the
+check, and it now runs at two points: before the upload `Map`,
+where nothing is submitted yet so the cleanup path releases
+per-call objects safely (`src/gpu/fc_d3d12.c:1018`), and after
+the bounded fence wait before the readback `Map`
+(`src/gpu/fc_d3d12.c:1156`), replacing the inline call. The audit
+behind it, stage by stage:
+
+- Every creation call is checked and a failure returns
+  `FC_ERR_UNSUPPORTED` through the unchanged status initialiser:
+  factory and adapter and device in the cache build, queue, fence,
+  root signature, both pipelines, per-call allocator and list,
+  all four buffers, the descriptor heap, and the descriptor
+  increment (zero rejected).
+- Both `Map` calls are checked, upload (`src/gpu/fc_d3d12.c:1021`)
+  and readback (`src/gpu/fc_d3d12.c:1165`), and a NULL mapping is
+  rejected alongside a failed HRESULT. A device removed between
+  the post-fence check and the readback `Map` still fails here.
+- `Reset`, `Close`, `Signal`, `SetEventOnCompletion`, and every
+  `WaitForSingleObject` result are checked. `Signal` runs after
+  execute, so its failure deliberately takes the leak path.
+- The recording calls have no HRESULT to check: `CopyBufferRegion`
+  (upload copy and readback copy), the resource barriers, the root
+  binds, `SetDescriptorHeaps`, `SetPipelineState`, and `Dispatch`
+  all return `void`. Removal during recorded work surfaces at
+  `Signal` or at the bounded fence wait, where a completed value
+  of `UINT64_MAX` is rejected as the device-removed sentinel on
+  top of the helper check. The view creation calls are also void;
+  they run on buffers that were just created successfully and
+  before the new pre-`Map` gate, so a removal landing there is
+  caught at the gate or at the `Map` HRESULT instead of reaching
+  submission on a dead device.
+
+Error mapping is unchanged. Every failure above returns
+`FC_ERR_UNSUPPORTED` so `fc_accel` falls back to the CPU path,
+and argument validation still returns `FC_ERR_INVALID_ARG` before
+any D3D12 object exists. A device removed mid-process poisons the
+latched cache: later calls now fail fast at the pre-`Map` gate (or
+earlier, at buffer creation) and fall back with correct results.
+That is the accepted behaviour for an opportunistic backend.
+
+Verification for wave 10 ran under the lock file used for all
+wave builds, compile-only, no execution.
+
+- MinGW-w64 gcc with the real `<d3d12.h>`, `-std=c17 -Wall -Wextra
+  -Wpedantic -Wshadow -Wformat=2 -Wconversion -Wsign-conversion
+  -Werror -DFC_GPU_ENABLED`, compiles clean. This covers the
+  `_WIN32` branch, new gate and compile flags included.
+- Linux gcc and clang compile the stub branch clean with and
+  without `-DFC_GPU_ENABLED`, under the same warning flags.
+- clang-tidy on the Linux stub configuration exits 0 with no
+  warnings in this file (all generated warnings are in system
+  headers and suppressed). It parses the stub branch only, so the
+  MinGW compile above remains the proof for the Windows branch;
+  no tidy configuration for the MinGW target exists on this host.
+- clang-format reports only pre-existing violations on lines this
+  pass did not touch. Nothing was reformatted.
+
+Remaining Windows runtime steps, in order. Nothing below has run
+yet, and the backend stays compile-checked only until they pass:
+
+1. Build under MSVC with `/W4 /permissive-` and `/WX` when
+   `FC_WERROR` is on. MinGW acceptance does not prove MSVC
+   acceptance.
+2. Run both kernels on real Windows hardware (or a D3D12-capable
+   software adapter) so `D3DCompile` at optimisation level 3,
+   pipeline creation, dispatch, and readback execute for real.
+   Assert pixels match the CPU result within the documented
+   plus-or-minus 2 tolerance and that `backend_used` reports
+   `FC_DEVICE_D3D12` when the device probe succeeds, so a silent
+   permanent fallback cannot masquerade as a pass.
+3. Validate a recorded command list under the D3D12 debug layer
+   with GPU validation on. This is the check that would catch a
+   wrong barrier state, a bad descriptor table bind, or a root
+   signature mismatch that a successful dispatch hides.
+4. Hammer `fc_accel` resize and box blur from several threads at
+   once, so concurrent calls race the cache lock, the one-time
+   pipeline builds, the submission lock, and the shared fence
+   counter, and confirm results stay correct with no device
+   removal or leaked per-call object on the success path.
+5. Inject a device removal (forced adapter reset) and a fence
+   timeout, and confirm the fallback returns correct CPU results,
+   the pre-`Map` gate and sentinel checks fire, and the
+   leak-on-timeout path behaves as written without crashing on
+   the next call.

@@ -640,7 +640,16 @@ static int flacenc_quantize_lpc(const double *real_coeffs, uint32_t order, uint3
    header (8), warm-up samples, and for LPC the precision/shift/coefficient
    fields. A per-sample lower bound sum(max(1, bitlen(folded))) -- no Rice
    parameter or escape width codes a sample in fewer bits -- prunes
-   candidates that provably cannot beat *best_bits_io. */
+   candidates that provably cannot beat *best_bits_io. The bound adds the
+   4-bit minimum partition parameter field (method 0 has at least one
+   partition). Inside a partition order, a partition left to cost needs at
+   least its parameter bits plus one bit per sample, so the search also
+   prunes when the running total plus those minima for the current and
+   remaining partitions reaches *best_bits_io. Every residual encoding
+   costs at least that much, so a pruned (partition order, method) pair
+   could not have produced a total below *best_bits_io. The winning
+   candidate and the strict-less-than update stay the same as a full
+   search. */
 static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *folded,
                                         uint32_t blocksize, uint32_t order, uint64_t header_bits,
                                         int is_lpc, const int32_t *lpc_coeffs,
@@ -648,7 +657,7 @@ static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *fo
                                         uint64_t *best_bits_io, flacenc_choice_t *choice)
 {
     uint32_t nres = (blocksize > order) ? (blocksize - order) : 0u;
-    uint64_t lower = header_bits + 6u;
+    uint64_t lower = header_bits + 6u + 4u;
     uint32_t i = 0;
     uint32_t po = 0;
 
@@ -692,6 +701,26 @@ static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *fo
                 uint64_t best_part_bits = UINT64_MAX;
                 flacenc_part_t best_part;
                 uint32_t rawbits = 0;
+                uint32_t samples_before =
+                    (part == 0u) ? 0u : ((base - order) + (part - 1u) * base);
+                uint32_t samples_after = nres - samples_before - count;
+                uint64_t min_after = (uint64_t)(npart - part - 1u) * (uint64_t)param_bits +
+                                     (uint64_t)samples_after;
+                uint64_t this_min = (uint64_t)param_bits + (uint64_t)count;
+                uint64_t remaining_budget = 0;
+                uint64_t part_limit = 0;
+
+                if (total >= *best_bits_io) {
+                    valid = 0;
+                    break;
+                }
+                remaining_budget = *best_bits_io - total;
+                if (this_min >= remaining_budget ||
+                    min_after >= remaining_budget - this_min) {
+                    valid = 0;
+                    break;
+                }
+                part_limit = remaining_budget - min_after;
 
                 // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memset(&best_part, 0, sizeof(best_part));
@@ -729,15 +758,19 @@ static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *fo
                         hi_p = 0;
                     }
                     for (p = lo_p; p <= hi_p; p++) {
+                        uint64_t limit =
+                            (best_part_bits < part_limit) ? best_part_bits : part_limit;
                         uint64_t bits = (uint64_t)param_bits;
+                        int complete = 1;
                         for (s = 0; s < count; s++) {
                             uint64_t q = folded[start + s] >> (uint32_t)p;
                             bits += q + 1u + (uint64_t)p;
-                            if (bits >= best_part_bits) {
+                            if (bits >= limit) {
+                                complete = 0;
                                 break;
                             }
                         }
-                        if (bits < best_part_bits) {
+                        if (complete && bits < best_part_bits) {
                             best_part_bits = bits;
                             best_part.is_escape = 0;
                             best_part.param = (uint32_t)p;
@@ -756,6 +789,11 @@ static void flacenc_eval_rice_candidate(const int64_t *resid, const uint64_t *fo
                     }
                 }
                 if (best_part_bits == UINT64_MAX) {
+                    valid = 0;
+                    break;
+                }
+                if (best_part_bits >= remaining_budget ||
+                    min_after >= remaining_budget - best_part_bits) {
                     valid = 0;
                     break;
                 }
@@ -1084,6 +1122,19 @@ static uint32_t flacenc_stereo_channel_bps(uint32_t bps, uint32_t mode, uint32_t
     return bps;
 }
 
+/* Lower bound on the total_bits any subframe choice can report for one
+   channel of this blocksize. Verbatim costs 8 + blocksize*bps with bps at
+   least 8. A Rice choice costs a header of at least 8 bits, the 6 method
+   and partition bits, at least one 4-bit partition parameter, and at
+   least one bit per residual sample. Order is at most 12, so at least
+   blocksize-12 samples remain when blocksize exceeds 12. That gives
+   blocksize+6. At or below 12 the no-residual header case can cost as
+   little as the 8-bit subframe header, so the bound is 8 there. */
+static uint64_t flacenc_min_subframe_bits(uint32_t blocksize)
+{
+    return (blocksize <= 12u) ? 8u : (uint64_t)blocksize + 6u;
+}
+
 static void flacenc_transform_stereo(const int64_t *planar, uint32_t blocksize, uint32_t mode,
                                      int64_t *trans)
 {
@@ -1132,6 +1183,7 @@ static fc_status_t flacenc_write_frame(fc_buffer_t *frame, const int64_t *planar
         static const uint32_t modes[] = {FLACENC_CH_INDEP, FLACENC_CH_MID_SIDE,
                                          FLACENC_CH_LEFT_SIDE, FLACENC_CH_SIDE_RIGHT};
         uint64_t best_total = UINT64_MAX;
+        uint64_t min_subframe_bits = flacenc_min_subframe_bits(blocksize);
         size_t mi = 0;
 
         if (trans == NULL) {
@@ -1140,19 +1192,39 @@ static fc_status_t flacenc_write_frame(fc_buffer_t *frame, const int64_t *planar
         for (mi = 0; mi < sizeof(modes) / sizeof(modes[0]); mi++) {
             uint32_t mode = modes[mi];
             flacenc_choice_t cand[2];
+            uint64_t budget0 = UINT64_MAX;
             uint64_t budget1 = UINT64_MAX;
             uint64_t mode_total = 0;
+
+            /* A mode replacing the current best needs a two-channel total
+               below best_total, and each channel costs at least
+               min_subframe_bits. So a mode cannot win once best_total is
+               at most twice that bound. When it can still win, channel 0
+               must cost less than best_total minus the channel 1 bound.
+               Passing that tighter budget only prunes channel 0 choices
+               that could not win the mode. Mode order and the strict
+               less-than update stay as they were, so ties keep the
+               first mode that reached the total. */
+            if (best_total != UINT64_MAX && best_total <= 2u * min_subframe_bits) {
+                continue;
+            }
+            if (best_total != UINT64_MAX) {
+                budget0 = best_total - min_subframe_bits;
+            }
 
             // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
             memset(cand, 0, sizeof(cand));
             flacenc_transform_stereo(planar, blocksize, mode, trans);
             st =
                 flacenc_choose_subframe(trans, blocksize, flacenc_stereo_channel_bps(bps, mode, 0u),
-                                        best_total, resid, folded, &cand[0]);
+                                        budget0, resid, folded, &cand[0]);
             if (st != FC_OK) {
                 return st;
             }
             if (best_total != UINT64_MAX && cand[0].total_bits >= best_total) {
+                continue;
+            }
+            if (budget0 != UINT64_MAX && cand[0].total_bits >= budget0) {
                 continue;
             }
             if (best_total != UINT64_MAX) {

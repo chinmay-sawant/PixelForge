@@ -49,7 +49,14 @@
  * the kernel, and only then falls back to compiling the embedded
  * source. No build step here produces a .metallib yet, so on hosts
  * whose bundle has no default library that first step simply
- * misses and the embedded source is compiled as before.
+ * misses and the embedded source is compiled as before. Wave 10
+ * refines that chain: when newDefaultLibrary returns nil, cache
+ * creation probes the main bundle's library
+ * (newDefaultLibraryWithBundle:error:, then a responds-guarded
+ * NSBundle defaultLibrary) before compiling the source, and
+ * fc_metal_mps_probe() loadability-checks the MetalPerformanceShaders
+ * classes as a skeleton for a future MPS encode path that this
+ * wave deliberately does not wire (see docs/GPU_METAL.md wave 10).
  */
 
 #include <stddef.h>
@@ -185,6 +192,37 @@ static void fc_metal_send_void0(fc_objc_id_t obj, const char *name)
     }
 }
 
+/* One-SEL-argument predicate send (respondsToSelector: and kin),
+ * returning the BOOL result as its low byte. Deliberately the
+ * direct variadic objc_msgSend rather than a typed function
+ * pointer routed through memcpy (see fc_metal_msgsend_raw): the
+ * argument is a pointer-sized SEL and the result byte sits in the
+ * low byte of the return register, so the variadic call is
+ * ABI-exact here and adds no bounded-copy site. Wave 10 uses this
+ * to guard every selector that is not present on older/newer OS
+ * versions: sending an unimplemented selector raises instead of
+ * returning nil, so a probed selector is the only safe way to
+ * attempt a deprecated or version-gated API. */
+static unsigned char fc_metal_send_bool_sel(fc_objc_id_t obj, const char *name,
+                                            const char *arg_name)
+{
+    if (obj == NULL || name == NULL || arg_name == NULL) {
+        return (unsigned char)0;
+    }
+    return (unsigned char)(uintptr_t)objc_msgSend(obj, fc_metal_sel(name),
+                                                  fc_metal_sel(arg_name));
+}
+
+static unsigned char fc_metal_responds(fc_objc_id_t obj, const char *name)
+{
+    return fc_metal_send_bool_sel(obj, "respondsToSelector:", name);
+}
+
+static unsigned char fc_metal_instances_respond(fc_objc_id_t cls, const char *name)
+{
+    return fc_metal_send_bool_sel(cls, "instancesRespondToSelector:", name);
+}
+
 /* Release a +1 (create-rule) object. Autoreleased (+0) temporaries
  * -- NSStrings built here, the command buffer, the compute encoder,
  * NSError objects -- are deliberately NOT released through this:
@@ -196,6 +234,14 @@ static void fc_metal_release(fc_objc_id_t obj)
     if (obj != NULL) {
         (void)objc_msgSend(obj, fc_metal_sel("release"));
     }
+}
+
+/* +1 retain, normalising a +0 getter result (wave 10's probed
+ * NSBundle defaultLibrary) into the +1 ownership every library
+ * local in the cache carries. Nil-safe via fc_metal_send_id0. */
+static fc_objc_id_t fc_metal_retain(fc_objc_id_t obj)
+{
+    return fc_metal_send_id0(obj, "retain");
 }
 
 /* Autorelease pool bracketing one Metal run, so +0 objects created
@@ -331,10 +377,122 @@ static fc_objc_id_t fc_metal_new_library(fc_objc_id_t device, const char *source
  * must release it when it does not. The selector takes no error
  * out-param, so a miss here is silent by design and the embedded
  * source compile below remains the path whose error gets recorded
- * in fc_metal_last_error. */
+ * in fc_metal_last_error. Wave 10 guards the send with
+ * respondsToSelector:: newDefaultLibrary is deprecated in favour
+ * of newDefaultLibraryWithBundle:error:, and if a future OS
+ * removes it, an unguarded send would raise rather than miss.
+ * Guarded, a device that no longer answers simply yields nil here
+ * and the bundle attempt below (then the source compile) runs. */
 static fc_objc_id_t fc_metal_new_default_library(fc_objc_id_t device)
 {
+    if (device == NULL || fc_metal_responds(device, "newDefaultLibrary") == 0) {
+        return NULL;
+    }
     return fc_metal_send_id0(device, "newDefaultLibrary");
+}
+
+/* Wave 10 bundle refinement (+1 on success, nil on any miss).
+ * Cache creation attempts this only when newDefaultLibrary
+ * returned nil, before the embedded-source compile. The documented
+ * modern replacement is newDefaultLibraryWithBundle:error:
+ * (macOS 10.13+ / iOS 11+), sent with the main bundle; it is a
+ * new* selector, so its result is +1 and follows the same
+ * release-on-miss / cache-retain-on-hit discipline as every other
+ * library local. Its error out-param is deliberately discarded
+ * (the +0 NSError is pool-drained by the caller): a bundle miss
+ * is silent here exactly like a newDefaultLibrary miss, and the
+ * source compile that follows remains the recorded path. Every
+ * step is responds-guarded and nil-checked, so an OS without the
+ * selector, a missing NSBundle class, or a nil main bundle all
+ * collapse to nil and the source compile. The NSBundle
+ * defaultLibrary getter named in the wave 10 brief is probed
+ * second, likewise guarded: getters return +0, so a hit is
+ * normalised to +1 through fc_metal_retain() before returning.
+ * The main bundle itself is the +0 singleton NSBundle returns;
+ * it is never released here and is reclaimed by the caller's
+ * pool drain. */
+static fc_objc_id_t fc_metal_new_bundle_default_library(fc_objc_id_t device)
+{
+    fc_objc_id_t bundle_cls = NULL;
+    fc_objc_id_t bundle = NULL;
+    fc_objc_id_t library = NULL;
+    fc_objc_id_t error = NULL;
+
+    if (device == NULL) {
+        return NULL;
+    }
+    bundle_cls = objc_getClass("NSBundle");
+    if (bundle_cls == NULL || fc_metal_responds(bundle_cls, "mainBundle") == 0) {
+        return NULL;
+    }
+    bundle = fc_metal_send_id0(bundle_cls, "mainBundle");
+    if (bundle == NULL) {
+        return NULL;
+    }
+    if (fc_metal_responds(device, "newDefaultLibraryWithBundle:error:") != 0) {
+        library = objc_msgSend(device, fc_metal_sel("newDefaultLibraryWithBundle:error:"),
+                               bundle, &error);
+        if (library != NULL) {
+            return library; /* +1, new* create rule */
+        }
+    }
+    if (fc_metal_responds(bundle, "defaultLibrary") != 0) {
+        library = fc_metal_send_id0(bundle, "defaultLibrary"); /* +0 getter */
+        if (library != NULL) {
+            return fc_metal_retain(library); /* normalise to +1 */
+        }
+    }
+    return NULL;
+}
+
+/* Wave 10 MPS probe skeleton -- deliberately probe only, no
+ * encode. Returns non-zero only when the
+ * MetalPerformanceShaders framework loads, both kernel classes
+ * register, and each class's instances answer the encode and
+ * creation selectors an encode path would send
+ * (MPSImageLanczosScale: initWithDevice:; MPSImageGaussianBlur:
+ * initWithDevice:sigma:; both:
+ * encodeToCommandBuffer:sourceTexture:destinationTexture:).
+ * The framework handle is never dlclosed, mirroring the Metal
+ * framework handle in fc_metal_create_system_device(): classes
+ * (and any future instances) live in that image for the process
+ * lifetime. Creates no retained objects and no pool temporaries
+ * beyond the selectors' interned names, so it is safe to call
+ * inside fc_metal_run_rgba()'s pool. The full texture/encode
+ * design and the reasons it is not wired yet (Gaussian blur is
+ * not box blur; Lanczos still early-returns UNSUPPORTED; the
+ * pixel-format enum and MTLRegion-by-value ABI cannot be
+ * verified without an SDK) are recorded in docs/GPU_METAL.md
+ * wave 10. Until that wiring exists a successful probe changes
+ * nothing observable except the internal last-error note at the
+ * call site, and every run still falls back to CPU. */
+static int fc_metal_mps_probe(void)
+{
+    void *handle = dlopen("/System/Library/Frameworks/MetalPerformanceShaders.framework/"
+                          "MetalPerformanceShaders",
+                          RTLD_NOW | RTLD_LOCAL);
+    fc_objc_id_t lanczos = NULL;
+    fc_objc_id_t gaussian = NULL;
+
+    if (handle == NULL) {
+        return 0;
+    }
+    lanczos = objc_getClass("MPSImageLanczosScale");
+    gaussian = objc_getClass("MPSImageGaussianBlur");
+    if (lanczos == NULL || gaussian == NULL) {
+        return 0;
+    }
+    if (fc_metal_instances_respond(lanczos, "initWithDevice:") == 0 ||
+        fc_metal_instances_respond(gaussian, "initWithDevice:sigma:") == 0 ||
+        fc_metal_instances_respond(lanczos,
+                                   "encodeToCommandBuffer:sourceTexture:"
+                                   "destinationTexture:") == 0 ||
+        fc_metal_instances_respond(gaussian,
+                                   "encodeToCommandBuffer:sourceTexture:"
+                                   "destinationTexture:") == 0) {
+        return 0;
+    }
+    return 1;
 }
 
 static fc_objc_id_t fc_metal_new_function(fc_objc_id_t library, const char *name)
@@ -828,7 +986,14 @@ static size_t fc_metal_threadgroup_side(fc_objc_id_t pipeline)
 /* is cached as a NULL slot -- pthread_once does not retry -- so a  */
 /* host with no usable Metal device keeps returning                */
 /* FC_ERR_UNSUPPORTED (CPU fallback) instead of recompiling a        */
-/* failing library on every call. Creation runs in its own          */
+/* failing library on every call. Wave 10 latching interaction:      */
+/* this also freezes the wave 9/10 library search -- a default or    */
+/* bundle library that only became available after the first         */
+/* (failed or source-compiled) creation is never consulted again     */
+/* in this process. Accepted: a bundle's metallib is fixed at        */
+/* launch, a successful source compile makes a later library moot,   */
+/* and a latched failure is a correct CPU fallback, never a wrong    */
+/* result. See docs/GPU_METAL.md wave 10. Creation runs in its own   */
 /* autorelease pool so every +0 temporary (NSStrings, NSError) is   */
 /* reclaimed before the +1 results move into the cache; on any      */
 /* failure path the partially created +1 objects are released       */
@@ -837,8 +1002,10 @@ static size_t fc_metal_threadgroup_side(fc_objc_id_t pipeline)
 /* The last Metal error (compile/pipeline failure) is copied into   */
 /* fc_metal_last_error before the pool drains. It is internal only: */
 /* no public or internal-header accessor exists. The buffer is      */
-/* written only inside the pthread_once creations, but the resize   */
-/* and blur creations have separate once objects and can run        */
+/* written inside the pthread_once creations, and (wave 10) by    */
+/* the MPS-probe note in fc_metal_run_rgba() when a pipeline is    */
+/* unavailable but MPS classes load; the resize and blur          */
+/* creations have separate once objects and can run                */
 /* concurrently on two threads, so two failing creations could      */
 /* otherwise write the buffer at the same time. Each note is        */
 /* therefore composed in a stack buffer and published under         */
@@ -968,13 +1135,24 @@ static void fc_metal_init_pipeline_cache(int slot)
         return; /* note already recorded by the device init */
     }
     pool = fc_metal_pool_begin();
-    /* Library fallback chain (wave 9). A precompiled default library
-     * that actually holds this kernel wins and skips the runtime
-     * MSL compile; anything else (no default library, or an
-     * unrelated one without the kernel) releases it and falls
-     * through to compiling the embedded source, whose NSError is
-     * the one recorded in fc_metal_last_error. Only a function
-     * found in the default library counts as using it. */
+    /* Library fallback chain (wave 9, refined wave 10). A
+     * precompiled default library that actually holds this kernel
+     * wins and skips the runtime MSL compile; anything else (no
+     * default library, or an unrelated one without the kernel)
+     * releases it and falls through to compiling the embedded
+     * source, whose NSError is the one recorded in
+     * fc_metal_last_error. Only a function found in the default
+     * library counts as using it. Wave 10 inserts the bundle
+     * attempt between the two: it runs only when
+     * newDefaultLibrary returned nil (a function miss in a
+     * non-nil default library is not retried through the bundle,
+     * because the main-bundle library is the same metallib the
+     * miss just searched). A bundle hit sets the same
+     * used_default_library flag, so the pipeline-failure retry
+     * below covers it identically; its miss stays silent, like
+     * the wave 9 default-library miss. (Latching note: whichever
+     * path wins, pthread_once freezes the result for the process
+     * -- see the cache comment and docs/GPU_METAL.md wave 10.) */
     library = fc_metal_new_default_library(fc_metal_cached_device);
     if (library != NULL) {
         function = fc_metal_new_function(library, kernel_name);
@@ -983,6 +1161,18 @@ static void fc_metal_init_pipeline_cache(int slot)
             library = NULL;
         } else {
             used_default_library = 1;
+        }
+    }
+    if (library == NULL) {
+        library = fc_metal_new_bundle_default_library(fc_metal_cached_device);
+        if (library != NULL) {
+            function = fc_metal_new_function(library, kernel_name);
+            if (function == NULL) {
+                fc_metal_release(library);
+                library = NULL;
+            } else {
+                used_default_library = 1;
+            }
         }
     }
     if (library == NULL) {
@@ -1173,6 +1363,23 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
      * in fc_metal_last_error: fall back via UNSUPPORTED. */
     pipeline = fc_metal_cached_pipeline_for(kernel_name);
     if (pipeline == NULL) {
+        /* Pipeline creation failed or no device (already noted in
+         * fc_metal_last_error at cache creation; the device slot
+         * is only read here, never created). Wave 10 MPS skeleton:
+         * on a device-present host, probe whether the MPS classes
+         * an encode path would need are loadable at all. A
+         * successful probe is noted for the internal diagnostic
+         * and nothing more -- the encode/texture path is
+         * deliberately not wired (see fc_metal_mps_probe() and the
+         * wave 10 doc), so this run still falls back below. A
+         * failed probe leaves the cache-creation note untouched.
+         * The probe runs per failed call until that wiring caches
+         * it; dlopen of an already-loaded image is a dyld cache
+         * hit, and the note publish is mutex-locked. */
+        if (fc_metal_cached_device != NULL && fc_metal_mps_probe() != 0) {
+            fc_metal_note_error("metal MPS available; encode path not wired (wave 10)",
+                                NULL);
+        }
         goto done;
     }
     device = fc_metal_cached_device; /* borrowed; set before pipeline */

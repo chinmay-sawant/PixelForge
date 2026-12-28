@@ -40,3 +40,22 @@ notices are suppressed per-site, and the CI tidy job is still
 continue-on-error (enforcement gap, not a findings gap). The
 external-review item stays unticked: docs/EXTERNAL_REVIEW.md is a
 handoff package with self-checks, not an external report.
+
+Wave 10 note: the static-analysis item stays ticked, with no
+regression found. Agent 8 reran clang-tidy narrowed to the six GPU
+files wave 10 changed (`fc_metal.c`, `fc_d3d12.c`, `fc_vaapi.c`,
+`fc_d3d11va.c`, `fc_videotoolbox.c`, `fc_mediacodec.c`) and each
+read 0 warnings in the final stable pass at 10:26 on 2026-12-28,
+with syntax-only gcc compiles of the same six files clean in both
+GPU configurations (docs/STATIC_ANALYSIS.md section 7). cppcheck
+did not rerun in this narrowed pass, so the wave-9 whole-tree final
+(zero at error, warning, portability, and performance severity)
+stands as the cppcheck record. The recorded limits are unchanged:
+the Apple, Windows, and Android bodies are platform-guarded, so
+Linux tidy runs check their stub paths; the forced-Apple Metal
+pass was not rerun; and the CI tidy job is still non-failing. The
+external-review item stays unticked: agent 9 updated the handoff
+package in `docs/EXTERNAL_REVIEW.md` (corpus count corrected to
+186 files, suppression count refreshed to 92 entries, the new
+`scripts/run_helgrind.sh` wrapper documented), but no outside
+reviewer has reported and no external report exists.

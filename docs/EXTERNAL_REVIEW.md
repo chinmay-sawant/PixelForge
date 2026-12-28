@@ -297,9 +297,16 @@ for f in fuzz/corpus/mp4*; do
 done
 ```
 
-The corpus holds 36 seed files, valid files plus `*_trunc` and
-`*_trunc20` cuts of each, made with ffmpeg 7.0.2 on 2026-12-28.
-`fuzz/corpus/README.md` lists how each seed was made. For a sanitizer
+The corpus holds 186 seed files. The first 36 are the original named
+seeds, valid files plus `*_trunc` and `*_trunc20` cuts of each, made
+with ffmpeg 7.0.2 on 2026-12-28. The other 150 are grown corpus units
+merged back in wave 7, 50 each with `aud_`, `img_`, and `vid_`
+prefixes. `fuzz/corpus/README.md` lists how the original seeds were
+made. Its list does not cover the grown units. The loops above match
+the original named seeds by format prefix. Replay the grown units
+too, through the harness that owns their prefix (`aud_` to audio,
+`img_` to decoders, `vid_` to video), or through all three harnesses
+as section 6.2 did. For a sanitizer
 replay, link the standalone harness against a sanitizer library build
 from section 2.2 and compile the harness with the same sanitizers.
 
@@ -328,10 +335,13 @@ they ran. Section 3 records a `src/core` spot check only.
 
 `cppcheck` with the suppression file at the repo root. The file was
 absent when this package was first written in wave 7. It has since
-landed. `cppcheck_suppressions.txt` now sits at the repo root with 84
-entries, and `docs/STATIC_ANALYSIS.md` section 2 records how it was
-generated and section 4 gives the exact sweep command used here. The
-wave 9 presence check is in section 6.2. A reviewer still needs a
+landed and was regenerated in wave 9. `cppcheck_suppressions.txt`
+now sits at the repo root with 92 entries, 87 `unusedFunction` entries
+and 5 glob entries for GCC SIMD headers, in a 192 line file.
+`docs/STATIC_ANALYSIS.md` section 2 records how the file was first
+generated, its wave 9 section records the regeneration, and section 4
+gives the exact sweep command used here. Section 7 is the wave 10
+update to these counts. A reviewer still needs a
 `cppcheck` binary on the review host to run the command below.
 
 ```sh
@@ -350,6 +360,21 @@ suppressions and compare counts against a run that used them.
 Commands from `docs/HELGRIND.md`, for a machine where valgrind works.
 The build must be plain Debug with no sanitizers, because helgrind
 needs an uninstrumented binary.
+
+The script `scripts/run_helgrind.sh` wraps these commands. It runs a
+small pthread program with no project code under helgrind first. If
+that mini gate does not finish with `ERROR SUMMARY: 0 errors from 0
+contexts`, the script exits 2 and never runs the real test binaries.
+Run it first on the review host. A mini gate failure means the host
+valgrind and glibc pairing is broken, and no helgrind result from that
+host counts.
+
+```sh
+sudo apt-get install -y valgrind libc6-dbg
+scripts/run_helgrind.sh
+```
+
+The manual form, which is what the script runs after the gate:
 
 ```sh
 sudo apt-get install -y valgrind libc6-dbg
@@ -985,3 +1010,134 @@ clean rerun, a second internal review, or adoption of the register as
 closed does not tick the item. That still holds. The external report
 file at `docs/EXTERNAL_REVIEW_REPORT.md` does not exist today, and no
 external reviewer has been assigned through this package.
+
+## 7. Wave 10 readiness update
+
+This section was added after the wave 9 re-check in section 6. It adds
+wave 9 and wave 10 status rows to the register, records a fresh-clone
+kit sanity check, and restates the readiness verdict. It is an
+internal update by a project agent. It is not external evidence, and
+section 5 does not count it toward the external review item.
+
+Method. Reads, `ls`, and `grep` only, plus one syntax check,
+`bash -n scripts/run_helgrind.sh`. No build, test, benchmark, or fuzz
+run happened in this update. Two polled inputs had not landed at the
+last poll on 2026-12-28 at 10:23 IST. `docs/STATIC_ANALYSIS.md` had no
+wave 10 section, and `docs/FUZZ_CAMPAIGN.md` had no wave 9 section.
+The rows below mark both as pending instead of guessing at results.
+`scripts/run_helgrind.sh` landed during wave 10 and was present at
+that poll. The syntax check passes. The script was not executed, per
+the wave 10 rules.
+
+### 7.1 Register rows added and updated
+
+| ID | Finding or evidence item | Status | Evidence and where |
+| --- | --- | --- | --- |
+| W10-1 | Static analysis final evidence, wave 9. Whole-tree clang-tidy and cppcheck sweeps in `docs/STATIC_ANALYSIS.md` section 6. | Evidence recorded, with limits | Tidy reads 0 user-code warnings across all 102 C files under `src/` and `tools/` with GPU OFF and with GPU ON. The first wave 9 runs read 264 warnings OFF and 276 ON. Fixes in that pass brought both to 0. cppcheck final run reads 286 findings, 168 style and 118 information, and 0 at error, warning, portability, and performance severity. The preliminary run with no suppressions read 383, with every error, warning, and portability finding inside GCC's own SIMD headers and none in project code. Suppressions were regenerated to 87 `unusedFunction` entries plus 5 GCC header globs, with 0 unmatched. The `NOLINTNEXTLINE` recount in that section is 367 lines. A wave 10 recount with `grep -rn NOLINTNEXTLINE src tools` matched 367 at check time, then read 368 minutes later as other wave 10 agents edited the tree. Treat the live count as drifting and recount it on the reviewed commit. Limits that stay attached to the zero. Platform-guarded GPU bodies tidy as stubs on Linux in both configurations. The forced-Apple pass on `src/gpu/fc_metal.c` was not rerun, so its 17 bounded-copy notices and 2 include-cleaner false positives from section 1 of that document still stand. The Windows branch casts in `src/gpu/fc_vulkan.c` were applied by inspection and not compiled on this host. CI still runs tidy as `continue-on-error` with an empty `WarningsAsErrors`, so the zero is a recorded standard and not an enforced gate. `docs/STATIC_ANALYSIS.md` suggests ticking the Phase 11 static analysis item under its first reading, where warnings mean error and warning severity. That disposition belongs to integration. Under its second reading, where every severity counts, the item stays open until the classified style and information remainder is cleared by its owners. |
+| W10-2 | Wave 10 narrowed static recheck, promised after the wave 9 GPU edits settled. | Pending | No wave 10 section exists in `docs/STATIC_ANALYSIS.md` at the last poll for this update. The file ends at its wave 9 assessment, which says to rerun both tidy sweeps once after the GPU owners' final edits land, since those files were moving during the early sweep. Until that recheck lands, cite W10-1 as the static evidence and name the rerun as still owed. Do not cite a wave 10 recheck as done. |
+| W10-3 | Fuzz campaign results since wave 8. A wave 9 campaign section in `docs/FUZZ_CAMPAIGN.md` was expected from the wave 9 fuzz agent. | Pending for wave 9. Wave 8 evidence recorded | No wave 9 section exists in `docs/FUZZ_CAMPAIGN.md` at the last poll for this update. The latest recorded campaign there is wave 8, 60 seconds per target with the full instrument build and PoC inputs added as a second corpus. It found no crash, leak, OOM, or timeout artifact. Runs were 1,124,856 for decoders, 3,390 for audio, and 9,991 for video. Row R29 stays as the wave 6 record, and the wave 8 section extends the same clean pattern. Neither closes parser risk. The wave 9 campaign results are pending. A reviewer should use the section 2.3 commands and the full instrument build method in `docs/FUZZ_CAMPAIGN.md` on their own host, and record durations and final stats per section 2.8. |
+| W10-4 | 32-bit build validation, wave 8 agent 17, in `docs/BUILD32.md`. Whether the wave 8 overflow fixes hold when `size_t` is 32 bits. | Recorded for six targets. One residual stays open | A real 32-bit build ran from an extracted sysroot, because the host has no multilib. All six requested targets built with zero warnings as ELF32 Intel 80386 binaries and exited 0. The targets are `fc_h264`, `fc_h264_p`, `fc_mp4`, `fc_mkv`, `fc_memory`, and `fc_png_deflate`. The wave 8 probes for findings 1, 2, and 12 passed at 32 bits. The one new residual is row R25, the bit reader `len * 8u` length test wrapping past a 512 MiB payload on 32-bit. `docs/BUILD32.md` ranks six further items below it, from caller-trusted P-decoder helpers to Windows 32-bit paths that stayed untested on this Linux host. The test binaries carry the extracted sysroot loader path, so they only run on the rig that built them. That is a test rig limit, not a code finding. R25 stays open for 32-bit builds. The 64-bit builds the project ships are unaffected. |
+| W10-5 | Helgrind final verdict, waves 5 to 9, in `docs/HELGRIND.md`, plus the wave 10 runner script. | Closed as a host diagnosis. Open as helgrind evidence | No route produced a completed helgrind run with lock tracking on this host. Dynamic binaries abort at the first `pthread_join` under valgrind 3.18.1, 3.24.0, 3.26.0, and 3.28.1, with matched and mismatched debuginfo, and nested under qemu. A 29 line mini reproducer with no project code aborts the same way, which settles the cause on the host and glibc pairing. Static routes complete only by removing the pthread entry points helgrind intercepts. The wave 9 musl static runs ended with `ERROR SUMMARY` lines and exit 99, with every lockset empty. They prove nothing and the static route should not be retried. The race evidence the project holds is from other tools. DRD ran both thread pool binaries to completion in wave 7 with `ERROR SUMMARY: 0 errors from 0 contexts`. ThreadSanitizer ran clean in wave 2 and again in the wave 8 integration reruns, 3 of 3 targets under `setarch x86_64 -R`. `scripts/run_helgrind.sh` now wraps the rerun for a healthy host. It runs the mini gate first and exits 2 if the gate fails, without running the real binaries. It then builds `fc_thread_pool` and `fc_thread_pool_pipeline` in plain Debug and requires a clean summary and exit 0 from each. The script passed `bash -n` in this update. It was not executed. The external reviewer reruns it on a healthy host, mini gate first, per section 2.6 and the closing commands in `docs/HELGRIND.md`. |
+| W10-6 | Kit staleness found and fixed in this file during wave 10. | Fixed in sections 2.4, 2.5, and 2.6 | Three stale items. Section 2.4 still said the corpus holds 36 seed files. It now states 186 seeds, the 36 originals plus 150 grown units, and tells the reviewer to replay the grown units as well as the named ones. Section 2.5 still said `cppcheck_suppressions.txt` holds 84 entries. It now states 92 entries, 87 `unusedFunction` plus 5 header globs, in a 192 line file. Section 2.6 gave manual helgrind commands only. It now names `scripts/run_helgrind.sh` and its mini gate as the first step, with the manual form kept below it. Section 6.2 keeps its wave 9 cppcheck presence counts as a dated record from before the regeneration in W10-1. The numbers in W10-1 and section 2.5 govern. Sections 3 and 6 are dated self-check records. They were not rewritten. |
+
+Corrections to older rows from the wave 10 checks. Row R25 keeps
+its wave 9 status. W10-4 adds the six passing 32-bit targets behind
+it and leaves the `len * 8u` wrap open for 32-bit builds. Row R27
+stays open as a process item. The wave 10 read of `CMakeLists.txt`
+shows the fuzz targets still get `-fsanitize=fuzzer,address` on the
+target only, at `CMakeLists.txt:376` to `:377`, and the fuzz workflow
+configure step at `.github/workflows/fuzz.yml:43` to `:49` still does
+not set `FC_SANITIZERS`. Row R28 stays partly closed. The corpus
+merge is verified in W10-6 and section 7.2. The CI retention process
+did not change. The upload steps in `.github/workflows/fuzz.yml`
+still run only on failure. Row R30 keeps its documentation status.
+`docs/SECURITY.md:360` still says two libFuzzer targets live in
+`fuzz/` at this wave 10 check. Three targets exist. That passage
+sits in `docs/SECURITY.md`, outside this file, so this update records
+it and does not fix it.
+
+### 7.2 Fresh-clone kit sanity check
+
+Every input path and command target named in section 2 was checked
+with `ls` or `grep` in this update. No build ran. The results:
+
+| Kit item | Check | Result |
+| --- | --- | --- |
+| Sanitizer script | `ls scripts/run_sanitizers.sh` | Present and executable. |
+| Helgrind script | `ls scripts/run_helgrind.sh`, then `bash -n scripts/run_helgrind.sh` | Present and executable. Syntax check passes with exit 0. Not executed. |
+| Fuzz sources | `fuzz/fuzz_decoders.c`, `fuzz/fuzz_audio.c`, `fuzz/fuzz_video.c` | All present. |
+| Fuzz target names | `CMakeLists.txt:365` to `:369` builds `fc_${_fuzz_name}` per source file. `.github/workflows/fuzz.yml:54` names the same three targets. | `fc_fuzz_decoders`, `fc_fuzz_audio`, and `fc_fuzz_video` match in both places. |
+| Seed corpus | Count files under `fuzz/corpus/` | 187 files in total. 186 seeds plus `README.md`. 50 seeds carry an `aud_` prefix, 50 an `img_` prefix, and 50 a `vid_` prefix. |
+| Workflows | `.github/workflows/fuzz.yml`, `deps.yml`, `perf.yml`, `ci.yml` | All present. The fuzz workflow runs 600 seconds per target and uploads artifacts only on failure. The deps workflow runs the OSV-Scanner command from section 2.7. The perf workflow exists, and benchmarks stay outside this kit per section 1.4. |
+| Static analysis inputs | `.clang-tidy`, `cppcheck_suppressions.txt` | Both present at the repo root. The suppression file has 192 lines. Grep counts 87 `unusedFunction` entries and 5 header glob entries. |
+| Scope files in section 1.1 | `ls` on each named source and header | All present, including `include/framecore/fc_h264_p.h` and the files under `src/gpu/`. |
+| Tree counts used in this section | `ls include/framecore/*.h`, `find src -name '*.c'`, `find src tools -name '*.c'`, `grep -rn NOLINTNEXTLINE src tools` | 34 public headers, plus `framecore.hpp`. 101 C files under `src/`. 102 under `src/` and `tools/`. The wave 9 recount in W10-1 is 367 `NOLINTNEXTLINE` lines. The live count drifted to 368 during this update as other agents edited, so recount it on the reviewed commit. |
+| Binding manifests for section 2.7 | `bindings/rust/Cargo.lock`, `bindings/go/go.mod` | Both present. No `go.sum` sits in the tree. The deps workflow lists it only as a watched path. |
+| Helgrind test targets | `tests/test_thread_pool.c`, `tests/test_thread_pool_pipeline.c` | Both present. The script in section 2.6 builds the matching test binaries. |
+
+One change landed during this check. `scripts/run_helgrind.sh` was
+absent at the first poll in this update and present by the last one.
+The counts above are from the last poll. If a reviewer clones a tree
+without that script, section 2.6 still gives the manual commands from
+`docs/HELGRIND.md`, and the mini gate rule in section 7.3 still
+applies.
+
+### 7.3 Readiness checklist and remaining external steps
+
+Artifacts an external reviewer needs, checked in this update:
+
+| Artifact | Where | Present |
+| --- | --- | --- |
+| Reviewer brief, threat model, and scope | Section 1 of this file | Yes |
+| Verification kit, build through dependency scan | Section 2 of this file | Yes, with the wave 10 fixes in W10-6 |
+| Prior-findings register | Section 4 of this file, plus W10-1 to W10-6 above | Yes |
+| Policy and handling rules | `docs/SECURITY.md` | Yes, with the stale fuzzing passage in row R30 still open |
+| Internal review sources | `docs/SECURITY_REVIEW.md`, `docs/SECURITY_REVIEW2.md`, `docs/OVERFLOW_AUDIT.md`, `docs/SECURITY_FIX_TODO.md`, `docs/SECURITY_POC_RESULTS.md` | Yes |
+| Static analysis record | `docs/STATIC_ANALYSIS.md` | Yes. The wave 10 recheck row W10-2 is pending. |
+| Fuzz campaign record | `docs/FUZZ_CAMPAIGN.md` | Yes through wave 8. The wave 9 section row W10-3 is pending. |
+| 32-bit validation record | `docs/BUILD32.md` | Yes |
+| Helgrind record and runner | `docs/HELGRIND.md`, `scripts/run_helgrind.sh` | Yes |
+| Seed corpus and suppression file | `fuzz/corpus/`, `cppcheck_suppressions.txt` | Yes |
+| External report | `docs/EXTERNAL_REVIEW_REPORT.md` | No. Absent, as expected. This is the artifact that ticks the item. |
+
+Remaining steps are external. In order:
+
+1. Assign a reviewer from outside the project who did not write the
+   code under review. Hand over a clone at a recorded commit, this
+   package, `docs/SECURITY.md`, and the records named in the table
+   above.
+2. Run the helgrind mini gate first on the review host, through
+   `scripts/run_helgrind.sh` or the mini reproducer shape in
+   `docs/HELGRIND.md`. If the mini aborts at the first join, that host
+   produces no helgrind evidence. Record the reason and stop that leg.
+   Only a host where the mini finishes clean runs the real binaries.
+3. Run the full kit in section 2 on the review machine. Section 2.1
+   with the full ctest suite. Section 2.2 through
+   `scripts/run_sanitizers.sh`. Section 2.3 with timed libFuzzer runs
+   per target, using the full instrument build method in
+   `docs/FUZZ_CAMPAIGN.md` where coverage inside the library matters,
+   and longer runs than the 60 second smoke form where time allows.
+   Section 2.4 over all 186 seeds, grown units included. Section 2.5
+   with tidy and cppcheck counts stated with their scope and the
+   suppression file named. Section 2.6 only after step 2 passes.
+   Section 2.7 is optional.
+4. File the report at `docs/EXTERNAL_REVIEW_REPORT.md` following
+   sections 2.8 and 5. It names the reviewer and their organisation,
+   states that they are outside the project, and gives the date and
+   the commit reviewed. Each finding carries a reproducing input or a
+   code reference, a severity, and the reachability split from
+   section 1.4. Areas with no finding say so parser by parser.
+   Vulnerabilities go through the private advisory channel in
+   `docs/SECURITY.md` first, and no public exploit material ships
+   with the report.
+5. Record owner triage in the repo against that report, one
+   disposition per finding, pointing at existing register row IDs
+   where a finding duplicates a row in section 4 or section 7.1.
+6. Only then does the Phase 11 item tick.
+
+The tickability statement from section 5 is unchanged. The item is
+not tickable until an external report file exists at
+`docs/EXTERNAL_REVIEW_REPORT.md` and satisfies section 5, items 1 to
+6, with the owner triage record in item 5. This wave 10 update, the
+wave 9 re-check, and any clean rerun by a project agent do not tick
+it.

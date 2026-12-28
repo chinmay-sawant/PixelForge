@@ -212,9 +212,14 @@ static void fc_resize_hb_range(void *ctx_ptr, size_t begin, size_t end)
         for (c = 0; c < ctx->channels; c++) {
             float *plane_row = ctx->tmp + (size_t)c * ctx->plane_elems + y * ctx->tmp_width;
             if (scratch != NULL) {
-                size_t x = 0;
-                for (x = 0u; x < (size_t)ctx->src->width; x++) {
-                    scratch[x] = (float)row[x * (size_t)ctx->channels + (size_t)c];
+                /* Same bytes converted in the same order; stepped pointer
+                 * replaces the per-sample multiply (step 1 == contiguous). */
+                const uint8_t *sp = row + (size_t)c;
+                const uint8_t *se = sp + (size_t)ctx->src->width * (size_t)ctx->channels;
+                size_t step = (size_t)ctx->channels;
+                float *dp = scratch;
+                for (; sp < se; sp += step) {
+                    *dp++ = (float)*sp;
                 }
                 fc_k_resize_h_f32(scratch, plane_row, (size_t)ctx->src->width, ctx->tmp_width,
                                   ctx->kind);
@@ -273,10 +278,14 @@ static void fc_resize_hf_range(void *ctx_ptr, size_t begin, size_t end)
             if (scratch != NULL) {
                 fc_k_resize_h_f32(tmp_row, scratch, ctx->tmp_width, (size_t)ctx->dst->width,
                                   ctx->kind);
-                size_t x = 0;
-                for (x = 0u; x < (size_t)ctx->dst->width; x++) {
-                    dst_row[x * (size_t)ctx->channels + (size_t)c] =
-                        fc_resize_round_to_byte(scratch[x]);
+                /* Same values in the same order; stepped pointer replaces
+                 * the per-sample multiply (step 1 == contiguous). */
+                uint8_t *dp = dst_row + (size_t)c;
+                uint8_t *de = dp + (size_t)ctx->dst->width * (size_t)ctx->channels;
+                size_t step = (size_t)ctx->channels;
+                const float *sp = scratch;
+                for (; dp < de; dp += step) {
+                    *dp = fc_resize_round_to_byte(*sp++);
                 }
             } else {
                 size_t x = 0;
@@ -458,12 +467,14 @@ fc_status_t fc_image_resize(const fc_image_t *src, uint32_t width, uint32_t heig
                 fc_resize_run_rows((size_t)height, fc_resize_v_range, &vctx);
                 uint32_t y = 0;
                 for (y = 0u; y < height; y++) {
-                    uint8_t *dst_row = dst->data + (size_t)y * dst->stride;
-                    const float *plane_row = plane + (size_t)y * (size_t)width;
-                    uint32_t x = 0;
-                    for (x = 0u; x < width; x++) {
-                        dst_row[(size_t)x * (size_t)channels + (size_t)c] =
-                            fc_resize_round_to_byte(plane_row[x]);
+                    /* Same values in the same order; stepped pointer
+                     * replaces the per-sample multiply. */
+                    uint8_t *dp = dst->data + (size_t)y * dst->stride + (size_t)c;
+                    uint8_t *de = dp + (size_t)width * (size_t)channels;
+                    size_t step = (size_t)channels;
+                    const float *sp = plane + (size_t)y * (size_t)width;
+                    for (; dp < de; dp += step) {
+                        *dp = fc_resize_round_to_byte(*sp++);
                     }
                 }
             }
@@ -485,11 +496,14 @@ fc_status_t fc_image_resize(const fc_image_t *src, uint32_t width, uint32_t heig
         for (c = 0; status == FC_OK && c < channels; c++) {
             uint32_t y = 0;
             for (y = 0u; y < src->height; y++) {
-                const uint8_t *row = src->data + (size_t)y * src->stride;
-                float *plane_row = plane + (size_t)y * (size_t)src->width;
-                uint32_t x = 0;
-                for (x = 0u; x < src->width; x++) {
-                    plane_row[x] = (float)row[(size_t)x * (size_t)channels + (size_t)c];
+                /* Same bytes converted in the same order; stepped pointer
+                 * replaces the per-sample multiply (step 1 == contiguous). */
+                const uint8_t *sp = src->data + (size_t)y * src->stride + (size_t)c;
+                const uint8_t *se = sp + (size_t)src->width * (size_t)channels;
+                size_t step = (size_t)channels;
+                float *dp = plane + (size_t)y * (size_t)src->width;
+                for (; sp < se; sp += step) {
+                    *dp++ = (float)*sp;
                 }
             }
             fc_resize_v_ctx_t vctx;

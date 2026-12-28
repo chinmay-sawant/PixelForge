@@ -1,7 +1,8 @@
 #include "fc_k_crc.h"
 #include <stdint.h>
 
-/* Dispatcher always uses the scalar slicing-by-8 backend.
+/* Dispatcher always uses the scalar backend, now slicing-by-16
+ * (wave 10; the 8..15 byte tail still uses its T0..T7 tables).
  *
  * Wave-2 benchmarks (benchmarks/RESULTS.md, measured 2026-12-27) showed
  * the AVX2 PSHUFB kernel at roughly 53 ms per 1 MiB against roughly
