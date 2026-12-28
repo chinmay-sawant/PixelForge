@@ -215,22 +215,28 @@ static int sniff_format(const uint8_t *data, size_t len, file_format_t *out)
     return 1;
 }
 
+/* Decode from an already-read buffer; path is used only for the
+   extension fallback, never opened here. */
+static fc_status_t decode_image_buffer(const uint8_t *data, size_t len, const char *path,
+                                       fc_image_t **out)
+{
+    if (len == 0) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    file_format_t format;
+    if (sniff_format(data, len, &format) || format_from_extension(path, &format)) {
+        return decode_by_format(format, data, len, out);
+    }
+    return FC_ERR_INVALID_FORMAT;
+}
+
 static fc_status_t decode_image_file(const char *path, fc_image_t **out)
 {
     fc_buffer_t buf;
     fc_buffer_init(&buf);
     fc_status_t status = read_entire_file(path, &buf);
     if (status == FC_OK) {
-        if (buf.len == 0) {
-            status = FC_ERR_INVALID_FORMAT;
-        } else {
-            file_format_t format;
-            if (sniff_format(buf.data, buf.len, &format) || format_from_extension(path, &format)) {
-                status = decode_by_format(format, buf.data, buf.len, out);
-            } else {
-                status = FC_ERR_INVALID_FORMAT;
-            }
-        }
+        status = decode_image_buffer(buf.data, buf.len, path, out);
     }
     fc_buffer_free(&buf);
     return status;
@@ -337,18 +343,20 @@ static int detect_is_audio(const uint8_t *data, size_t len, const char *path,
     return 0;
 }
 
-static fc_status_t decode_audio_by_format(audio_file_format_t format, const char *path,
-                                          fc_audio_buffer_t **out)
+/* Decode from an already-read buffer (memory variants), so callers that
+   sniffed the format from the same bytes never reopen the path. */
+static fc_status_t decode_audio_by_format(audio_file_format_t format, const uint8_t *data,
+                                          size_t len, fc_audio_buffer_t **out)
 {
     switch (format) {
     case AUDIO_FMT_WAV:
-        return fc_wav_decode_file(path, out);
+        return fc_wav_decode(data, len, out);
     case AUDIO_FMT_FLAC:
-        return fc_flac_decode_file(path, out);
+        return fc_flac_decode(data, len, out);
     case AUDIO_FMT_MP3:
-        return fc_mp3_decode_file(path, out);
+        return fc_mp3_decode(data, len, out);
     case AUDIO_FMT_AAC:
-        return fc_aac_decode_file(path, out);
+        return fc_aac_decode(data, len, out);
     }
     return FC_ERR_INVALID_FORMAT;
 }
@@ -363,7 +371,7 @@ static fc_status_t decode_audio_file(const char *path, fc_audio_buffer_t **out)
         if (buf.len == 0 || !detect_is_audio(buf.data, buf.len, path, &format)) {
             status = FC_ERR_INVALID_FORMAT;
         } else {
-            status = decode_audio_by_format(format, path, out);
+            status = decode_audio_by_format(format, buf.data, buf.len, out);
         }
     }
     fc_buffer_free(&buf);
@@ -511,6 +519,15 @@ static const char *video_container_name(video_file_format_t format)
 static int parse_i64(const char *s, int64_t *out)
 {
     if (s == NULL || *s == '\0') {
+        return 0;
+    }
+    /* Strict signed decimal: optional '-', then a digit. Rejects leading
+       whitespace and '+', which strtoll would otherwise accept. */
+    if (s[0] == '-') {
+        if (!isdigit((unsigned char)s[1])) {
+            return 0;
+        }
+    } else if (!isdigit((unsigned char)s[0])) {
         return 0;
     }
     errno = 0;
@@ -685,6 +702,11 @@ static int parse_u32(const char *s, uint32_t *out)
     if (s == NULL || *s == '\0') {
         return 0;
     }
+    /* First char must be a digit: rejects leading whitespace and '+/-',
+       which strtoul would accept (negatives wrap). */
+    if (!isdigit((unsigned char)s[0])) {
+        return 0;
+    }
     errno = 0;
     char *end = NULL;
     unsigned long value = strtoul(s, &end, 10);
@@ -700,10 +722,21 @@ static int parse_positive_double(const char *s, double *out)
     if (s == NULL || *s == '\0') {
         return 0;
     }
+    /* Strict decimal start: digit or '.'+digit. Rejects leading
+       whitespace/sign, and the "inf"/"nan" spellings strtod accepts;
+       hex floats ("0x...") are rejected explicitly. */
+    if (!isdigit((unsigned char)s[0]) &&
+        !(s[0] == '.' && isdigit((unsigned char)s[1]))) {
+        return 0;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        return 0;
+    }
     errno = 0;
     char *end = NULL;
     double value = strtod(s, &end);
-    if (errno == ERANGE || end == s || *end != '\0' || !(value > 0.0) || value > 1e9) {
+    if (errno == ERANGE || end == s || *end != '\0' || !isfinite(value) || !(value > 0.0) ||
+        value > 1e9) {
         return 0;
     }
     *out = value;
@@ -729,6 +762,16 @@ static int parse_resize_filter(const char *s, fc_resize_filter_t *out)
 static int parse_gain(const char *s, float *out)
 {
     if (s == NULL || *s == '\0') {
+        return 0;
+    }
+    /* Strict decimal start (as parse_positive_double): digit or
+       '.'+digit; rejects whitespace/sign, "inf"/"nan", and hex floats.
+       Negative values are also rejected by the value check below. */
+    if (!isdigit((unsigned char)s[0]) &&
+        !(s[0] == '.' && isdigit((unsigned char)s[1]))) {
+        return 0;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         return 0;
     }
     errno = 0;
@@ -805,9 +848,9 @@ static int cmd_info(const char *path)
         fc_audio_metadata_t meta;
         fc_audio_metadata_init(&meta);
         probe_audio_metadata(audio_format, buf.data, buf.len, &meta);
-        fc_buffer_free(&buf);
         fc_audio_buffer_t *audio = NULL;
-        status = decode_audio_by_format(audio_format, path, &audio);
+        status = decode_audio_by_format(audio_format, buf.data, buf.len, &audio);
+        fc_buffer_free(&buf);
         if (status != FC_OK) {
             return fail_status(path, status);
         }
@@ -836,9 +879,9 @@ static int cmd_info(const char *path)
         fc_audio_destroy(audio);
         return 0;
     }
-    fc_buffer_free(&buf);
     fc_image_t *image = NULL;
-    status = decode_image_file(path, &image);
+    status = decode_image_buffer(buf.data, buf.len, path, &image);
+    fc_buffer_free(&buf);
     if (status != FC_OK) {
         return fail_status(path, status);
     }
@@ -859,10 +902,10 @@ static int cmd_convert(const char *in_path, const char *out_path)
     }
     audio_file_format_t audio_format;
     int is_audio = buf.len > 0 && detect_is_audio(buf.data, buf.len, in_path, &audio_format);
-    fc_buffer_free(&buf);
     if (is_audio) {
         fc_audio_buffer_t *audio = NULL;
-        status = decode_audio_by_format(audio_format, in_path, &audio);
+        status = decode_audio_by_format(audio_format, buf.data, buf.len, &audio);
+        fc_buffer_free(&buf);
         if (status != FC_OK) {
             return fail_status(in_path, status);
         }
@@ -871,7 +914,8 @@ static int cmd_convert(const char *in_path, const char *out_path)
         return rc;
     }
     fc_image_t *image = NULL;
-    status = decode_image_file(in_path, &image);
+    status = decode_image_buffer(buf.data, buf.len, in_path, &image);
+    fc_buffer_free(&buf);
     if (status != FC_OK) {
         return fail_status(in_path, status);
     }

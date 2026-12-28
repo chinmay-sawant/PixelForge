@@ -276,6 +276,71 @@ int main(void)
         check(img == NULL, "x264 fixture prefix leaves *out NULL");
     }
 
+    /* Wave-7 regression cases for the fc_vaapi.c cppcheck fixes. The
+       streams reuse the x264 fixture's SPS/PPS (poc_type 2, deblocking
+       control present, entropy_coding_mode 0); the slice headers were
+       hand-built bit by bit to reach the merged P/B/SP block (override
+       followed by ref_pic_list_modification) and the deblocking
+       alpha/beta div2 fields. */
+    {
+        /* P slice: num_ref_idx override l0=1, then
+           ref_pic_list_modification_flag_l0 = 1: parse must reject. */
+        static const uint8_t kModFlagSlice[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x41, 0xe1,
+            0x58};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kModFlagSlice, sizeof(kModFlagSlice), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "P slice ref-list modification flag -> FC_ERR_UNSUPPORTED");
+        check(img == NULL, "P slice ref-list modification leaves *out NULL");
+
+        /* B slice: override flag set, l0=0, l1=32 (> 31): parse must
+           reject on the B-only l1 read inside the merged block. */
+        static const uint8_t kBOverrideSlice[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x41, 0xa8,
+            0x30, 0x43};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kBOverrideSlice, sizeof(kBOverrideSlice), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "B slice l1 override 32 -> FC_ERR_UNSUPPORTED");
+        check(img == NULL, "B slice l1 override leaves *out NULL");
+
+        /* P slice: override l0=2, modification flags 0: the header
+           parses, then the I-slice gate rejects the P slice. */
+        static const uint8_t kPOverrideSlice[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x41, 0xe1,
+            0x65, 0x40};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kPOverrideSlice, sizeof(kPOverrideSlice), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED, "valid P slice -> FC_ERR_UNSUPPORTED (I-slice gate)");
+        check(img == NULL, "valid P slice leaves *out NULL");
+
+        /* IDR slice with deblocking alpha_div2=3, beta_div2=-5: header
+           parses (values land in the slice params verbatim; verified
+           against the VA buffers in the /tmp parser harness, since no
+           render node is available here). Without a render node the
+           device gate must stop it; with one, only crash-freedom and
+           cleanup are asserted (header-only slice data). */
+        static const uint8_t kAlphaBetaSlice[] = {
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x02, 0x0d, 0xb0, 0x11, 0x00,
+            0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x02, 0x0f, 0x12, 0x26, 0x48, 0x00,
+            0x00, 0x00, 0x01, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x00, 0x01, 0x65, 0xb8,
+            0x4c, 0xc2, 0xe0};
+        img = sentinel();
+        st = fc_gpu_vaapi_decode_frame(kAlphaBetaSlice, sizeof(kAlphaBetaSlice), NULL, 0u, &img);
+        if (!has_render_node) {
+            check(st == FC_ERR_UNSUPPORTED,
+                  "alpha/beta IDR slice -> FC_ERR_UNSUPPORTED (no /dev/dri)");
+            check(img == NULL, "alpha/beta IDR slice leaves *out NULL without /dev/dri");
+        } else if (img != NULL && img != sentinel()) {
+            fc_image_destroy(img);
+        }
+    }
+
     /* Leak baseline: repeated probe calls must not grow the tracked
        allocator's live counters (the SPS RBSP copy is freed on every
        path; dlopen/dlclose cleanup is covered by the ASan/LSan

@@ -4,9 +4,9 @@ FrameCore uses Semantic Versioning 2.0, adapted for a project that is still
 in 0.x. This document records the current version, the release milestones in
 `plans/README.md`, and the rules for breaking changes and deprecations.
 
-`docs/ABI.md` does not exist in the repository yet. It is a Phase 10 task.
+`docs/ABI.md` records the ABI freeze from the wave-4 audit on 2026-12-28.
 Where this policy talks about the stable ABI at 1.0, it refers to the rules
-that document will state. The 0.x rules below stand on their own until then.
+that document states. The 0.x rules below stand on their own until then.
 
 ## Current version
 
@@ -40,34 +40,38 @@ record of how much code exists.
 ## Release milestones
 
 The table below reproduces the milestone column from `plans/README.md`.
-Status comes from the status text in the same file and from `README.md`.
+Task counts were counted on 2026-12-28 from the checkbox lines in
+`plans/phase-*.md` (110 of 130 ticked, matching `plans/README.md`), and the
+status text follows the status notes in the same file.
 
 | Phase | Release | Status |
 | --- | --- | --- |
-| 1 foundation | v0.1.0 | code complete, untagged |
-| 2 memory | v0.1.0 | code complete, untagged |
-| 3 image codecs | v0.2.0 | code complete, untagged |
-| 4 image processing | v0.3.0 | code complete, untagged |
-| 5 SIMD | v0.4.0 | code complete, untagged |
-| 6 multithreading | v0.4.0 | partly done (4 of 9 tasks) |
-| 7 audio | v0.5.0 | code complete, untagged |
-| 8 video | v0.6.0 | planned, not started |
-| 9 GPU acceleration | v0.7.0 | planned, not started |
-| 10 API and CLI | v0.8.0 | planned, not started |
-| 11 security and reliability | v0.9.0 | planned, not started |
-| 12 benchmarking and release | v1.0.0 | planned, not started |
+| 1 foundation | v0.1.0 | code complete (8 of 8 tasks), untagged |
+| 2 memory | v0.1.0 | code complete (8 of 8), untagged |
+| 3 image codecs | v0.2.0 | code complete (10 of 10), untagged |
+| 4 image processing | v0.3.0 | code complete (12 of 12), untagged |
+| 5 SIMD | v0.4.0 | code complete (11 of 11), untagged |
+| 6 multithreading | v0.4.0 | partly done (8 of 9): the ThreadSanitizer and helgrind clean run is still open |
+| 7 audio | v0.5.0 | code complete (11 of 11), untagged |
+| 8 video | v0.6.0 | code complete (14 of 14), untagged |
+| 9 GPU acceleration | v0.7.0 | partly done (6 of 12): Vulkan compute verified on Lavapipe; the Metal, D3D12, VA-API, D3D11VA, VideoToolbox and MediaCodec implementations remain compile-checked or probed only |
+| 10 API and CLI | v0.8.0 | code complete (11 of 11), untagged |
+| 11 security and reliability | v0.9.0 | partly done (10 of 12): a full-tree static-analysis zero-warning record and the external pre-1.0 review are still open |
+| 12 benchmarking and release | v1.0.0 | preparation started (1 of 12), untagged |
 
-Nothing is tagged. The repository has no commits yet (`git log` reports a
-branch with no commits), every file is untracked, and `git tag` lists nothing.
-So v0.1.0 through v0.5.0 are code-complete milestones with no tag and no
-commit behind them. v0.4.0 cannot be cut as planned until Phase 6 finishes,
-since Phase 6 shares that milestone with Phase 5.
+Nothing is tagged yet (`git tag -l` lists nothing, checked on 2026-12-28).
+The history that exists is two squashed wave snapshots, `dfae19b` (phases 1
+to 11, 105 of 130 tasks) and `5058e92` (wave 6, 110 of 130), not
+per-milestone release commits. So the completed milestones above have code
+and ticks behind them but no tag. v0.4.0 cannot be cut as planned until
+Phase 6 finishes (8 of 9 tasks), since Phase 6 shares that milestone with
+Phase 5.
 
-Tagging those milestones after the fact needs care. Once a first commit
-exists, the completed phases can be tagged in order only if the history is
-built to match. Cutting v0.1.0 to v0.5.0 tags from one squashed commit would
-claim a release history that never happened. Decide that before the first
-commit, not after.
+Tagging those milestones after the fact needs care. The completed phases
+can be tagged in order only if the history is built to match. Cutting
+v0.1.0 to v0.5.0 tags from the squashed wave snapshots would claim a release
+history that never happened. Decide that with the owner before the first
+tag, not after.
 
 ## Scheme
 
@@ -194,6 +198,7 @@ every item.
    12, so most releases should make no performance claim at all.
 7. Tag the release as `vX.Y.Z`.
 
-Until the first commit exists, step 7 is not possible. The first release
-task is getting the tree committed, then deciding how the v0.1.0 to v0.5.0
-milestones map onto that history.
+Step 7 still needs a release commit to point at: the commits that exist are
+squashed wave snapshots, and no tag has been cut. The first release task is
+deciding with the owner how the finished milestones map onto real history,
+then making the release commit for the first tag.

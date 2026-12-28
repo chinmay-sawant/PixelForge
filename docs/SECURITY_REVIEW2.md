@@ -175,5 +175,37 @@ has to misuse the wrapper first.
 
 | # | Finding | Severity | Reachable by |
 | --- | --- | --- | --- |
-| 1 | Debloc
+| 1 | Deblocking filter passed swapped `xs` arguments (stride for vertical edges, 1 for horizontal), causing a heap-buffer-overflow in `fc_h264_deblock_luma_strong` reachable via any deblocking-enabled H.264 stream | High | Untrusted media (confirmed by ASan run during review) |
+| 2 | Coded-plane allocation size uncapped relative to cropped size: a tiny SPS could force ~2^36-byte calloc+memset attempts (clean OOM on 64-bit, undersized-allocation shape on 32-bit) | Medium | Untrusted media |
+| 3 | Go wrapper struct value copy copies the C pointer, so two copies can double-`Close` | Medium | Programmer misuse only |
+| 4 | Go concurrent `Close` race (documented in wrapper) | Low | Programmer misuse |
+| 5 | Go `C.int(buf.len)` truncation for buffers over 2 GiB | Low | Programmer misuse / huge inputs |
+| 6 | Python wrapper exposes the raw `_ptr` constructor and searches the current directory when loading the library | Low | Local misuse / library-planting |
+| 7 | Rust `build.rs` treated all of `$CC` as the program name (failed closed on `CC="cc -O0"`; no shell injection) | Low | Build environment only |
+| 8 | Vulkan host-code edges: source validation, driver-supplied queue/device counts multiplied in plain `size_t`, context-destroy ordering | Low | Hostile/broken driver stack |
+| 9 | All three bindings omitted `FC_ERR_CANCELED` (-11) | Cosmetic | None |
+
+The CABAC engine in `fc_h264.c` and the MKV-write pts merge in
+`fc_mkv_write.c` were reviewed and came out clean.
+
+## Recovery note (added after wave 6)
+
+This file was truncated on disk inside the findings table above
+during the wave-6 write (discovered in wave 7). The rows above were
+reconstructed by the parent session from the reviewing agent's
+final report, which is quoted in substance: the deblocking overflow
+(#1) was fixed in-tree by its owner during the review itself
+(swapped arguments corrected, missing `<stdlib.h>` added, rebuilt
+test passing); #2 was later closed by a coded-vs-cropped pixel cap
+in the decoder; #7 and #9 were fixed by the wave-7 bindings
+hardening pass. #3 remains a documented misuse-only hazard of Go
+value copies. The original per-finding detail beyond the agent
+report is not recoverable from the repository.
+
+## Tickability
+
+Tick the independent-review Phase 11 item only as "internal review
+x2, external pre-1.0 review still pending" (see
+`docs/EXTERNAL_REVIEW.md` for the handoff package and acceptance
+criteria).
 ...[truncated 18627 chars]

@@ -43,6 +43,8 @@ struct fc_tpool {
     size_t queued_count; /* queued only (not yet running) */
     size_t capacity; /* 0 = unbounded */
     size_t cancel_generation; /* bumped by cancel_pending to fail blocked submitters */
+    size_t blocked_submitters; /* threads waiting on not_full_cond (mutex-held count) */
+    size_t waiters; /* threads inside fc_tpool_wait (mutex-held count) */
     int stopping;
 };
 
@@ -98,6 +100,9 @@ static void fc_tpool_stop_and_join(fc_tpool_t *pool, size_t started)
         pool->stopping = 1;
         (void)fc_cond_broadcast(pool->work_cond);
         (void)fc_cond_broadcast(pool->not_full_cond);
+        /* Wake waiters too: they recheck pending and re-wait while work
+           drains, and exit once pending reaches 0. */
+        (void)fc_cond_broadcast(pool->done_cond);
         fc_mutex_unlock(pool->mutex);
     }
     for (i = 0; i < started; i++) {
@@ -133,7 +138,13 @@ static int fc_tpool_worker_main(void *arg)
         }
         fn = node->fn;
         task_arg = node->arg;
-        /* A queue slot just freed: wake one blocked bounded submitter. */
+        /* A queue slot just freed: wake one blocked bounded submitter.
+           One signal per dequeue is sufficient here (unlike done_cond):
+           exactly one slot becomes available, the woken submitter
+           rechecks queued_count under the mutex and re-waits if another
+           producer took the slot first, and the next dequeue signals
+           again. Cancel/destroy, which free every slot at once or fail
+           every submitter, broadcast instead (see below). */
         if (pool->capacity > 0) {
             (void)fc_cond_signal(pool->not_full_cond);
         }
@@ -144,7 +155,12 @@ static int fc_tpool_worker_main(void *arg)
         pool->retired = node;
         pool->pending -= 1;
         if (pool->pending == 0) {
-            (void)fc_cond_signal(pool->done_cond);
+            /* Broadcast, not signal: several threads may wait in
+               fc_tpool_wait/parallel_for on this pool. A single signal
+               would wake one waiter, which returns, while the others
+               stay asleep with pending==0 and no further transition to
+               wake them (lost wakeup). */
+            (void)fc_cond_broadcast(pool->done_cond);
         }
     }
     fc_mutex_unlock(pool->mutex);
@@ -218,6 +234,7 @@ static fc_status_t fc_tpool_submit_common(fc_tpool_t *pool, fc_task_fn fn, void 
 {
     fc_task_node_t *node = NULL;
     size_t generation = 0;
+    int blocked_counted = 0;
 
     if (pool == NULL || fn == NULL) {
         return FC_ERR_INVALID_ARG;
@@ -235,7 +252,21 @@ static fc_status_t fc_tpool_submit_common(fc_tpool_t *pool, fc_task_fn fn, void 
         }
         while (!pool->stopping && pool->cancel_generation == generation &&
                pool->queued_count >= pool->capacity) {
+            /* Register before the first wait so fc_tpool_destroy can
+               delay freeing the mutex/conds until this thread has
+               reacquired the mutex, decremented, and left. */
+            if (!blocked_counted) {
+                pool->blocked_submitters += 1;
+                blocked_counted = 1;
+            }
             (void)fc_cond_wait(pool->not_full_cond, pool->mutex);
+        }
+        if (blocked_counted) {
+            pool->blocked_submitters -= 1;
+            if (pool->blocked_submitters == 0 && pool->waiters == 0) {
+                /* Release a destroyer waiting for the counts to drain. */
+                (void)fc_cond_broadcast(pool->done_cond);
+            }
         }
         /* Woken because stopping began or cancel_pending bumped the
            generation while this submit was blocked: do not queue. A
@@ -263,6 +294,10 @@ static fc_status_t fc_tpool_submit_common(fc_tpool_t *pool, fc_task_fn fn, void 
     pool->pending += 1;
     pool->queued_count += 1;
     fc_tpool_reap_retired_locked(pool);
+    /* One signal per queued task: a worker that wakes to find the task
+       already taken by another worker simply re-waits, and a worker
+       that finishes a task rechecks head under the mutex before
+       waiting, so no wakeup is lost. */
     (void)fc_cond_signal(pool->work_cond);
     fc_mutex_unlock(pool->mutex);
     return FC_OK;
@@ -304,7 +339,8 @@ size_t fc_tpool_cancel_pending(fc_tpool_t *pool)
     pool->cancel_generation += 1;
     fc_tpool_free_node_list(dropped);
     if (pool->pending == 0) {
-        (void)fc_cond_signal(pool->done_cond);
+        /* Broadcast as in worker_main: every waiter must wake. */
+        (void)fc_cond_broadcast(pool->done_cond);
     }
     (void)fc_cond_broadcast(pool->not_full_cond);
     fc_mutex_unlock(pool->mutex);
@@ -317,10 +353,19 @@ void fc_tpool_wait(fc_tpool_t *pool)
         return;
     }
     fc_mutex_lock(pool->mutex);
+    /* Register for the whole call (under the mutex) so a concurrent
+       destroyer delays freeing the sync primitives until this thread
+       has left; see fc_tpool_destroy. */
+    pool->waiters += 1;
     while (pool->pending > 0) {
         (void)fc_cond_wait(pool->done_cond, pool->mutex);
     }
     fc_tpool_reap_retired_locked(pool);
+    pool->waiters -= 1;
+    if (pool->waiters == 0 && pool->blocked_submitters == 0) {
+        /* Release a destroyer waiting for the counts to drain. */
+        (void)fc_cond_broadcast(pool->done_cond);
+    }
     fc_mutex_unlock(pool->mutex);
 }
 
@@ -330,8 +375,27 @@ void fc_tpool_destroy(fc_tpool_t *pool)
         return;
     }
     /* Workers drain the queue before observing stopping with an empty
-       queue, so queued work always runs to completion here. */
+       queue, so queued work always runs to completion here.
+       stop_and_join sets stopping and broadcasts work/not_full/done:
+       blocked submitters wake, reacquire the still-alive mutex, return
+       FC_ERR_CANCELED, and unregister; waiters wake, recheck pending,
+       and exit once the drain reaches 0. Only after the workers are
+       joined does this thread wait (on done_cond, still alive) until
+       both counts reach 0, so no thread can reacquire a mutex or cond
+       that is being destroyed. Each departing submitter/waiter
+       broadcasts done_cond when both counts hit 0. A submit/wait that
+       acquires the mutex before this final check and observes stopping
+       returns FC_ERR_INVALID_ARG / returns without touching the pool
+       after unlocking; beginning a call on a pool whose destroy has
+       already freed it remains a caller error (dangling pointer). */
     fc_tpool_stop_and_join(pool, pool->worker_count);
+    if (pool->mutex != NULL) {
+        fc_mutex_lock(pool->mutex);
+        while (pool->blocked_submitters > 0 || pool->waiters > 0) {
+            (void)fc_cond_wait(pool->done_cond, pool->mutex);
+        }
+        fc_mutex_unlock(pool->mutex);
+    }
     fc_tpool_release_storage(pool);
 }
 

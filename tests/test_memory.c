@@ -431,6 +431,13 @@ static void test_arena(const fc_mem_stats_t *base)
           "arena destroy returns stats to baseline");
 }
 
+static int cmp_void_ptr(const void *a, const void *b)
+{
+    uintptr_t x = (uintptr_t)(*(void *const *)a);
+    uintptr_t y = (uintptr_t)(*(void *const *)b);
+    return (x > y) - (x < y);
+}
+
 static void test_pool(const fc_mem_stats_t *base)
 {
     fc_pool_t *pool = NULL;
@@ -503,13 +510,115 @@ static void test_pool(const fc_mem_stats_t *base)
           "pool create 64-aligned succeeds");
     if (pool != NULL) {
         void *p64 = fc_pool_acquire(pool);
+        void *p64b = fc_pool_acquire(pool);
         CHECK(p64 != NULL && (((uintptr_t)p64) % 64u) == 0, "pool 64-aligned block base");
+        CHECK(p64b != NULL && p64b != p64 && (((uintptr_t)p64b) % 64u) == 0,
+              "pool 64-aligned second block base");
         fc_pool_release(pool, p64);
+        fc_pool_release(pool, p64b);
         fc_pool_destroy(pool);
         pool = NULL;
     }
     fc_pool_destroy(NULL);
     CHECK(fc_pool_capacity(NULL) == 0 && fc_pool_in_use(NULL) == 0, "pool NULL counters safe");
+
+    /* Alignment 1 with a 3-byte block: free-list pointers stored in
+       blocks require void*-aligned blocks, so the effective alignment
+       (and hence block spacing) must be raised above the request. */
+    CHECK(fc_pool_create(3, 1, NULL, &pool) == FC_OK && pool != NULL,
+          "pool create alignment 1 block_size 3 succeeds");
+    if (pool != NULL) {
+        void *p1 = fc_pool_acquire(pool);
+        void *p2 = fc_pool_acquire(pool);
+        CHECK(p1 != NULL && p2 != NULL && p1 != p2, "pool align-1 acquire distinct blocks");
+        CHECK(p1 != NULL && (((uintptr_t)p1) % (uintptr_t)_Alignof(void *)) == 0,
+              "pool align-1 block is void*-aligned (first)");
+        CHECK(p2 != NULL && (((uintptr_t)p2) % (uintptr_t)_Alignof(void *)) == 0,
+              "pool align-1 block is void*-aligned (second)");
+        if (p1 != NULL) {
+            memset(p1, 0x11, 3);
+        }
+        if (p2 != NULL) {
+            memset(p2, 0x22, 3);
+        }
+        CHECK(p1 != NULL && p2 != NULL && ((uint8_t *)p1)[2] == 0x11 &&
+                  ((uint8_t *)p2)[2] == 0x22,
+              "pool align-1 blocks do not overlap");
+        fc_pool_release(pool, p1);
+        fc_pool_release(pool, p2);
+        CHECK(fc_pool_in_use(pool) == 0, "pool align-1 in_use returns to zero");
+        {
+            void *again = fc_pool_acquire(pool);
+            CHECK(again != NULL, "pool align-1 reacquire after releases works");
+            fc_pool_release(pool, again);
+        }
+        fc_pool_destroy(pool);
+        pool = NULL;
+    }
+
+    /* Double release must be a safe no-op: the block must not be
+       threaded onto the free list twice (which would cycle the list
+       and hand the same block out twice). */
+    CHECK(fc_pool_create(8192, 8, NULL, &pool) == FC_OK && pool != NULL,
+          "pool create for double-release test succeeds");
+    if (pool != NULL) {
+        void *p = fc_pool_acquire(pool);
+        void *q = NULL;
+        void *r = NULL;
+        void *extra = NULL;
+        size_t want = 0;
+        size_t n = 0;
+        size_t k = 0;
+        void *all[64];
+        int unique = 1;
+
+        fc_pool_release(pool, p);
+        fc_pool_release(pool, p); /* double release */
+        CHECK(fc_pool_in_use(pool) == 0, "pool double-release ignored (in_use unchanged)");
+        q = fc_pool_acquire(pool);
+        CHECK(q == p && q != NULL, "pool double-release: block handed back exactly once");
+        r = fc_pool_acquire(pool);
+        CHECK(r != NULL && r != q, "pool double-release: next acquire distinct (no cycle)");
+
+        /* Fill the chunk and check every live block is unique. */
+        want = fc_pool_capacity(pool);
+        all[n++] = q;
+        all[n++] = r;
+        while (n < want && n < sizeof(all) / sizeof(all[0])) {
+            void *next = fc_pool_acquire(pool);
+            if (next == NULL) {
+                break;
+            }
+            all[n++] = next;
+        }
+        CHECK(n == want && fc_pool_in_use(pool) == want,
+              "pool double-release: capacity-many blocks acquired");
+        qsort(all, n, sizeof(all[0]), cmp_void_ptr);
+        for (k = 1; k < n; k++) {
+            if (all[k] == all[k - 1]) {
+                unique = 0;
+            }
+        }
+        CHECK(unique, "pool double-release: all acquired blocks unique");
+        extra = fc_pool_acquire(pool); /* crosses into a fresh chunk */
+        CHECK(extra != NULL, "pool double-release: acquire beyond capacity works");
+        if (extra != NULL) {
+            for (k = 0; k < n; k++) {
+                if (extra == all[k]) {
+                    unique = 0;
+                }
+            }
+            CHECK(unique, "pool double-release: new-chunk block distinct from all");
+            fc_pool_release(pool, extra);
+        }
+        for (k = 0; k < n; k++) {
+            fc_pool_release(pool, all[k]);
+        }
+        CHECK(fc_pool_in_use(pool) == 0, "pool double-release: in_use returns to zero");
+        fc_pool_destroy(pool);
+        pool = NULL;
+    }
+
     fc_mem_get_stats(&s);
     CHECK(s.live_allocations == base->live_allocations && s.live_bytes == base->live_bytes,
           "pool destroy returns stats to baseline");

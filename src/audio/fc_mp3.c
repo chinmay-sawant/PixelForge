@@ -2000,10 +2000,28 @@ static void fc_mp3_store_s16le(uint8_t *p, int16_t v)
 /* Reservoir + frame decode                                            */
 /* ------------------------------------------------------------------ */
 
+/* Reservoir compaction bounds. main_data_begin is 9 bits in MPEG-1
+ * and 8 bits in MPEG-2/2.5, so a frame can reference at most 511 bytes
+ * before its own main_data. Compaction between frames therefore keeps
+ * only the last 511 appended bytes; everything older is never read
+ * again. The start cursor advances over that dead prefix cheaply and
+ * the buffer is memmoved back to the front only once the cursor passes
+ * FC_MP3_RESERVOIR_COMPACT_THRESHOLD, which amortises the copy.
+ * FC_MP3_RESERVOIR_MAX_UNCONSUMED is a hard ceiling on live bytes
+ * (len - start): a legitimate frame holds at most the 511-byte
+ * lookback plus one frame of main_data (under 6 KiB for any
+ * header the tables can produce), so 64 KiB is generous headroom and
+ * anything past it means the append/compaction accounting is broken
+ * or the stream is corrupt. */
+#define FC_MP3_RESERVOIR_LOOKBACK 511u
+#define FC_MP3_RESERVOIR_COMPACT_THRESHOLD 65536u
+#define FC_MP3_RESERVOIR_MAX_UNCONSUMED (64u * 1024u)
+
 typedef struct {
     uint8_t *data;
-    size_t len;
+    size_t len;   /* physical end of appended data */
     size_t cap;
+    size_t start; /* physical offset of the oldest byte still needed */
 } fc_mp3_reservoir_t;
 
 static fc_status_t fc_mp3_reservoir_append(fc_mp3_reservoir_t *res, const uint8_t *src,
@@ -2012,6 +2030,9 @@ static fc_status_t fc_mp3_reservoir_append(fc_mp3_reservoir_t *res, const uint8_
     size_t needed = 0;
     if (fc_checked_add_size(res->len, n, &needed) != FC_OK) {
         return FC_ERR_OVERFLOW;
+    }
+    if (needed - res->start > (size_t)FC_MP3_RESERVOIR_MAX_UNCONSUMED) {
+        return FC_ERR_INVALID_FORMAT;
     }
     if (needed > res->cap) {
         size_t ncap = res->cap ? res->cap : 4096u;
@@ -2039,6 +2060,34 @@ static fc_status_t fc_mp3_reservoir_append(fc_mp3_reservoir_t *res, const uint8_
         res->len += n;
     }
     return FC_OK;
+}
+
+/* Advance the start cursor past bytes no future frame can reference
+ * (see FC_MP3_RESERVOIR_LOOKBACK) and, past the threshold, memmove the
+ * retained suffix to the front. Called between frames only, never
+ * mid-frame: the current frame may still need bytes up to 511 bytes
+ * before its own main_data start. */
+static void fc_mp3_reservoir_compact(fc_mp3_reservoir_t *res)
+{
+    size_t drop;
+    size_t keep;
+    if (res->len <= (size_t)FC_MP3_RESERVOIR_LOOKBACK) {
+        return;
+    }
+    drop = res->len - (size_t)FC_MP3_RESERVOIR_LOOKBACK;
+    if (drop > res->start) {
+        res->start = drop;
+    }
+    if (res->start > (size_t)FC_MP3_RESERVOIR_COMPACT_THRESHOLD ||
+        res->start == res->len) {
+        keep = res->len - res->start;
+        if (keep > 0u && res->data != NULL) {
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+            memmove(res->data, res->data + res->start, keep);
+        }
+        res->len = keep;
+        res->start = 0u;
+    }
 }
 
 /* Decode one granule (both channels) from the reservoir bit reader. */
@@ -2163,11 +2212,11 @@ fc_status_t fc_mp3_probe(const uint8_t *data, size_t len, fc_audio_info_t *out,
     }
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(out, 0, sizeof(*out));
-    if (meta != NULL) {
-        fc_mp3_fill_id3v1(data, len, meta);
-    }
     if (data == NULL) {
         return FC_ERR_INVALID_ARG;
+    }
+    if (meta != NULL) {
+        fc_mp3_fill_id3v1(data, len, meta);
     }
     st = fc_mp3_scan(data, len, &scan);
     if (st != FC_OK) {
@@ -2260,6 +2309,7 @@ fc_status_t fc_mp3_decode(const uint8_t *data, size_t len, fc_audio_buffer_t **o
                 goto fail;
             }
             if (fr->is_xing) {
+                fc_mp3_reservoir_compact(&reservoir);
                 continue; /* reservoir timing only; no samples emitted */
             }
             st = fc_mp3_parse_sideinfo(data, len, fr->offset + 4u +
@@ -2291,6 +2341,7 @@ fc_status_t fc_mp3_decode(const uint8_t *data, size_t len, fc_audio_buffer_t **o
                 }
                 out_frame_pos += 576u;
             }
+            fc_mp3_reservoir_compact(&reservoir);
         }
     }
 

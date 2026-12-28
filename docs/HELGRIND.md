@@ -415,3 +415,204 @@ host, while native execution and thread creation work fine. A
 repeat on this same WSL2 and glibc combination is not worth
 another slot. The wave 2 ThreadSanitizer run remains the race
 evidence for these tests.
+
+## Wave 7 retry: new angles
+
+No helgrind run completed on either real binary in wave 7. Four new
+angles were tried in order. Three failed for helgrind, and the
+fourth, DRD, completed clean on both binaries but is not helgrind.
+The mini reproducer in angle 2 settles the cause: a 32 line program
+with no framecore code aborts helgrind at its first `pthread_join`
+in exactly the wave 5 way. The host and helgrind combination is
+broken at join tracking, independent of this codebase and of the
+`fc_thread` wrapper shape. There is no completed helgrind run to
+categorize, so there are no new helgrind race findings in wave 7.
+
+| Binary | Helgrind completed | Error summary |
+| --- | --- | --- |
+| `fc_thread_pool` | no, abort at first join (angle 1, twice) | none, aborted |
+| `fc_thread_pool_pipeline` | no, abort at first pool destroy (angle 1) | none, aborted |
+| `/tmp/mini_pthread` (no framecore code) | no, abort at first join, valgrind 3.24.0 and 3.18.1 | none, aborted |
+
+Builds and runs in wave 7 went through
+`flock /tmp/framecore-wave4.lock`, one command at a time, with
+`-j2` where a build ran. The dynamic test binaries from wave 5 in
+`/tmp/fc-w4-h1` were reused for angles 1 and 4. They are the plain
+Debug build with `debug_info` and no sanitizers.
+
+### Angle 1: dynamic binary with correct glibc debug symbols
+
+Wave 5 did pass `--extra-debuginfo-path`, but the path pointed at
+the `/tmp/vg` apt extract, whose `libc6-dbg` is 2.35-0ubuntu3.20.
+The installed libc is 2.35-0ubuntu3.11. The build IDs do not match:
+the installed `libc.so.6` has build ID
+`4f7b0c955c3d81d7cac1501a2498b69d1d82bfe7`, and the wave 5 extract
+has no `.build-id/4f/` directory at all. Valgrind was silently
+given debug symbols for a different libc build in wave 5.
+
+Wave 7 first tried to obtain the matching 3.11 debug package.
+`apt-get download libc6-dbg=2.35-0ubuntu3.11` fails with "Version
+'2.35-0ubuntu3.11' for 'libc6-dbg' was not found". Apt now offers
+only 3.20 and 3.0 for jammy. The 3.11 `libc6-dbg` package is gone
+from the index, so a matched debuginfo path for the installed libc
+cannot be obtained from apt on this host.
+
+The current `libc6-dbg` 3.20 was downloaded and extracted to
+`/tmp/w7-dbg/extract`. It has the same build ID mismatch as wave
+5: no `.build-id/4f/` directory. Run against `fc_thread_pool` with
+valgrind 3.24.0, `-v`, and
+`--extra-debuginfo-path=/tmp/w7-dbg/extract/usr/lib/debug`, the log
+shows "Reading syms from /usr/lib/x86_64-linux-gnu/libc.so.6" (the
+host libc) and no line loading a debug file from the extract path.
+The run then aborts at the same place as wave 5: Thread 1 in
+helgrind's `pthread_join` wrapper (`hg_intercepts.c:584`, called at
+`hg_intercepts.c:597`), from `fc_thread_join`
+(`src/thread/fc_thread_posix.c:96`), `Assertion 'found' failed` at
+`hg_main.c:5421`, exit 1, zero race reports before the abort. Log
+`/tmp/helgrind-w7-pool-dbg.log`.
+
+As an extension of the same angle, a matched pair was run instead
+of the host libc. `libc6` 3.20 was downloaded and extracted to
+`/tmp/w7-dbg/libc320`. Its `libc.so.6` build ID is
+`c546e4e435647e59d2bd32b6a811346b05c8ccd7`, and the 3.20 debuginfo
+extract does contain the matching file
+`.build-id/c5/46e4e435647e59d2bd32b6a811346b05c8ccd7.debug`. The
+pool binary was run through the extracted loader with
+`--library-path /tmp/w7-dbg/libc320/lib/x86_64-linux-gnu` and the
+same `--extra-debuginfo-path`. The log confirms valgrind read
+syms from the extracted libc ("Reading syms from
+/tmp/w7-dbg/libc320/lib/x86_64-linux-gnu/libc.so.6", line 84) and
+redirected `pthread_mutex_lock` and `pthread_join` in that libc.
+The result was the identical `hg_main.c:5421` assertion. Log
+`/tmp/helgrind-w7-pool-matched.log`. Correct, matched debuginfo
+changes nothing. `VALGRIND_OPTS` was not tried as a separate
+variable, per the wave 7 plan to keep this angle to the debuginfo
+path.
+
+The pipeline binary with the fresh debuginfo path behaves as in
+wave 5: it reaches the first pool destroy and aborts at the same
+join (`fc_thread_join` at `src/thread/fc_thread_posix.c:96` from
+`fc_tpool_stop_and_join` at `src/thread/fc_tpool.c:104`), exit 1,
+no error summary. The log holds 26 "Possible data race" reports
+before the abort, 48 "Locks held: none" lines, and 28 "Bug in
+libpthread" lock reports. That is the wave 5 broken lock tracking
+signature. Log `/tmp/helgrind-w7-pipeline-dbg.log`.
+
+### Angle 2: minimal reproducer, no framecore code
+
+`/tmp/mini_pthread.c` is 32 lines of plain pthread code: a static
+mutex from `PTHREAD_MUTEX_INITIALIZER`, a shared counter, four
+rounds of `pthread_create` and `pthread_join` with a stack
+`pthread_t` and NULL attributes, each round incrementing the
+counter 1000 times under the mutex. No framecore code, no wrapper
+struct, no heap thread handle, no trampoline.
+
+Native it prints `counter=4000` and exits 0. Under helgrind 3.24.0
+it aborts at the first join:
+
+```
+Helgrind: hg_main.c:5421 (hg_handle_client_request): Assertion 'found' failed.
+Thread 1: ... at pthread_join_WRK (hg_intercepts.c:584)
+          by pthread_join (hg_intercepts.c:597)
+          by main (mini_pthread.c:27)
+```
+
+Exit 1, no `ERROR SUMMARY`. Under the 3.18.1 apt extract at
+`/tmp/vg` the same program aborts identically
+(`hg_main.c:5379` in that version). Logs
+`/tmp/helgrind-w7-mini.log` and `/tmp/helgrind-w7-mini-318.log`.
+
+This is the definitive verdict for wave 7. The crash needs nothing
+from this codebase. It does not need the heap allocated wrapper
+struct in `fc_thread_create` (`src/thread/fc_thread_posix.c:72` to
+`:79`), the trampoline at `:52`, the mutex wrapper at `:132`, or
+any detached or stack allocated thread handle pattern. A plain
+stack `pthread_t` reproduces it. The differential test planned
+for the case where the mini passes was not run, because the mini
+did not pass. There is nothing to add incrementally to reach the
+crash. It is already there in 32 lines without our code.
+
+### Angle 3: partial static pthread linking
+
+GCC 11.4 has no `-static-pthread` option ("unrecognized
+command-line option"). Two `-Bstatic` variants were built from
+the mini reproducer, since the link level facts are the same for
+any binary on this glibc.
+
+`-Wl,-Bstatic -lpthread -Wl,-Bdynamic` builds a dynamic
+executable whose only shared library is `libc.so.6`. It runs
+natively (`counter=4000`) and aborts under helgrind at the same
+first join with the same assertion. In glibc 2.35 `libpthread` is
+an empty compatibility archive and the `pthread_*` symbols live
+in `libc.so.6`, so statically linking `-lpthread` pulls nothing
+and the binary is unchanged in every respect helgrind cares
+about.
+
+`-Wl,-Bstatic -lc -Wl,-Bdynamic` segfaults natively (exit 139)
+and was discarded as an invalid target. Mixing the static libc
+with the dynamic loader and `libgcc_s` does not produce a runnable
+program here.
+
+No partial static variant on this glibc puts the intercepted
+pthread entry points in scope while keeping dynamic libc lock
+tracking. Any variant that really does static link the pthread
+code into the executable lands in the wave 6 blindness, with
+internal copies of the pthread functions bypassing helgrind's
+interceptors. Angle 3 is closed.
+
+### Angle 4: DRD cross-check, not helgrind
+
+DRD was run on both dynamic binaries from `/tmp/fc-w4-h1` with
+valgrind 3.24.0. This is a different tool. Its result is evidence
+about the host, not a helgrind result, and is recorded separately
+for that reason.
+
+```
+flock /tmp/framecore-wave4.lock -c 'timeout 580 /tmp/vgbuild-install/bin/valgrind --tool=drd --error-exitcode=99 --log-file=/tmp/drd-w7-pool.log /tmp/fc-w4-h1/fc_thread_pool'
+flock /tmp/framecore-wave4.lock -c 'timeout 580 /tmp/vgbuild-install/bin/valgrind --tool=drd --error-exitcode=99 --log-file=/tmp/drd-w7-pipeline.log /tmp/fc-w4-h1/fc_thread_pool_pipeline'
+```
+
+Both runs completed. `fc_thread_pool` printed all 62 PASS lines
+and exited 0. `fc_thread_pool_pipeline` printed all 51 PASS lines
+and exited 0. Both DRD logs are 9 lines and end with the same
+summary:
+
+```
+ERROR SUMMARY: 0 errors from 0 contexts (suppressed: 8 from 4)
+```
+
+The suppressed count was not opened up in wave 7. It is identical
+on both binaries and comes from the default suppression set.
+
+DRD tracks pthread locks and joins on this host and this glibc
+with no trouble and found no race in either binary over a full
+run. That supports the angle 2 verdict from the other side: the
+failure is specific to helgrind's join registration here, not a
+host wide pthread problem and not a defect pattern in these tests
+that another lock tracking tool can see. It does not satisfy a
+checklist item worded for helgrind. DRD and helgrind model locks
+and atomics differently, and a clean DRD run is not a clean
+helgrind run.
+
+### Recommendation
+
+Do not tick the Phase 6 helgrind item as "run helgrind clean".
+There is still no completed helgrind run on either binary, on
+this host, by any of the routes tried across waves 5, 6, and 7.
+Wave 7 closes the remaining explanations. It is not the missing
+debug symbols (angle 1, matched pair included), it is not
+anything in the `fc_thread` wrapper pattern (angle 2, definitive),
+and there is no partial static link variant that helps (angle 3).
+
+The race evidence for these tests now rests on two completed
+clean runs by other tools: ThreadSanitizer in wave 2 and DRD in
+wave 7, both with zero errors over the full test binaries. If
+integration wants to close the checklist item on that combined
+evidence, the honest wording is that helgrind itself is broken on
+this host and glibc combination, proven by the mini reproducer,
+and that TSan plus DRD stand in for it. Ticking the item as a
+helgrind clean run would misstate what was run. A real helgrind
+run still wants a host where the packaged valgrind gets past the
+first `pthread_join`: bare metal Linux or a VM with Ubuntu's
+`valgrind` and `libc6-dbg` installed as a matched pair, per the
+wave 5 commands above.

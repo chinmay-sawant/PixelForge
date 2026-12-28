@@ -592,6 +592,37 @@ int main(void)
         fc_image_destroy(src);
     }
 
+    /* image_valid checked arithmetic (#15): a packed row of 2^32 bytes
+     * (0x40000000 px * 4 channels) wraps to 0 in unchecked 32-bit size_t
+     * math; the checked stride computation must reject it instead of
+     * letting the filter run. Likewise stride*(height-1) overflow. */
+    {
+        uint8_t backing[64];
+        fc_image_t fake;
+        memset(backing, 0xABu, sizeof(backing));
+        memset(&fake, 0, sizeof(fake));
+        fake.width = 0x40000000u;
+        fake.height = 2u;
+        fake.format = FC_PIXFMT_RGBA32;
+        fake.data = backing;
+        fake.stride = 64u;
+        fake.data_size = sizeof(backing);
+        check(fc_image_adjust_brightness_contrast(&fake, 10, 1.0f) == FC_ERR_INVALID_ARG &&
+                  backing[0] == 0xABu && backing[sizeof(backing) - 1u] == 0xABu,
+              "filter image_valid rejects 2^32 packed row, buffer untouched (#15)");
+
+        memset(&fake, 0, sizeof(fake));
+        fake.width = 1u;
+        fake.height = 3u;
+        fake.format = FC_PIXFMT_GRAY8;
+        fake.data = backing;
+        fake.stride = ((size_t)-1) / 2u + 1u;
+        fake.data_size = (size_t)-1;
+        check(fc_image_adjust_brightness_contrast(&fake, 10, 1.0f) == FC_ERR_INVALID_ARG &&
+                  backing[0] == 0xABu,
+              "filter image_valid rejects stride*(height-1) overflow (#15)");
+    }
+
     /* Leak check */
     {
         fc_mem_stats_t now = {0u, 0u, 0u, 0u, 0u, 0u};

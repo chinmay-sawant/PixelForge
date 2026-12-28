@@ -49,9 +49,16 @@ typedef uint32_t fc_vtb_codec_type_t;
 /* kCMVideoCodecType_H264 ('h264'). */
 #define FC_VTB_CODEC_TYPE_H264 0x68323634u
 
-/* CVPixelFormatType fourccs handled in the conversion step. */
-#define FC_VTB_PIXFMT_420F_PLANAR 0x34323066u       /* '420f' */
-#define FC_VTB_PIXFMT_420V_BIPLANAR 0x34323076u     /* '420v' */
+/* CVPixelFormatType fourccs handled in the conversion step. Wave-7
+   audit correction: '420f' is bi-planar FULL range, not planar (the
+   wave-6 label was wrong); planar video range is 'y420'. Full-range
+   formats ('420f' bi-planar, 'f420' planar) are defined only so the
+   unsupported fall-through below can name them: the converters assume
+   BT.601 limited range, so full-range buffers fall back to CPU. */
+#define FC_VTB_PIXFMT_420Y_PLANAR_VIDEO 0x79343230u /* 'y420' */
+#define FC_VTB_PIXFMT_420V_BIPLANAR_VIDEO 0x34323076u /* '420v' */
+#define FC_VTB_PIXFMT_420F_BIPLANAR_FULL 0x34323066u /* '420f' (unsupported) */
+#define FC_VTB_PIXFMT_F420_PLANAR_FULL 0x66343230u    /* 'f420' (unsupported) */
 
 /* kCVPixelBufferLock_ReadOnly. */
 #define FC_VTB_PIXEL_LOCK_READONLY 1u
@@ -157,13 +164,24 @@ typedef size_t (*fc_vtb_cv_pixel_buffer_get_plane_stride_fn)(
 /* CoreFoundation. */
 typedef void (*fc_vtb_cf_release_fn)(fc_vtb_cf_type_ref_t value);
 typedef fc_vtb_cf_type_ref_t (*fc_vtb_cf_retain_fn)(fc_vtb_cf_type_ref_t value);
+/* CFDictionaryCreateMutable(NULL allocator = default, capacity,
+   &keyCallbacks, &valueCallbacks). The callbacks arguments point at
+   the exported kCFTypeDictionaryKeyCallBacks / ValueCallBacks structs
+   themselves, so they are modelled as opaque pointers here. */
+typedef fc_vtb_cf_dictionary_ref_t (*fc_vtb_cf_dict_create_mutable_fn)(
+    fc_vtb_cf_allocator_ref_t allocator, long capacity,
+    const void *key_callbacks, const void *value_callbacks);
+typedef void (*fc_vtb_cf_dict_set_value_fn)(
+    fc_vtb_cf_dictionary_ref_t dictionary, const void *key,
+    const void *value);
 
 /* dlsym yields void*; memcpy into the typed pointer avoids the
    pedantic object-to-function-pointer conversion. */
 #define FC_VTB_RESOLVE(handle, symbol_name, out_var)                        \
     do {                                                                    \
         void *fc_vtb_raw = dlsym((handle), (symbol_name));                  \
-        memcpy(&(out_var), &fc_vtb_raw, sizeof(out_var));                   \
+        memcpy((void *)&(out_var), (const void *)&fc_vtb_raw,               \
+               sizeof(out_var));                                            \
     } while (0)
 
 typedef struct {
@@ -189,6 +207,15 @@ typedef struct {
     fc_vtb_cv_pixel_buffer_get_plane_stride_fn pixel_get_plane_stride;
     fc_vtb_cf_release_fn cf_release;
     fc_vtb_cf_retain_fn cf_retain;
+    /* Optional hardware-decoder specification pieces (wave 7). Any of
+       these may be NULL on a framework build that lacks them; the
+       caller then passes a NULL specification and decode proceeds. */
+    fc_vtb_cf_dict_create_mutable_fn dict_create_mutable;
+    fc_vtb_cf_dict_set_value_fn dict_set_value;
+    fc_vtb_cf_type_ref_t cf_boolean_true; /* dereferenced kCFBooleanTrue */
+    fc_vtb_cf_type_ref_t vt_hw_decode_key; /* dereferenced VT spec key */
+    const void *dict_key_callbacks; /* &kCFTypeDictionaryKeyCallBacks */
+    const void *dict_value_callbacks; /* &kCFTypeDictionaryValueCallBacks */
 } fc_vtb_api_t;
 
 static uint8_t fc_vtb_clip8(int value)
@@ -204,7 +231,10 @@ static uint8_t fc_vtb_clip8(int value)
 
 /* Planar I420 (Y plane, then U/V planes at half resolution, nearest
    chroma) to RGB24 using the BT.601 limited-range formula pattern from
-   fc_h264.c. Used for '420f' pixel buffers. */
+   fc_h264.c. Used for 'y420' (planar, video/limited range) pixel
+   buffers. This file has no SPS RBSP parser, so the SPS VUI
+   colour/full-range flags are never captured; limited range is an
+   explicit assumption of both converters here (wave-7 audit). */
 static fc_status_t fc_vtb_yuv420p_to_rgb24(uint32_t width, uint32_t height,
                                            const uint8_t *y_plane,
                                            size_t y_stride,
@@ -259,9 +289,12 @@ static fc_status_t fc_vtb_yuv420p_to_rgb24(uint32_t width, uint32_t height,
     return FC_OK;
 }
 
-/* Bi-planar 4:2:0 ('420v'): Y plane plus one plane of interleaved
-   Cb/Cr pairs (Cb first) at half resolution. Same BT.601 limited
-   formula as the planar helper. */
+/* Bi-planar 4:2:0 ('420v', video/limited range): Y plane plus one
+   plane of interleaved Cb/Cr pairs (Cb first, NV12 order) at half
+   resolution. Same BT.601 limited formula as the planar helper. The
+   chroma stride is bytes per Cb/Cr row (>= 2*chroma_width, padding
+   included) and the row is y/2; the deinterleave is the (x/2)*2 /
+   (x/2)*2+1 indexing in the loop below, audited wave 7. */
 static fc_status_t fc_vtb_biplanar420_to_rgb24(uint32_t width, uint32_t height,
                                                const uint8_t *y_plane,
                                                size_t y_stride,
@@ -312,6 +345,23 @@ static fc_status_t fc_vtb_biplanar420_to_rgb24(uint32_t width, uint32_t height,
     }
     *out = image;
     return FC_OK;
+}
+
+/* dlsym on a data symbol returns the address of the exported variable,
+   not the variable's value. For CFString/CFBoolean constants the
+   variable holds a CF reference, so this copies that reference out
+   (kCFBooleanTrue, kVTVideoDecoderSpecification_* keys). The dictionary
+   callback structs are the opposite case: the variable IS the struct,
+   so callers keep the dlsym address itself for those. */
+static fc_vtb_cf_type_ref_t fc_vtb_resolve_data_ref(void *handle,
+                                                    const char *name)
+{
+    void *address = dlsym(handle, name);
+
+    if (address == NULL) {
+        return NULL;
+    }
+    return *(fc_vtb_cf_type_ref_t *)address;
 }
 
 /* Loads every framework and symbol the decode path needs. Returns 1
@@ -386,6 +436,24 @@ static int fc_vtb_api_load(fc_vtb_api_t *api)
                    api->pixel_get_plane_stride);
     FC_VTB_RESOLVE(api->cf_handle, "CFRelease", api->cf_release);
     FC_VTB_RESOLVE(api->cf_handle, "CFRetain", api->cf_retain);
+    /* Optional (wave 7): hardware decoder specification. Resolved but
+       deliberately NOT in the required check below, so a build lacking
+       any piece falls back to a NULL specification instead of failing
+       the whole decode. The two data-ref values are dereferenced
+       copies; the two callback pointers are struct addresses. */
+    FC_VTB_RESOLVE(api->cf_handle, "CFDictionaryCreateMutable",
+                   api->dict_create_mutable);
+    FC_VTB_RESOLVE(api->cf_handle, "CFDictionarySetValue",
+                   api->dict_set_value);
+    api->cf_boolean_true =
+        fc_vtb_resolve_data_ref(api->cf_handle, "kCFBooleanTrue");
+    api->vt_hw_decode_key = fc_vtb_resolve_data_ref(
+        api->vt_handle,
+        "kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder");
+    api->dict_key_callbacks =
+        dlsym(api->cf_handle, "kCFTypeDictionaryKeyCallBacks");
+    api->dict_value_callbacks =
+        dlsym(api->cf_handle, "kCFTypeDictionaryValueCallBacks");
 
     if (api->is_hw_supported == NULL || api->session_create == NULL ||
         api->decode_with_handler == NULL || api->session_invalidate == NULL ||
@@ -438,6 +506,31 @@ static void fc_vtb_api_unload(fc_vtb_api_t *api)
         (void)dlclose(api->vt_handle);
         api->vt_handle = NULL;
     }
+}
+
+/* Best-effort hardware decoder specification {EnableHardware...: true}
+   for VTDecompressionSessionCreate. Returns NULL (VideoToolbox chooses
+   the decoder) when any optional piece is missing or creation fails;
+   the caller releases a non-NULL result after the create call, since
+   the session retains/copies what it needs. Never fails the decode. */
+static fc_vtb_cf_dictionary_ref_t fc_vtb_create_hw_decoder_spec(
+    const fc_vtb_api_t *api)
+{
+    fc_vtb_cf_dictionary_ref_t spec = NULL;
+
+    if (api == NULL || api->dict_create_mutable == NULL ||
+        api->dict_set_value == NULL || api->cf_boolean_true == NULL ||
+        api->vt_hw_decode_key == NULL || api->dict_key_callbacks == NULL ||
+        api->dict_value_callbacks == NULL) {
+        return NULL;
+    }
+    spec = api->dict_create_mutable(NULL, 1L, api->dict_key_callbacks,
+                                     api->dict_value_callbacks);
+    if (spec == NULL) {
+        return NULL;
+    }
+    api->dict_set_value(spec, api->vt_hw_decode_key, api->cf_boolean_true);
+    return spec;
 }
 
 /* One NAL unit view into caller-owned bytes (header byte included). */
@@ -708,11 +801,16 @@ static fc_status_t fc_vtb_build_sample(const uint8_t *data, size_t len,
 
 /* Result handed to the output-handler block. The block captures a
    pointer to this stack struct; the main thread waits for asynchronous
-   frames before reading it, and the struct outlives the call. */
+   frames before reading it, and the struct outlives the call. Wave-7
+   sync fix: `done` is touched only through __atomic builtins. The
+   block stores status/image (after CFRetain) and then release-stores
+   done=1; the reader acquire-loads done after the wait, so those
+   writes happen-before the reads. Plain/volatile flag access (wave 6)
+   relied entirely on the opaque wait for ordering. */
 typedef struct {
     fc_vtb_pixel_buffer_ref_t image; /* retained by the block */
     fc_vtb_os_status_t status;
-    volatile int done;
+    int done; /* __atomic access only; see above */
 } fc_vtb_decode_ctx_t;
 
 #undef FC_VTB_RESOLVE
@@ -743,6 +841,7 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
     uint32_t info_flags = 0u;
     fc_vtb_decode_ctx_t decode_ctx;
     fc_vtb_cf_retain_fn cf_retain;
+    fc_vtb_cf_dictionary_ref_t decoder_spec = NULL;
     int hw_supported = 0;
     fc_vtb_os_status_t vt_status;
     fc_status_t status = FC_ERR_UNSUPPORTED;
@@ -804,10 +903,10 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
     }
     cf_retain = api.cf_retain;
 
-    /* Hardware query is advisory: a session that ends up software is
-       still a valid decode, so the result never gates the attempt. */
+    /* Hardware query steers the decoder specification only: a session
+       that ends up software is still a valid decode, so the result
+       never gates the attempt. */
     hw_supported = api.is_hw_supported(FC_VTB_CODEC_TYPE_H264) != 0;
-    (void)hw_supported;
 
     param_ptrs[0] = sps.ptr;
     param_ptrs[1] = pps.ptr;
@@ -819,8 +918,13 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
         goto fc_vtb_decode_done;
     }
 
-    /* Block buffer with its own storage (NULL memory block), filled by
-       copying the assembled sample in; no ownership aliasing. */
+    /* Block buffer with its own storage: a NULL memory block makes
+       CMBlockBuffer allocate blockLength bytes via the block allocator
+       (NULL = default allocator), and CMBlockBufferReplaceDataBytes
+       then COPIES au in (it also assures the block memory). So au is
+       not referenced by the block buffer and could be freed right
+       after the replace; keeping it until teardown below, after the
+       asynchronous wait, is the conservative ordering and also safe. */
     vt_status = api.block_buffer_create(NULL, NULL, au_len, NULL, NULL, 0u,
                                         au_len, 0u, &block_buffer);
     if (vt_status != 0 || block_buffer == NULL) {
@@ -831,9 +935,14 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
         goto fc_vtb_decode_done;
     }
 
-    /* One sample, one timing entry at zero with valid flags (duration
-       invalid), explicit single-entry size array. CM_TIME flags: 1 is
-       kCMTimeFlags_Valid. */
+    /* One sample (numSamples=1), one timing entry and one size entry:
+       entry counts must be 0, 1 or numSamples, so 1/1 is the matched
+       form. The explicit one-entry size array avoids the NULL/0-array
+       form (which would mean one whole-buffer sample); here it states
+       the same thing directly as au_len. CMSampleBufferCreate copies
+       both arrays, so these stack values need not outlive the call.
+       Timing at zero with valid flags (duration invalid = all-zero
+       CMTime). CM_TIME flags: 1 is kCMTimeFlags_Valid. */
     memset(&timing, 0, sizeof(timing));
     timing.presentation_ts.value = 0;
     timing.presentation_ts.timescale = 1;
@@ -850,11 +959,21 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
         goto fc_vtb_decode_done;
     }
 
-    /* NULL output-callback record and NULL attribute dictionaries: the
+    /* NULL output-callback record and NULL image attributes: the
        decoder picks the output pixel format, and delivery goes through
-       the per-frame block below instead of a session callback. */
-    vt_status = api.session_create(NULL, format_desc, NULL, NULL, NULL,
-                                   &session);
+       the per-frame block below instead of a session callback. The
+       decoder specification requests hardware acceleration only when
+       VTIsHardwareDecodeSupported said yes, and only on a best-effort
+       basis: NULL (any piece missing) lets VideoToolbox choose, which
+       is the wave-6 behaviour. Released right after create either way. */
+    if (hw_supported) {
+        decoder_spec = fc_vtb_create_hw_decoder_spec(&api);
+    }
+    vt_status = api.session_create(NULL, format_desc, decoder_spec, NULL,
+                                   NULL, &session);
+    if (decoder_spec != NULL) {
+        api.cf_release(decoder_spec);
+    }
     if (vt_status != 0 || session == NULL) {
         goto fc_vtb_decode_done;
     }
@@ -872,23 +991,30 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
                 ctx->status = callback_status;
                 if (callback_image != NULL) {
                     /* The image buffer is only borrowed for the call;
-                       retain it for the conversion after the wait. */
+                       retain it (before the release-store below) for
+                       the conversion after the wait. */
                     (void)cf_retain(callback_image);
                     ctx->image = callback_image;
                 }
-                ctx->done = 1;
+                __atomic_store_n(&ctx->done, 1, __ATOMIC_RELEASE);
             };
 
         vt_status = api.decode_with_handler(session, sample_buffer, 0u,
                                             &info_flags, output_handler);
+        /* Always wait before reading ctx or tearing down, even when
+           the submit call failed: the headers say the handler is not
+           called on a submit error, but draining here is harmless and
+           covers an implementation that queued it anyway. Waiting
+           inside this scope also keeps the block variable alive until
+           any queued invocation is done with it. */
+        (void)api.session_wait(session);
         if (vt_status != 0) {
             goto fc_vtb_decode_done;
         }
     }
     (void)info_flags;
-    (void)api.session_wait(session);
-    if (!decode_ctx.done || decode_ctx.status != 0 ||
-        decode_ctx.image == NULL) {
+    if (__atomic_load_n(&decode_ctx.done, __ATOMIC_ACQUIRE) == 0 ||
+        decode_ctx.status != 0 || decode_ctx.image == NULL) {
         goto fc_vtb_decode_done;
     }
     image_buffer = decode_ctx.image;
@@ -907,7 +1033,7 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
             0) {
             goto fc_vtb_decode_done;
         }
-        if (pixel_format == FC_VTB_PIXFMT_420F_PLANAR) {
+        if (pixel_format == FC_VTB_PIXFMT_420Y_PLANAR_VIDEO) {
             const uint8_t *y_plane = (const uint8_t *)api.pixel_get_plane(
                 image_buffer, 0u);
             const uint8_t *u_plane = (const uint8_t *)api.pixel_get_plane(
@@ -924,7 +1050,7 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
                                         out) == FC_OK) {
                 status = FC_OK;
             }
-        } else if (pixel_format == FC_VTB_PIXFMT_420V_BIPLANAR) {
+        } else if (pixel_format == FC_VTB_PIXFMT_420V_BIPLANAR_VIDEO) {
             const uint8_t *y_plane = (const uint8_t *)api.pixel_get_plane(
                 image_buffer, 0u);
             const uint8_t *cbcr_plane =
@@ -942,10 +1068,19 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
         }
         (void)api.pixel_unlock(image_buffer,
                                (uint64_t)FC_VTB_PIXEL_LOCK_READONLY);
-        /* Any other pixel format stays FC_ERR_UNSUPPORTED: fall back. */
+        /* Any other pixel format stays FC_ERR_UNSUPPORTED: fall back.
+           That includes full-range '420f'/'f420' (see defines above)
+           and 10-bit formats, which the limited-range BT.601
+           converters must not claim. */
     }
 
 fc_vtb_decode_done:
+    /* Teardown order (all after the asynchronous wait above):
+       retained pixel buffer, invalidate then release the session,
+       sample buffer, block buffer, format description, the malloc'd
+       au copy (already copied into the block buffer, freed last for
+       conservatism), then dlclose. decoder_spec was already released
+       immediately after session creation. */
     if (image_buffer != NULL) {
         api.cf_release(image_buffer);
     } else if (decode_ctx.image != NULL) {

@@ -1105,10 +1105,16 @@ fc_status_t fc_avi_write_mjpeg_file(const char *path, fc_image_t *const *frames,
     if (ok) {
         long movi_end = ftell(fp);
         long file_end;
-        /* movi LIST size. */
+        /* movi LIST size. RIFF chunk sizes are 32-bit fields: a span
+         * past UINT32_MAX must fail rather than truncate here. */
         if (movi_pos >= 0L && movi_end >= movi_pos + 8L) {
-            ok = ok && patch_u32le(fp, movi_pos + 4L,
-                                   (uint32_t)(movi_end - movi_pos - 8L));
+            uint64_t movi_size = (uint64_t)(movi_end - movi_pos - 8L);
+            if (movi_size > (uint64_t)UINT32_MAX) {
+                st = FC_ERR_OVERFLOW;
+                ok = 0;
+            } else {
+                ok = ok && patch_u32le(fp, movi_pos + 4L, (uint32_t)movi_size);
+            }
         } else {
             ok = 0;
         }
@@ -1125,19 +1131,35 @@ fc_status_t fc_avi_write_mjpeg_file(const char *path, fc_image_t *const *frames,
         }
         file_end = ftell(fp);
         if (ok && file_end >= 8L) {
-            ok = ok && patch_u32le(fp, 4L, (uint32_t)(file_end - 8L));
+            uint64_t riff_size = (uint64_t)(file_end - 8L);
+            if (riff_size > (uint64_t)UINT32_MAX) {
+                st = FC_ERR_OVERFLOW;
+                ok = 0;
+            } else {
+                ok = ok && patch_u32le(fp, 4L, (uint32_t)riff_size);
+            }
         } else if (ok) {
             ok = 0;
         }
         if (ok && hdrl_pos >= 0L && movi_pos > hdrl_pos) {
-            ok = ok && patch_u32le(fp, hdrl_pos + 4L,
-                                   (uint32_t)(movi_pos - hdrl_pos - 8L));
+            uint64_t hdrl_size = (uint64_t)(movi_pos - hdrl_pos - 8L);
+            if (hdrl_size > (uint64_t)UINT32_MAX) {
+                st = FC_ERR_OVERFLOW;
+                ok = 0;
+            } else {
+                ok = ok && patch_u32le(fp, hdrl_pos + 4L, (uint32_t)hdrl_size);
+            }
         } else if (ok) {
             ok = 0;
         }
         if (ok && strl_pos >= 0L && movi_pos > strl_pos) {
-            ok = ok && patch_u32le(fp, strl_pos + 4L,
-                                   (uint32_t)(movi_pos - strl_pos - 8L));
+            uint64_t strl_size = (uint64_t)(movi_pos - strl_pos - 8L);
+            if (strl_size > (uint64_t)UINT32_MAX) {
+                st = FC_ERR_OVERFLOW;
+                ok = 0;
+            } else {
+                ok = ok && patch_u32le(fp, strl_pos + 4L, (uint32_t)strl_size);
+            }
         } else if (ok) {
             ok = 0;
         }

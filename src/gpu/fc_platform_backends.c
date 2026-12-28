@@ -1,3 +1,6 @@
+/* Standard feature test macro. The underscore name is reserved by design. */
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+#define _POSIX_C_SOURCE 200809L
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -93,7 +96,7 @@ static int fc_platform_probe_vaapi(void)
     /* A full probe would open a DRM fd and call vaInitialize on a
        vaGetDisplayDRM display; that needs /dev/dri/card* handling.
        Opening the render node is the cheap device-side check. */
-    fd = open("/dev/dri/renderD128", O_RDWR);
+    fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         return 0;
     }

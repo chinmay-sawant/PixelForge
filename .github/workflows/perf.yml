@@ -1,0 +1,104 @@
+name: perf
+
+# Performance smoke alarm against benchmarks/baseline.json.
+#
+# Runners are shared GitHub-hosted VMs, not dedicated hardware: the same
+# commit routinely varies by well over 10% run-to-run there. The thresholds
+# below are therefore smoke alarms, not gates of record -- a red scheduled
+# run means "look at the uploaded current.jsonl and the table in the log",
+# not proof of a regression. Nobody should merge or revert on this alone
+# without a local, idle-machine re-measure (docs/BENCHMARKING.md).
+#
+# Threshold policy:
+#   - schedule / workflow_dispatch: strict, 20% -- a breach fails the job.
+#   - pull_request: advisory, 35% -- the check step is continue-on-error,
+#     so the table and verdict are visible on the PR without blocking it.
+#     The looser bound reflects noisier, possibly loaded PR runners.
+#
+# Regenerating the baseline (do NOT fold this into a feature change):
+#   1. On a quiet machine, build Release with benchmarks on and run one
+#      full measured pass, e.g. `build/fc_bench_simd 5 5 --json` (see
+#      docs/BENCHMARKING.md sections 1-3; sanitizers off).
+#   2. Convert that JSONL run into baseline.json's shape,
+#      {"results": [{"op","backend","us_per_op",...}, ...]}, keeping the
+#      environment/meta details alongside (extra fields are ignored by
+#      benchmarks/check_perf.py).
+#   3. Commit the replaced benchmarks/baseline.json in a *separate*
+#      commit whose message names the host, build flags and command, so
+#      later drift is attributable.
+#
+# Schedule: Mondays 05:17 UTC, deliberately apart from deps (Mon 04:23,
+# .github/workflows/deps.yml) and fuzz (daily 03:17 UTC,
+# .github/workflows/fuzz.yml) so the three never pile onto the same
+# top-of-hour rush or each other.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "benchmarks/**"
+  schedule:
+    - cron: "17 5 * * 1"
+
+# Never run two perf jobs at once; let a run in progress finish rather
+# than cancelling it (timing samples must not be truncated mid-run).
+concurrency:
+  group: perf
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  perf:
+    name: perf
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DFC_BUILD_BENCHMARKS=ON
+
+      - name: Build
+        run: cmake --build build --target fc_bench_simd -j "$(nproc)"
+
+      # 3 x 3 (iterations x repeats): a deliberately small smoke sample,
+      # not a publishable measurement. The 20-minute step budget is
+      # headroom for a loaded runner, not an expected duration.
+      - name: Run fc_bench_simd
+        timeout-minutes: 20
+        run: ./build/fc_bench_simd 3 3 --json > current.jsonl
+
+      # Event name is passed through the environment as well as in the
+      # `if:` conditions so the log shows which policy applied.
+      - name: Check perf (strict, schedule/manual)
+        if: github.event_name != 'pull_request'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          echo "event=$EVENT_NAME threshold=0.20 (strict)"
+          python3 benchmarks/check_perf.py benchmarks/baseline.json current.jsonl --threshold 0.20
+
+      - name: Check perf (advisory, pull request)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          echo "event=$EVENT_NAME threshold=0.35 (advisory, non-blocking)"
+          python3 benchmarks/check_perf.py benchmarks/baseline.json current.jsonl --threshold 0.35
+
+      - name: Upload current.jsonl
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-current
+          path: current.jsonl
+          retention-days: 30

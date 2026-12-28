@@ -24,18 +24,11 @@ extern "C" {
  *    Other chroma formats / field pictures return
  *    FC_ERR_UNSUPPORTED from probe and decode.
  *  - Decode: CAVLC and CABAC I-slices only (slice_type 2/7, incl.
- *    all-intra; CABAC requires deblocking disabled, see below).
- *    P/B slices, separate colour planes, and
- *    deblocking-filter-enabled pictures return
- *    FC_ERR_UNSUPPORTED (probe still works for CABAC/P/B streams).
- *    Deblocking: decode proceeds only when deblocking is disabled
- *    in the slice header (disable_deblocking_filter_idc==1). When
- *    filtering is enabled (idc==0 or 2, or the PPS omits the control
- *    fields, which infers idc==0) the output would differ from a
- *    filtering decoder, so decode returns FC_ERR_UNSUPPORTED rather
- *    than wrong pixels. The test fixture is encoded with x264
- *    -x264opts no-deblock (which sets idc==1; note that x264's
- *    -deblock alpha:beta only sets the filter offsets).
+ *    all-intra), with the H.264 deblocking filter applied for
+ *    idc 0/2 (idc 1 disables it; PPS flag 0 infers idc 0).
+ *    P/B slices and separate colour planes return
+ *    FC_ERR_UNSUPPORTED (probe still works for CABAC/P/B streams;
+ *    see fc_h264_p.h for the CAVLC P-slice decoder).
  *  - CAVLC includes I_NxN (4x4 intra), I_PCM, and I_16x16 modes,
  *    chroma DC/AC, 4x4 integer inverse transform, dequantisation
  *    (scaling lists when present, chroma QP mapping; QP==0
@@ -50,8 +43,8 @@ extern "C" {
 
 /* Decodes one access unit (Annex B bytestream or AVCC length-prefixed
    samples when codec_private contains avcC). Intra (I-slice) CAVLC
-   and CABAC (deblocking disabled) pictures are supported; other
-   cases return FC_ERR_UNSUPPORTED. */
+   and CABAC pictures, including deblocking-filtered ones, are
+   supported; other cases return FC_ERR_UNSUPPORTED. */
 fc_status_t fc_h264_decode_frame(const uint8_t *data, size_t len,
                                  const uint8_t *codec_private, size_t cp_len,
                                  fc_image_t **out);

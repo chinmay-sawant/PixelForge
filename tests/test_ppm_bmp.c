@@ -383,6 +383,103 @@ static void test_file_roundtrips(void)
           "bmp missing file NOT_FOUND");
 }
 
+/* Wave-8 security regressions: #11 PPM prealloc, #16 BMP/PPM encoder
+ * data_size validation. Peak deltas prove the binary case no longer
+ * allocates the claimed image before rejecting a short raster. */
+static void test_security_regressions(void)
+{
+    fc_mem_stats_t before;
+    fc_mem_stats_t after;
+    size_t peak_delta = 0;
+    fc_image_t *img = NULL;
+    fc_status_t st;
+
+    /* (1) Binary claim at the max allowed pixel count (8192x8192 passes
+     * dimension limits; 16384x16384 would already fail them) with a
+     * 10-byte raster: TRUNCATED with a small allocation peak. The old
+     * code allocated ~192 MiB before this check. */
+    {
+        static const char hdr[] = "P6\n8192 8192\n255\n";
+        uint8_t tiny[sizeof(hdr) - 1u + 10u];
+        memcpy(tiny, hdr, sizeof(hdr) - 1u);
+        memset(tiny + sizeof(hdr) - 1u, 1, 10u);
+        fc_mem_reset_stats();
+        memset(&before, 0, sizeof(before));
+        fc_mem_get_stats(&before);
+        img = NULL;
+        st = fc_ppm_decode(tiny, sizeof(tiny), &img);
+        memset(&after, 0, sizeof(after));
+        fc_mem_get_stats(&after);
+        peak_delta = (after.peak_live_bytes > before.live_bytes)
+                         ? after.peak_live_bytes - before.live_bytes
+                         : 0u;
+        printf("ppm huge-claim peak delta: %zu bytes\n", peak_delta);
+        CHECK(st == FC_ERR_TRUNCATED, "ppm huge claim tiny raster TRUNCATED (#11)");
+        CHECK(img == NULL, "ppm huge claim leaves NULL out");
+        CHECK(peak_delta < 1024u * 1024u, "ppm huge claim peak < 1MiB, no prealloc (#11)");
+    }
+
+    /* (4) ASCII huge dims with a tiny raster: rejected before allocating
+     * the claimed image (lower-bound sample check). */
+    {
+        static const char p3tiny[] = "P3\n8192 8192\n255\n0 0 0\n";
+        fc_mem_reset_stats();
+        memset(&before, 0, sizeof(before));
+        fc_mem_get_stats(&before);
+        img = NULL;
+        st = fc_ppm_decode((const uint8_t *)p3tiny, sizeof(p3tiny) - 1u, &img);
+        memset(&after, 0, sizeof(after));
+        fc_mem_get_stats(&after);
+        peak_delta = (after.peak_live_bytes > before.live_bytes)
+                         ? after.peak_live_bytes - before.live_bytes
+                         : 0u;
+        printf("ppm ascii huge-claim peak delta: %zu bytes\n", peak_delta);
+        CHECK(st == FC_ERR_TRUNCATED || st == FC_ERR_INVALID_FORMAT,
+              "ppm ascii huge dims tiny raster rejected (#11)");
+        CHECK(img == NULL, "ppm ascii huge claim leaves NULL out");
+        CHECK(peak_delta < 1024u * 1024u, "ppm ascii huge claim peak < 1MiB (#11)");
+    }
+
+    /* (2) BMP encode with a hand-built short data_size: INVALID_ARG, no
+     * partial output, no crash. BGR24 is the encoder target, so this also
+     * covers the no-conversion row-read path. */
+    {
+        CHECK(fc_image_create(4u, 4u, FC_PIXFMT_BGR24, &img) == FC_OK, "bmp short create");
+        if (img != NULL) {
+            size_t saved = img->data_size;
+            fc_buffer_t buf;
+            fc_buffer_init(&buf);
+            img->data_size = 8u;
+            CHECK(fc_bmp_encode(img, &buf) == FC_ERR_INVALID_ARG,
+                  "bmp short data_size INVALID_ARG (#16)");
+            CHECK(buf.len == 0u, "bmp short data_size no partial output");
+            img->data_size = saved;
+            fc_buffer_free(&buf);
+            fc_image_destroy(img);
+            img = NULL;
+        }
+    }
+
+    /* (3) PPM encode with a hand-built short data_size: INVALID_ARG, no
+     * partial output (rejected before the header is appended). */
+    {
+        CHECK(fc_image_create(4u, 4u, FC_PIXFMT_RGB24, &img) == FC_OK, "ppm short create");
+        if (img != NULL) {
+            size_t saved = img->data_size;
+            fc_buffer_t buf;
+            fc_buffer_init(&buf);
+            img->data_size = 8u;
+            CHECK(fc_ppm_encode(img, &buf) == FC_ERR_INVALID_ARG,
+                  "ppm short data_size INVALID_ARG (#16)");
+            CHECK(buf.len == 0u, "ppm short data_size no partial output");
+            img->data_size = saved;
+            fc_buffer_free(&buf);
+            fc_image_destroy(img);
+            img = NULL;
+        }
+    }
+}
+
 int main(void)
 {
     fc_mem_stats_t baseline;
@@ -397,6 +494,7 @@ int main(void)
     test_bmp_rejects();
     test_bmp_palette_and_topdown();
     test_file_roundtrips();
+    test_security_regressions();
 
     fc_mem_stats_t after;
     memset(&after, 0, sizeof(after));

@@ -280,3 +280,154 @@ it is a separate step. `fc_accel.c` already tries a present compute
 backend even while that flag lags, and falls back on
 `FC_ERR_UNSUPPORTED`, so the new kernels can be exercised by tests
 that request `FC_DEVICE_D3D12` once a Windows runner exists.
+
+## Wave 7 update: audit pass, three fixes
+
+Wave 7 audited the wave 6 path for D3D12 correctness bugs. The
+Windows runtime status is unchanged. This code has still never run
+on Windows. Verification here is MinGW cross-compilation against
+the real `<d3d12.h>`, plus the Linux stub build. Nothing in this
+section should be read as runtime proof.
+
+Three bugs were fixed in `src/gpu/fc_d3d12.c`.
+
+1. Buffer layout was wrong. `fc_d3d12_create_buffer` set
+   `Layout` to `D3D12_TEXTURE_LAYOUT_UNKNOWN`. The
+   `D3D12_RESOURCE_DESC` documentation requires
+   `D3D12_TEXTURE_LAYOUT_ROW_MAJOR` for buffers, and strict
+   validation layers reject `UNKNOWN` for a buffer with
+   `E_INVALIDARG`. That would have failed every
+   `CreateCommittedResource` call on such a runtime and sent every
+   operation to the CPU fallback. The field is now
+   `D3D12_TEXTURE_LAYOUT_ROW_MAJOR`
+   (`src/gpu/fc_d3d12.c:198`).
+2. The fence wait could hang forever, and could mistake device
+   removal for success. The old loop waited with `INFINITE`, and
+   its exit test was `GetCompletedValue() < 1`.
+   `GetCompletedValue` returns `UINT64_MAX` when the device has
+   been removed, so that test exited the loop on a removed device
+   and the code then mapped the readback buffer as if the copy had
+   run. The wait is now bounded. The fence registers the event
+   once, then waits in 100 ms slices against a 30 second deadline,
+   re-reading `GetCompletedValue` after each slice
+   (`src/gpu/fc_d3d12.c:855` to `src/gpu/fc_d3d12.c:897`, bounds at
+   `src/gpu/fc_d3d12.c:456`). Expiry goes to the cleanup path with
+   the status still `FC_ERR_UNSUPPORTED`, so the CPU fallback runs
+   the operation. Two checks guard the success path. A completed
+   value of `UINT64_MAX` is rejected as the device-removed
+   sentinel, and `GetDeviceRemovedReason` must return `S_OK`
+   before the readback buffer is mapped
+   (`src/gpu/fc_d3d12.c:895`). The fence itself was fine. It is
+   created per call at value 0 and signalled once with value 1,
+   which matches the per-call lifetime.
+   `GetTickCount64` is not declared at the MinGW default target
+   version, so the deadline uses DWORD tick subtraction, which
+   stays correct across the 49 day wrap for a 30 second interval.
+3. The dispatch group count could overflow. The old form
+   `(dim + 7) / 8` wraps for a dimension near `UINT32_MAX` and
+   would dispatch too few groups, leaving output pixels unwritten
+   while still returning `FC_OK`. Public images cannot hit this,
+   since `fc_image_create` caps dimensions at 16384, but the form
+   was wrong on its own terms. It is now `(dim - 1) / 8 + 1`,
+   which cannot overflow for a nonzero dimension
+   (`src/gpu/fc_d3d12.c:825`).
+
+The rest of the audit found the wave 6 code already correct. No
+change was needed in these areas.
+
+Descriptors. The heap is a single `CBV_SRV_UAV` heap with two
+descriptors. Slot 0 holds the SRV and slot 1 holds the UAV. The
+increment is not assumed anywhere. It comes from
+`GetDescriptorHandleIncrementSize` for
+`D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV` at
+`src/gpu/fc_d3d12.c:753`, a zero increment is rejected, the CPU
+UAV handle is the heap start plus one increment at
+`src/gpu/fc_d3d12.c:759`, and the GPU table handle for root
+parameter 1 is the heap start plus the same increment at
+`src/gpu/fc_d3d12.c:820`. One increment serves both slots because
+both views live in the same heap type, and both root tables point
+at their own slot with `OffsetInDescriptorsFromTableStart` 0.
+
+Barriers. Every transition in the command list matches the state
+the resource is actually in. The upload buffer stays in
+`GENERIC_READ`, which is the only legal state for an upload heap
+resource and includes `COPY_SOURCE`. The source buffer is created
+in `COPY_DEST`, receives the upload copy, then transitions to
+`NON_PIXEL_SHADER_RESOURCE` before dispatch reads it as an SRV
+(`src/gpu/fc_d3d12.c:799`). The destination buffer is created in
+`COMMON` with `ALLOW_UNORDERED_ACCESS`, transitions to
+`UNORDERED_ACCESS` before dispatch writes it
+(`src/gpu/fc_d3d12.c:807`), and transitions from
+`UNORDERED_ACCESS` to `COPY_SOURCE` after dispatch and before the
+readback copy (`src/gpu/fc_d3d12.c:838`). That last transition out
+of the UAV state carries the sync the copy needs. A separate
+`D3D12_RESOURCE_BARRIER_TYPE_UAV` barrier would only be needed to
+order two accesses that both stay in the UAV state, which this
+path never does. The readback buffer is created in `COPY_DEST`,
+the only legal initial state for a readback heap resource, and
+the CPU maps it only after the fence completes.
+
+Root constants. The C struct and both HLSL `cbuffer Params`
+blocks carry the same five `uint32` fields in the same order
+(`src_w`, `src_h`, `dst_w`, `dst_h`, `mode`), at byte offsets 0,
+4, 8, 12, and 16, with no padding. The root signature asks for
+five 32-bit values at `src/gpu/fc_d3d12.c:649` and the call passes
+the struct pointer with count 5 and offset 0 at
+`src/gpu/fc_d3d12.c:823`. A `_Static_assert` now locks the C side
+to 20 bytes at build time (`src/gpu/fc_d3d12.c:461`), so a future
+field edit that breaks the packing fails compilation instead of
+silently corrupting parameters on the GPU.
+
+HLSL. Both kernels use `[numthreads(8, 8, 1)]` and guard on the
+thread ID before touching memory. Resize guards against
+`dst_w` and `dst_h`, which is the right bound because it writes
+the destination and reads the source through clamped indices.
+Box blur guards against `src_w` and `src_h`, and its destination
+has the same size as its source, so the bound is right there too.
+Pixels travel as `StructuredBuffer<uint>` at `t0` and
+`RWStructuredBuffer<uint>` at `u0`, and the SRV and UAV buffer
+views use a 4 byte structure stride to match. No texture view is
+involved, so there is no format packing question. The root
+signature ranges bind `t0` and `u0` at register space 0, which
+matches the HLSL declarations. The `uint2` dispatch thread ID
+covers x and y, and the dispatch z count is 1, so nothing is lost
+by leaving z out of the declaration.
+
+Error mapping is unchanged. Every D3D12, DXGI, `D3DCompile`,
+resource, barrier, fence, timeout, device-removed, and mapping
+failure returns `FC_ERR_UNSUPPORTED`, and argument validation
+that matches the plain CPU APIs still returns
+`FC_ERR_INVALID_ARG` before any D3D12 object exists. The new
+fence timeout and device-removed checks follow the same rule.
+That keeps this backend opportunistic. `fc_accel.c` falls back to
+the CPU path on `FC_ERR_UNSUPPORTED` and treats any other backend
+status as a hard error, so mapping a driver failure to
+`FC_ERR_INTERNAL` would turn a recoverable fallback into a failed
+operation.
+
+Verification for wave 7 ran under the lock file used for all
+wave builds, with a single translation unit at a time.
+
+- MinGW-w64 with the real `<d3d12.h>`, `-std=c17 -Wall -Wextra
+  -Wconversion -Werror -DFC_GPU_ENABLED`, compiles clean. This is
+  the check that covers the `_WIN32` branch on this host.
+- Linux gcc compiles the stub branch clean both with and without
+  `-DFC_GPU_ENABLED`, under the same warning flags.
+- clang-tidy on the Linux host configuration exits clean with no
+  warnings in this file. That run parses the stub branch only,
+  because `_WIN32` is undefined here. Tidy coverage of the Windows
+  branch is not available on this host, so the MinGW compile above
+  is the proof for that branch, and it covers the new code.
+
+Remaining unverified risks. Runtime behavior on Windows is still
+unproven. The HLSL has never been compiled by `D3DCompile` on a
+Windows machine, so a shader error would only appear there as an
+`FC_ERR_UNSUPPORTED` fallback. The D3D12 debug layer has never
+validated a command list from this file. MSVC has never compiled
+it. The 30 second fence bound is a judgement call. A legitimate
+job that runs past it now falls back to the CPU path, and its
+submission follows the existing rule for incomplete fence waits,
+where the DLL handles stay loaded because pending GPU work may
+hold references into them. Per-call setup cost is unchanged.
+Caching the device, queue, root signature, and pipeline still
+needs a thread-safety plan before anyone does it.

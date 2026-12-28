@@ -18,7 +18,9 @@
  * any objc runtime header). It declares the handful of runtime entry
  * points it uses (sel_registerName, objc_msgSend, objc_getClass)
  * itself and reaches MTLCreateSystemDefaultDevice through
- * dlsym(RTLD_DEFAULT, ...), so the core library gains no link-time
+ * dlsym(RTLD_DEFAULT, ...), falling back to dlopen of Metal.framework
+ * when the host process has not already loaded it, so the core
+ * library gains no link-time
  * dependency on the Metal framework: a binary using this file
  * still loads and runs on hosts where Metal is unavailable, it
  * just falls back to CPU. That mirrors the dlopen discipline of
@@ -83,12 +85,59 @@ extern fc_objc_id_t objc_msgSend(fc_objc_id_t obj, fc_objc_sel_t sel, ...);
 extern fc_objc_sel_t sel_registerName(const char *name);
 extern fc_objc_id_t objc_getClass(const char *name);
 
-/* MTLSize, by value, as passed to dispatchThreadgroups:. */
+/* MTLSize, by value, as passed to dispatchThreadgroups:. MTLSize is
+ * three NSUInteger fields (width, height, depth, in that order);
+ * NSUInteger is unsigned long, 8 bytes on every LP64 Apple target
+ * (arm64 macOS/iOS, x86_64 macOS), and size_t matches it there, so
+ * this layout is field-for-field the ABI layout. The asserts pin
+ * the sizes/offsets so a target where that stops holding fails to
+ * compile instead of silently dispatching a malformed grid. */
 typedef struct {
     size_t width;
     size_t height;
     size_t depth;
 } fc_metal_size_t;
+
+_Static_assert(sizeof(fc_metal_size_t) == 3u * sizeof(size_t),
+               "MTLSize must be three word-sized fields");
+_Static_assert(offsetof(fc_metal_size_t, width) == 0u, "MTLSize.width must be first");
+_Static_assert(offsetof(fc_metal_size_t, height) == sizeof(size_t),
+               "MTLSize.height must follow width with no padding");
+_Static_assert(offsetof(fc_metal_size_t, depth) == 2u * sizeof(size_t),
+               "MTLSize.depth must follow height with no padding");
+#if defined(__LP64__)
+_Static_assert(sizeof(size_t) == 8u, "MTLSize fields are 8-byte NSUInteger on LP64");
+#endif
+
+/* Buffer creation options (MTLResourceOptions). The bare storage
+ * enum is MTLStorageModeShared = 0, Managed = 1, Private = 2,
+ * Memoryless = 3, but buffer options pack the storage mode into
+ * bits 4 and up: MTLResourceStorageModeShared = 0 << 4 = 0,
+ * Managed = 1 << 4 = 16, Private = 2 << 4 = 32 (so passing a bare
+ * MTLStorageMode value as options would land in the CPU-cache-mode
+ * field, not the storage field). 0 here also selects the default
+ * CPU cache mode. Shared is the right mode for both buffers:
+ * newBufferWithBytes copies in on the CPU side, and the output
+ * buffer is read back through contents after waitUntilCompleted,
+ * with no explicit synchronise step; it is also the mode Apple
+ * Silicon requires in practice (Managed has no effect there).
+ * The Managed/Private resource-option values are recorded here
+ * only so the shift above cannot be misread as the bare enum. */
+enum {
+    FC_METAL_STORAGE_MODE_SHARED = 0,
+    FC_METAL_STORAGE_MODE_MANAGED = 1,
+    FC_METAL_STORAGE_MODE_PRIVATE = 2,
+    FC_METAL_RESOURCE_OPTIONS_SHARED = FC_METAL_STORAGE_MODE_SHARED << 4,
+    FC_METAL_RESOURCE_OPTIONS_MANAGED = FC_METAL_STORAGE_MODE_MANAGED << 4,
+    FC_METAL_RESOURCE_OPTIONS_PRIVATE = FC_METAL_STORAGE_MODE_PRIVATE << 4,
+};
+
+_Static_assert(FC_METAL_RESOURCE_OPTIONS_SHARED == 0,
+               "MTLResourceStorageModeShared is (0 << 4) == 0");
+_Static_assert(FC_METAL_RESOURCE_OPTIONS_MANAGED == 16,
+               "MTLResourceStorageModeManaged is (1 << 4) == 16");
+_Static_assert(FC_METAL_RESOURCE_OPTIONS_PRIVATE == 32,
+               "MTLResourceStorageModePrivate is (2 << 4) == 32");
 
 static fc_objc_sel_t fc_metal_sel(const char *name)
 {
@@ -154,6 +203,7 @@ static fc_objc_id_t fc_metal_pool_begin(void)
 {
     fc_objc_id_t cls = objc_getClass("NSAutoreleasePool");
     fc_objc_id_t raw = NULL;
+    fc_objc_id_t pool = NULL;
 
     if (cls == NULL) {
         return NULL;
@@ -162,7 +212,17 @@ static fc_objc_id_t fc_metal_pool_begin(void)
     if (raw == NULL) {
         return NULL;
     }
-    return fc_metal_send_id0(raw, "init");
+    pool = fc_metal_send_id0(raw, "init");
+    if (pool == NULL) {
+        /* init failed: the +1 alloc must not leak just because the
+         * pool it was meant to become could not be created. */
+        fc_metal_release(raw);
+        return NULL;
+    }
+    if (pool != raw) {
+        fc_metal_release(raw); /* init conventionally returns self */
+    }
+    return pool;
 }
 
 /* +0 NSString from a UTF-8 C string (autoreleased; pool-drained). */
@@ -189,15 +249,33 @@ static fc_objc_id_t fc_metal_nsstring(const char *utf8)
 }
 
 /* MTLCreateSystemDefaultDevice, resolved at runtime so nothing
- * links against the Metal framework at build time. Returns NULL
- * when the symbol (hence a Metal-capable system) is absent. */
+ * links against the Metal framework at build time. The function is
+ * annotated NS_RETURNS_RETAINED, so its result is a +1 object the
+ * cache may keep for the process lifetime. RTLD_DEFAULT only finds
+ * the symbol when the host process has already loaded Metal (many
+ * apps have, via AppKit/UIKit or an explicit link; a plain C tool
+ * that linked only libobjc has not, and would otherwise always
+ * fall back). So when the global lookup misses, load the system
+ * Metal framework image explicitly and look there. The dlopen
+ * handle is deliberately never dlclosed: the cached device's code
+ * lives in that image for the life of the process anyway, and
+ * closing it under a live device would be worse. Returns NULL
+ * when no device factory is reachable (hence no usable Metal). */
 typedef fc_objc_id_t (*fc_metal_create_device_fn)(void);
 
 static fc_objc_id_t fc_metal_create_system_device(void)
 {
     fc_metal_create_device_fn create_fn = NULL;
     void *raw = dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    void *handle = NULL;
 
+    if (raw == NULL) {
+        handle = dlopen("/System/Library/Frameworks/Metal.framework/Metal",
+                        RTLD_NOW | RTLD_GLOBAL);
+        if (handle != NULL) {
+            raw = dlsym(handle, "MTLCreateSystemDefaultDevice");
+        }
+    }
     if (raw == NULL) {
         return NULL;
     }
@@ -280,8 +358,9 @@ static fc_objc_id_t fc_metal_new_pipeline(fc_objc_id_t device, fc_objc_id_t func
                 function, error_out);
 }
 
-/* Buffer copying `length` bytes from `bytes` (options 0 ==
- * MTLResourceCPUCacheModeDefaultCache). */
+/* Buffer copying `length` bytes from `bytes`. Options are the
+ * shared-resource-options value (0; see the storage-mode enum
+ * near fc_metal_size_t). */
 static fc_objc_id_t fc_metal_new_buffer_with_bytes(fc_objc_id_t device, const void *bytes,
                                                    size_t length)
 {
@@ -302,10 +381,12 @@ static fc_objc_id_t fc_metal_new_buffer_with_bytes(fc_objc_id_t device, const vo
         return NULL;
     }
     return send(device, fc_metal_sel("newBufferWithBytes:length:options:"), bytes, length,
-                (size_t)0);
+                (size_t)FC_METAL_RESOURCE_OPTIONS_SHARED);
 }
 
-/* Uninitialised buffer of `length` bytes (output readback). */
+/* Uninitialised buffer of `length` bytes (output readback). Same
+ * shared options as the input buffer, so contents is CPU-readable
+ * after the command buffer completes with no synchronise step. */
 static fc_objc_id_t fc_metal_new_buffer_with_length(fc_objc_id_t device, size_t length)
 {
     typedef fc_objc_id_t (*fc_send_buffer_length_fn)(fc_objc_id_t, fc_objc_sel_t, size_t,
@@ -324,7 +405,8 @@ static fc_objc_id_t fc_metal_new_buffer_with_length(fc_objc_id_t device, size_t 
     if (send == NULL) {
         return NULL;
     }
-    return send(device, fc_metal_sel("newBufferWithLength:options:"), length, (size_t)0);
+    return send(device, fc_metal_sel("newBufferWithLength:options:"), length,
+                (size_t)FC_METAL_RESOURCE_OPTIONS_SHARED);
 }
 
 static void *fc_metal_buffer_contents(fc_objc_id_t buffer)
@@ -618,6 +700,22 @@ typedef struct {
     uint32_t radius;
 } fc_metal_box_blur_params_t;
 
+/* The MSL structs above declare every field as `uint` (32-bit) in
+ * the same order, with no padding between them, and the host sends
+ * sizeof(struct) bytes at buffer index 2. Pin both layouts so a
+ * field reorder or a wider host type fails to compile here rather
+ * than corrupting the kernel's view of the parameters at runtime.
+ * Buffer indices themselves are fixed by the [[buffer(n)]]
+ * attributes in the kernels: 0 = input, 1 = output, 2 = params. */
+_Static_assert(sizeof(fc_metal_resize_params_t) == 5u * sizeof(uint32_t),
+               "must match MSL ResizeParams (five uint fields)");
+_Static_assert(offsetof(fc_metal_resize_params_t, mode) == 4u * sizeof(uint32_t),
+               "MSL ResizeParams.mode must be the fifth uint field");
+_Static_assert(sizeof(fc_metal_box_blur_params_t) == 3u * sizeof(uint32_t),
+               "must match MSL BlurParams (three uint fields)");
+_Static_assert(offsetof(fc_metal_box_blur_params_t, radius) == 2u * sizeof(uint32_t),
+               "MSL BlurParams.radius must be the third uint field");
+
 /* Largest bilinear tap product (taps_x * taps_y) the direct 2D
  * kernel will run. Extreme downscales (e.g. 16384 -> 1) would
  * need tens of thousands of taps per pixel in this form, where
@@ -663,9 +761,14 @@ typedef struct {
 /*                                                                    */
 /* The last Metal error (compile/pipeline failure) is copied into   */
 /* fc_metal_last_error before the pool drains. It is internal only: */
-/* no public or internal-header accessor exists, the buffer is      */
-/* written only inside the pthread_once creations above (hence      */
-/* serialised), and it is cleared/rewritten by each new note.       */
+/* no public or internal-header accessor exists. The buffer is      */
+/* written only inside the pthread_once creations, but the resize   */
+/* and blur creations have separate once objects and can run        */
+/* concurrently on two threads, so two failing creations could      */
+/* otherwise write the buffer at the same time. Each note is        */
+/* therefore composed in a stack buffer and published under         */
+/* fc_metal_last_error_lock; the lock is held only for the copy,     */
+/* never across Objective-C messaging.                              */
 /* A library compile failure still maps to FC_ERR_UNSUPPORTED at    */
 /* the dispatch layer -- the fallback contract -- never to          */
 /* FC_ERR_INTERNAL, which fc_accel would propagate as a hard error  */
@@ -676,6 +779,7 @@ typedef struct {
 #define FC_METAL_CACHE_BLUR 1
 
 static char fc_metal_last_error[256];
+static pthread_mutex_t fc_metal_last_error_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static pthread_once_t fc_metal_device_once = PTHREAD_ONCE_INIT;
 static pthread_once_t fc_metal_resize_cache_once = PTHREAD_ONCE_INIT;
@@ -690,20 +794,21 @@ static fc_objc_id_t fc_metal_blur_library = NULL;
 static fc_objc_id_t fc_metal_blur_function = NULL;
 static fc_objc_id_t fc_metal_blur_pipeline = NULL;
 
-static void fc_metal_append_error_text(const char *text)
+static void fc_metal_append_error_text(char *buf, size_t cap, const char *text)
 {
-    size_t len = strlen(fc_metal_last_error);
+    size_t len = 0u;
     size_t i = 0u;
 
-    if (text == NULL) {
+    if (buf == NULL || cap == 0u || text == NULL) {
         return;
     }
-    while (text[i] != '\0' && len + 1u < sizeof(fc_metal_last_error)) {
-        fc_metal_last_error[len] = text[i];
+    len = strlen(buf);
+    while (text[i] != '\0' && len + 1u < cap) {
+        buf[len] = text[i];
         len++;
         i++;
     }
-    fc_metal_last_error[len] = '\0';
+    buf[len] = '\0';
 }
 
 /* UTF8String of an NSError's localizedDescription (+0, valid until
@@ -737,13 +842,25 @@ static const char *fc_metal_error_utf8(fc_objc_id_t error)
 static void fc_metal_note_error(const char *context, fc_objc_id_t error)
 {
     const char *text = fc_metal_error_utf8(error);
+    char local[sizeof(fc_metal_last_error)] = {0};
+    size_t i = 0u;
 
-    fc_metal_last_error[0] = '\0';
-    fc_metal_append_error_text(context);
+    fc_metal_append_error_text(local, sizeof(local), context);
     if (text != NULL) {
-        fc_metal_append_error_text(": ");
-        fc_metal_append_error_text(text);
+        fc_metal_append_error_text(local, sizeof(local), ": ");
+        fc_metal_append_error_text(local, sizeof(local), text);
     }
+    /* Publish under the lock; see the cache comment above for why
+     * two concurrent creation failures need it. The copy is a
+     * fixed-size byte loop (both buffers are 256 bytes and local
+     * is zero-padded past the string) rather than memcpy, which
+     * keeps this once-per-process diagnostic path out of the
+     * analyzer's unsafe-function notices for no benefit. */
+    (void)pthread_mutex_lock(&fc_metal_last_error_lock);
+    for (i = 0u; i < sizeof(fc_metal_last_error); i++) {
+        fc_metal_last_error[i] = local[i];
+    }
+    (void)pthread_mutex_unlock(&fc_metal_last_error_lock);
 }
 
 static void fc_metal_init_cached_device(void)
@@ -979,6 +1096,9 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
             (size_t)((dst->height + FC_METAL_THREADGROUP - 1u) / FC_METAL_THREADGROUP);
         grid.depth = 1u;
 
+        /* Buffer indices must stay in step with the [[buffer(n)]]
+         * attributes in both kernels: 0 = input, 1 = output,
+         * 2 = params (sent with setBytes, which copies them). */
         fc_metal_encoder_set_pipeline(encoder, pipeline);
         fc_metal_encoder_set_buffer(encoder, in_buffer, 0u);
         fc_metal_encoder_set_buffer(encoder, out_buffer, 1u);

@@ -3149,6 +3149,149 @@ static double mae_vs_ref(const fc_image_t *img)
     return mae_vs_ref_arr(img, kRefDs, kRefDs_len);
 }
 
+/* Wave-8 #22 regressions: crafted SPS bit writer (fields in the
+ * order fc_h264_parse_sps reads them; High profile so the
+ * bit_depth ue(v) fields are present). */
+typedef struct {
+    uint8_t *buf;
+    size_t cap;
+    size_t bitpos;
+} w8_bw_t;
+
+static void w8_put(w8_bw_t *bw, uint32_t nbits, uint32_t v)
+{
+    uint32_t i;
+
+    for (i = nbits; i > 0u; i--) {
+        size_t byte_idx = bw->bitpos >> 3u;
+        unsigned bit_idx = 7u - (unsigned)(bw->bitpos & 7u);
+
+        if (byte_idx < bw->cap && ((v >> (i - 1u)) & 1u) != 0u) {
+            bw->buf[byte_idx] = (uint8_t)(bw->buf[byte_idx] | (uint8_t)(1u << bit_idx));
+        }
+        bw->bitpos++;
+    }
+}
+
+static void w8_ue(w8_bw_t *bw, uint32_t v)
+{
+    uint64_t code = (uint64_t)v + 1u;
+    uint64_t t = code;
+    uint32_t nb = 0u;
+    uint32_t i;
+
+    while (t != 0u) {
+        nb++;
+        t >>= 1;
+    }
+    for (i = 1u; i < nb; i++) {
+        w8_put(bw, 1u, 0u);
+    }
+    w8_put(bw, nb, (uint32_t)code);
+}
+
+static size_t w8_build_fc_sps(uint8_t *out, size_t cap, uint32_t depth_luma, int has_timing,
+                              uint32_t num_units, uint32_t time_scale)
+{
+    static uint8_t rbsp[64];
+    w8_bw_t bw;
+    size_t rbsp_len;
+    size_t o = 0u;
+    size_t i;
+    unsigned zeros = 0u;
+
+    memset(rbsp, 0, sizeof(rbsp));
+    bw.buf = rbsp;
+    bw.cap = sizeof(rbsp);
+    bw.bitpos = 0u;
+    w8_put(&bw, 8u, 100u); /* profile High */
+    w8_put(&bw, 6u, 0u);
+    w8_put(&bw, 2u, 0u);
+    w8_put(&bw, 8u, 30u);
+    w8_ue(&bw, 0u); /* sps_id */
+    w8_ue(&bw, 1u); /* chroma_format_idc 4:2:0 */
+    w8_ue(&bw, depth_luma);
+    w8_ue(&bw, 0u);
+    w8_put(&bw, 1u, 0u);
+    w8_put(&bw, 1u, 0u); /* no scaling lists */
+    w8_ue(&bw, 0u);      /* log2_max_frame_num_minus4 */
+    w8_ue(&bw, 2u);      /* poc_type 2: no extra fields */
+    w8_ue(&bw, 1u);
+    w8_put(&bw, 1u, 0u);
+    w8_ue(&bw, 7u); /* 8 MBs = 128 px */
+    w8_ue(&bw, 5u); /* 6 MBs = 96 px */
+    w8_put(&bw, 1u, 1u);
+    w8_put(&bw, 1u, 1u);
+    w8_put(&bw, 1u, 0u); /* no cropping */
+    if (has_timing != 0) {
+        w8_put(&bw, 1u, 1u); /* vui present */
+        w8_put(&bw, 1u, 0u); /* aspect */
+        w8_put(&bw, 1u, 0u); /* overscan */
+        w8_put(&bw, 1u, 0u); /* video signal */
+        w8_put(&bw, 1u, 0u); /* chroma loc */
+        w8_put(&bw, 1u, 1u); /* timing */
+        w8_put(&bw, 32u, num_units);
+        w8_put(&bw, 32u, time_scale);
+        w8_put(&bw, 1u, 1u);
+    } else {
+        w8_put(&bw, 1u, 0u);
+    }
+    w8_put(&bw, 1u, 1u);
+    while ((bw.bitpos & 7u) != 0u) {
+        w8_put(&bw, 1u, 0u);
+    }
+    rbsp_len = bw.bitpos >> 3u;
+
+    out[o++] = 0x00u;
+    out[o++] = 0x00u;
+    out[o++] = 0x00u;
+    out[o++] = 0x01u;
+    out[o++] = 0x67u;
+    for (i = 0u; i < rbsp_len && o + 2u < cap; i++) {
+        uint8_t b = rbsp[i];
+
+        if (zeros >= 2u && b <= 3u) {
+            out[o++] = 0x03u;
+            zeros = 0u;
+        }
+        out[o++] = b;
+        zeros = b == 0u ? zeros + 1u : 0u;
+    }
+    return o;
+}
+
+static void check_wave8_h264(void)
+{
+    static uint8_t sps[256];
+    fc_video_stream_info_t info;
+    size_t len = 0u;
+    fc_status_t st = FC_OK;
+
+    /* bit_depth_luma_minus8 = INT_MAX overflowed (int)depth + 8. */
+    len = w8_build_fc_sps(sps, sizeof(sps), 2147483647u, 0, 0u, 0u);
+    memset(&info, 0, sizeof(info));
+    st = fc_h264_probe(sps, len, NULL, 0u, &info);
+    printf("bit_depth overflow probe status: %d\n", (int)st);
+    CHECK(st == FC_ERR_INVALID_FORMAT, "bit_depth overflow rejected");
+
+    /* 2*num_units_in_tick wraps uint32: fps must stay unknown
+     * (0/0), not a wrapped rate. */
+    len = w8_build_fc_sps(sps, sizeof(sps), 0u, 1, 0x80000001u, 30000u);
+    memset(&info, 0, sizeof(info));
+    st = fc_h264_probe(sps, len, NULL, 0u, &info);
+    printf("fps wrap probe status: %d fps=%u/%u\n", (int)st, (unsigned)info.fps_num,
+           (unsigned)info.fps_den);
+    CHECK(st == FC_OK, "fps wrap probe ok");
+    CHECK(info.width == 128u && info.height == 96u, "fps wrap dims");
+    CHECK(info.fps_num == 0u && info.fps_den == 0u, "fps wrap stays unknown");
+
+    /* Ordinary timing is preserved: 10 / (2*1) reduces to 5/1. */
+    len = w8_build_fc_sps(sps, sizeof(sps), 0u, 1, 1u, 10u);
+    memset(&info, 0, sizeof(info));
+    st = fc_h264_probe(sps, len, NULL, 0u, &info);
+    CHECK(st == FC_OK && info.fps_num == 5u && info.fps_den == 1u, "ordinary fps preserved");
+}
+
 int main(void)
 {
     fc_video_stream_info_t info;
@@ -3306,6 +3449,8 @@ int main(void)
     CHECK(st == FC_ERR_INVALID_ARG, "decode NULL out invalid arg");
     st = fc_h264_probe(kAuCavlc, kAuCavlc_len, NULL, 0u, NULL);
     CHECK(st == FC_ERR_INVALID_ARG, "probe NULL out invalid arg");
+
+    check_wave8_h264();
 
     memset(&after, 0, sizeof(after));
     fc_mem_get_stats(&after);

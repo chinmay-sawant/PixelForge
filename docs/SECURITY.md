@@ -281,12 +281,16 @@ trusting nonsense dimensions from probe output. Any future VP9
 decode must validate before `fc_image_create`, which itself enforces
 the ceilings.
 
-H.264 frame extraction is not landed yet. `fc_h264_decode_frame` is
-declared in `include/framecore/fc_h264.h:50` and called at
-`src/video/fc_video_pipeline.c:99`, but no implementation file was
-present under `src/` when this document was written on 2026-12-28.
-Until that lands, do not rely on H.264 extraction working, and do
-not treat its future parser as covered by the checks above.
+H.264 decoding is landed in `src/video/fc_h264.c`: intra CAVLC and
+CABAC I-slices with the deblocking filter, validated against
+ffmpeg references (see `tests/test_h264.c`). A separate CAVLC
+P-slice decoder with reference-picture state lives in
+`src/video/fc_h264_p.c`. CABAC inter, weighted prediction, and
+deblocking-enabled inter pictures remain unsupported and return
+clean errors. Treat H.264 bitstreams as untrusted input exactly
+like every other parser above; the dimension ceilings in
+`fc_image_validate_dimensions` and the coded-plane guards in the
+decoder bound allocations from crafted SPS values.
 
 ## Handling rules for callers
 
@@ -338,13 +342,17 @@ Stated plainly, so nobody has to guess whether a check exists.
   the MP3 owner.
 - The VP9 probe performs no dimension ceiling check. See the
   standalone decoders section.
-- H.264 frame decode had no implementation in the tree when this was
-  written. See the standalone decoders section.
+- H.264 decode is implemented (intra CAVLC/CABAC plus deblocking,
+  and CAVLC P-slices in `fc_h264_p.c`); inter CABAC/weighted
+  prediction remain unsupported. See the standalone decoders
+  section.
 - `fc_video_probe` clears codec-private pointers in its output
   because no handle owns them (`src/video/fc_video.c:22`). Callers
   must not expect those bytes from a probe.
-- Clang-tidy findings exist and CI does not fail on them yet. See the
-  appendix.
+- Static analysis is not a hard gate yet. The swept slices are clean at
+  warning level (see the appendix), but the clang-tidy CI job is
+  continue-on-error and the zero-warning policy tick in Phase 11 is still
+  open.
 - Helgrind was not run. See the appendix.
 
 ## Fuzzing
@@ -409,97 +417,114 @@ ctest --test-dir build-asan --output-on-failure
 `FC_SANITIZERS` accepts `address`, `undefined`, `thread`, `memory`
 and `leak`, with the incompatibilities CMake enforces for you, such
 as thread with address. LeakSanitizer under ASan is on by default on
-Linux. The phase 11 plan (`plans/phase-11-security-reliability.md`)
-still lists a leak check in every test run as open work, so treat
-local ASan runs as the leak signal until CI says otherwise.
+Linux. Every test executable also asserts an `fc_mem` live-counter
+baseline (see `docs/LEAK_CHECKS.md`), and CI's ASan job runs the
+suite with leak detection on.
 
 For thread rules, run the dedicated doc cases under TSan rather than
 the whole suite blind. The allocator counters and the thread pool
 concurrent-producer test already ran clean under TSan in wave 2 (see
 `benchmarks/RESULTS.md`, wave-2 follow-up fix 1 and fix 2).
 
-## Appendix: static analysis run on 2026-12-28
+## Appendix: static analysis, updated after wave 6
 
-Scope and method first, then the numbers. Findings were recorded, not
-fixed, because the analyzed files belong to other work streams.
+This appendix supersedes the wave-4 scoped run it replaces. That run
+(2026-12-28, build in `/tmp/fc-w4-19`) covered `src/core`, `src/memory`
+and `src/thread` only and reported 62 clang-tidy warnings (2 in core,
+42 in memory, 18 in thread), with cppcheck absent on the host. The
+tidy fixes from waves 5 and 6 cleared those slices, and this appendix
+records the later state. Suppression counts below were counted by grep
+on 2026-12-28 (`grep -r 'NOLINT' src tools`), so anyone can recount
+them. The consolidated record for the wave-7 static-analysis sweep is
+`docs/STATIC_ANALYSIS.md`. It had not landed when this appendix was
+updated, so the counts below stand as the summary until it does.
 
-- Tools present on this host. `clang-tidy` (LLVM 18.1.8) at
-  `~/.local/opt/llvm-18.1.8/bin/clang-tidy`. `cppcheck` absent.
-  `valgrind` absent. All three were checked with `which`.
-- Build directory `/tmp/fc-w4-19`, configured under
-  `flock /tmp/framecore-wave4.lock` with
-  `cmake -S . -B /tmp/fc-w4-19 -DCMAKE_BUILD_TYPE=Debug
-  -DCMAKE_C_COMPILER=clang -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`.
-  No library build was needed beyond generating
-  `compile_commands.json`. No benchmarks were run.
-- Command. `clang-tidy -p /tmp/fc-w4-19 src/core/*.c src/memory/*.c
-  src/thread/*.c`, using the project `.clang-tidy` config. That is
-  10 translation units (2 core, 5 memory, 3 thread). The Windows
-  thread unit is empty on Linux except for its include, and its one
-  finding reflects that.
-- Result. 62 warnings in total, exit status 0 because
-  `WarningsAsErrors` is empty in `.clang-tidy`. 42 in `src/memory`,
-  18 in `src/thread`, 2 in `src/core`. CI mirrors this posture. The
-  clang-tidy job in `.github/workflows/ci.yml` is `continue-on-error`
-  and reports findings without failing the build. Phase 11 lists a
-  zero-warning policy as a goal. It is not met yet, and this document
-  does not claim otherwise.
+### clang-tidy
 
-Counts by check.
+The config is the repo `.clang-tidy`: `bugprone-*`, `clang-analyzer-*`,
+`misc-*` and `performance-*`, minus
+`bugprone-easily-swappable-parameters`, `misc-no-recursion` and
+`misc-use-anonymous-namespace`. `WarningsAsErrors` is empty, so a tidy
+run exits 0 even when it reports findings. The CI clang-tidy job
+(`.github/workflows/ci.yml`) is `continue-on-error` for the same
+reason. It reports findings. It does not fail the build.
 
-| Check | Count |
+As of the wave 6 tidy sweeps, each owned slice reported zero warnings
+under that config:
+
+- `src/core`, `src/memory` and `src/thread`. The wave 5 spot-check on
+  `src/core/*.c` already read zero user-code warnings, down from 2 in
+  the wave-4 run (`plans/phase-11-security-reliability.md`).
+- `src/image`, `src/codec`, `src/filter` and `src/simd`.
+- `src/audio`, `src/video`, `src/gpu` and `tools`.
+
+One recorded per-file run shows the size of the wave 6 cleanup.
+`clang-tidy -p <GPU-ON build> src/gpu/fc_vulkan_compute.c` went from
+107 warnings to 0 (`docs/GPU_VULKAN_KERNELS.md`). The fixes were direct
+includes, explicit `(void *)` casts and a `sizeof` correction, with
+per-line suppressions only for the known-size `memset`, `memcpy` and
+`fprintf` calls.
+
+One qualification on the gpu slice. `docs/GPU_METAL.md` records a
+forced-`__APPLE__` tidy pass over `fc_metal.c` that still reports 15
+`clang-analyzer-security` memcpy notices and one
+`misc-include-cleaner` false positive (`pthread_once_t`). The Linux
+stub build is clean. The notices stay because every flagged copy is
+bounded by construction and `memcpy_s` is not available portably. So
+zero for that file means zero on the Linux build and zero real-symbol
+warnings under the forced define, not zero in every configuration.
+
+Suppressions in the tree today are all per-line `NOLINTNEXTLINE`, 220
+lines in `src/` and `tools/` combined.
+
+| Directory | `NOLINTNEXTLINE` lines |
 | --- | ---: |
-| `misc-include-cleaner` | 42 |
-| `bugprone-casting-through-void` | 7 |
-| `clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling` | 5 |
-| `performance-no-int-to-ptr` | 3 |
-| `bugprone-reserved-identifier` | 2 |
-| `clang-analyzer-core.NullDereference` | 1 |
-| `bugprone-multi-level-implicit-pointer-conversion` | 1 |
-| `bugprone-sizeof-expression` | 1 |
+| `src/core` | 1 |
+| `src/memory` | 4 |
+| `src/thread` | 4 |
+| `src/image` | 2 |
+| `src/codec` | 11 |
+| `src/filter` | 6 |
+| `src/simd` | 52 |
+| `src/audio` | 47 |
+| `src/video` | 35 |
+| `src/gpu` | 50 |
+| `tools` | 8 |
+| Total | 220 |
 
-The findings worth a human look, in order.
+By check, the 220 lines cover three checks and no others.
+`clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+accounts for 204. `misc-include-cleaner` accounts for 13, and
+`bugprone-reserved-identifier` for 3. The insecureAPI lines sit on
+`memset`, `memcpy` and `fprintf` calls whose lengths the caller
+checked first. The include-cleaner lines are headers that arrive
+through another public header. The reserved-identifier lines are
+feature test macros such as `_POSIX_C_SOURCE`. A future sweep that
+adds a suppression for a new check is the line to question in review.
 
-1. `clang-analyzer-core.NullDereference` at `src/memory/fc_pool.c:143`.
-   The analyzer believes `pool->free_list` can still be NULL after
-   the grow-or-return path in `fc_pool_acquire`. Reading the code,
-   `fc_pool_grow` either threads blocks onto the free list or returns
-   failure and `fc_pool_acquire` returns NULL
-   (`src/memory/fc_pool.c:137`). This looks like an analyzer false
-   positive, but it is exactly the kind of finding a pool owner
-   should either prove impossible in a comment or silence with a
-   check. It was not fixed here.
-2. `bugprone-sizeof-expression` at `src/thread/fc_tpool.c:187`.
-   `sizeof(*pool->workers)` where `workers` is `fc_thread_t **`.
-   The size is the one intended, a pointer, but the idiom reads like
-   the classic mistake. Writing `sizeof(fc_thread_t *)` would say
-   what it means.
-3. `bugprone-multi-level-implicit-pointer-conversion` at
-   `src/thread/fc_tpool.c:86`, in the thread create path. A style
-   finding about an implicit conversion to `void *`. Low risk,
-   recorded for completeness.
-4. `performance-no-int-to-ptr` (3, in `fc_alloc.c:319`,
-   `fc_arena.c:151`, `fc_pool.c:60`) and
-   `bugprone-casting-through-void` (7 across the allocator, arena and
-   pool files). These cluster on the aligned-allocation address math
-   that casts through `uintptr_t` and `void *`. The math is
-   intentional and covered by tests, but the casts are the spots a
-   reviewer should eyeball first when the allocator changes.
-5. `clang-analyzer-security.insecureAPI` (5, `fprintf` in
-   `src/core/fc_log.c:78`, plus `memset` and `memcpy` calls in the
-   memory files). These are the usual C11 annex K suggestions. The
-   call sites pass checked lengths. Recorded, not actioned.
-6. `bugprone-reserved-identifier` (2) on `_POSIX_C_SOURCE` in
-   `src/core/fc_log.c:2` and `src/thread/fc_thread_posix.c:1`. This
-   is the standard feature test macro. Suppress it in config or
-   ignore it. It is not a bug.
-7. `misc-include-cleaner` (42). Says a header providing a name is not
-   included directly. Mostly `FC_OK` and friends arriving through
-   `fc_thread.h`. Noise at this scale. Fixing it means adding direct
-   includes file by file, which belongs with each file owner.
+Phase 11 lists a zero-warning policy as a goal, and that tick is still
+open (`plans/phase-11-security-reliability.md` and `plans/README.md`).
+The slices above are clean at warning level, but CI still does not
+fail on tidy findings. This document does not claim the policy is met
+until the consolidated record lands and the tick closes on it.
 
-Helgrind status, honestly. Valgrind is not installed on this host, so
-Helgrind was not run. The same ground is covered in CI by the Thread
+### cppcheck
+
+The wave-4 run had no cppcheck on this host. The wave-6 sweep ran
+cppcheck 2.7 from an extracted package, since the host has no system
+install, across the same slices. It reported zero findings at error
+severity and zero at warning severity. What remains is style-severity
+output, and most of that is `unusedFunction` on public API entry
+points. A static library's public functions look unused to a
+whole-tree scan because their callers live outside the tree. Those
+reports are false positives at this severity, and the functions stay.
+
+### Helgrind
+
+Valgrind is not installed on this host, so Helgrind was not run. There
+is still no valid clean Helgrind run here. The wave-6 static-binary
+retry completed with empty locksets, which proves nothing
+(`plans/README.md`). The same ground is covered in CI by the Thread
 Sanitizer configuration, which is the better tool for C11 atomics
 anyway. Run TSan locally with `FC_SANITIZERS=thread` when you touch
 `src/memory/fc_alloc.c`, `src/thread/` or any global in

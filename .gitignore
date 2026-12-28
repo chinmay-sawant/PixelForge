@@ -26,7 +26,7 @@ compile_commands.json
 
 # Tool caches and crash dumps
 .cache/
-core
+/core
 vgcore.*
 
 # Editor and OS files

@@ -1,7 +1,9 @@
 #include "framecore/fc_alloc.h"
 #include "framecore/fc_error.h"
 #include "framecore/fc_log.h"
+#include "framecore/fc_thread.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,6 +25,163 @@ static void read_all(FILE *file, char *buf, size_t buf_size)
     (void)rewind(file);
     size_t n = fread(buf, 1, buf_size - 1, file);
     buf[n] = '\0';
+}
+
+/* ---- concurrent fc_log_write stress (races fc_log_set_level, mainly
+ * exercised under ThreadSanitizer; also passes in plain builds) ---- */
+
+#define FC_LOG_CONCURRENT_THREADS 4
+#define FC_LOG_CONCURRENT_WRITES 2000
+#define FC_LOG_TOGGLE_WRITERS 2
+#define FC_LOG_TOGGLE_WRITES 1000
+
+typedef struct {
+    int id;
+    int iterations;
+} log_writer_arg_t;
+
+static int log_writer_thread(void *arg)
+{
+    const log_writer_arg_t *data = (const log_writer_arg_t *)arg;
+    for (int i = 0; i < data->iterations; i++) {
+        fc_log_write(FC_LOG_INFO, "concurrent", "writer %d message %d", data->id, i);
+    }
+    return 0;
+}
+
+static int log_level_toggler_thread(void *arg)
+{
+    _Atomic int *stop = (_Atomic int *)arg;
+    int level = FC_LOG_INFO;
+    while (atomic_load_explicit(stop, memory_order_relaxed) == 0) {
+        fc_log_set_level((fc_log_level_t)level);
+        (void)fc_log_get_level();
+        level = (level == FC_LOG_INFO) ? FC_LOG_ERROR : FC_LOG_INFO;
+    }
+    return 0;
+}
+
+/* Counts '\n'-terminated lines starting with prefix (never torn), up to
+ * max_lines; reports whether a line contained marker, if requested. */
+static long scan_log_lines(FILE *file, const char *prefix, const char *marker, long max_lines,
+                           int *saw_marker, int *well_formed)
+{
+    char line[256];
+    const size_t prefix_len = strlen(prefix);
+    long lines = 0;
+    int ok = 1;
+    if (saw_marker != NULL) {
+        *saw_marker = 0;
+    }
+    (void)fflush(file);
+    (void)rewind(file);
+    while (fgets(line, sizeof(line), file) != NULL) {
+        const size_t len = strlen(line);
+        lines++;
+        if (lines > max_lines || strncmp(line, prefix, prefix_len) != 0 || len == 0 ||
+            line[len - 1] != '\n') {
+            ok = 0;
+        }
+        if (marker != NULL && saw_marker != NULL && strstr(line, marker) != NULL) {
+            *saw_marker = 1;
+        }
+    }
+    if (ferror(file)) {
+        ok = 0;
+    }
+    if (well_formed != NULL) {
+        *well_formed = ok;
+    }
+    return lines;
+}
+
+static void test_concurrent_log_writes(void)
+{
+    FILE *tmp = tmpfile();
+    check(tmp != NULL, "concurrent log test tmpfile()");
+    if (tmp == NULL) {
+        return;
+    }
+    fc_thread_t *threads[FC_LOG_CONCURRENT_THREADS];
+    log_writer_arg_t args[FC_LOG_CONCURRENT_THREADS];
+    int created = 0;
+    fc_log_set_file(tmp);
+    fc_log_set_level(FC_LOG_INFO);
+    for (int i = 0; i < FC_LOG_CONCURRENT_THREADS; i++) {
+        args[i].id = i;
+        args[i].iterations = FC_LOG_CONCURRENT_WRITES;
+        threads[i] = NULL;
+        if (fc_thread_create(&threads[i], log_writer_thread, &args[i]) == FC_OK) {
+            created++;
+        }
+    }
+    check(created == FC_LOG_CONCURRENT_THREADS, "concurrent log writer threads created");
+    for (int i = 0; i < FC_LOG_CONCURRENT_THREADS; i++) {
+        if (threads[i] != NULL) {
+            (void)fc_thread_join(threads[i]);
+            fc_thread_destroy(threads[i]);
+        }
+    }
+    int well_formed = 0;
+    const long lines = scan_log_lines(tmp, "INFO [concurrent] ", NULL,
+                                      (long)FC_LOG_CONCURRENT_THREADS * FC_LOG_CONCURRENT_WRITES,
+                                      NULL, &well_formed);
+    check(well_formed &&
+              lines == (long)FC_LOG_CONCURRENT_THREADS * FC_LOG_CONCURRENT_WRITES,
+          "concurrent writers produce exactly 8000 intact INFO lines");
+    fc_log_set_file(NULL);
+    (void)fclose(tmp);
+}
+
+static void test_concurrent_level_toggle(void)
+{
+    FILE *tmp = tmpfile();
+    check(tmp != NULL, "level toggle test tmpfile()");
+    if (tmp == NULL) {
+        return;
+    }
+    _Atomic int stop;
+    atomic_init(&stop, 0);
+    fc_thread_t *writers[FC_LOG_TOGGLE_WRITERS];
+    log_writer_arg_t args[FC_LOG_TOGGLE_WRITERS];
+    int created = 0;
+    fc_log_set_file(tmp);
+    fc_log_set_level(FC_LOG_INFO);
+    for (int i = 0; i < FC_LOG_TOGGLE_WRITERS; i++) {
+        args[i].id = 90 + i;
+        args[i].iterations = FC_LOG_TOGGLE_WRITES;
+        writers[i] = NULL;
+        if (fc_thread_create(&writers[i], log_writer_thread, &args[i]) == FC_OK) {
+            created++;
+        }
+    }
+    fc_thread_t *toggler = NULL;
+    const fc_status_t toggler_status =
+        fc_thread_create(&toggler, log_level_toggler_thread, &stop);
+    check(created == FC_LOG_TOGGLE_WRITERS && toggler_status == FC_OK && toggler != NULL,
+          "level-toggle threads created");
+    for (int i = 0; i < FC_LOG_TOGGLE_WRITERS; i++) {
+        if (writers[i] != NULL) {
+            (void)fc_thread_join(writers[i]);
+            fc_thread_destroy(writers[i]);
+        }
+    }
+    atomic_store_explicit(&stop, 1, memory_order_relaxed);
+    if (toggler != NULL) {
+        (void)fc_thread_join(toggler);
+        fc_thread_destroy(toggler);
+    }
+    fc_log_set_level(FC_LOG_INFO);
+    fc_log_write(FC_LOG_INFO, "concurrent", "toggle-complete-marker");
+    int saw_marker = 0;
+    int well_formed = 0;
+    const long lines = scan_log_lines(tmp, "INFO [concurrent] ", "toggle-complete-marker",
+                                      (long)FC_LOG_TOGGLE_WRITERS * FC_LOG_TOGGLE_WRITES + 1,
+                                      &saw_marker, &well_formed);
+    check(well_formed && saw_marker && lines >= 1,
+          "level toggling during writes: file readable, intact lines, post-toggle marker written");
+    fc_log_set_file(NULL);
+    (void)fclose(tmp);
 }
 
 int main(void)
@@ -141,6 +300,9 @@ int main(void)
     fc_log_write((fc_log_level_t)-1, NULL, NULL);
     check(1, "NULL-safety calls survived");
     check(fc_log_get_level() == FC_LOG_INFO, "log level restored to FC_LOG_INFO");
+
+    test_concurrent_log_writes();
+    test_concurrent_level_toggle();
 
     memset(&after, 0, sizeof(after));
     fc_mem_get_stats(&after);

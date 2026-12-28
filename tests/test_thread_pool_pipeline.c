@@ -408,6 +408,293 @@ static void test_parallel_for_bounded(void)
     free(expected);
 }
 
+/* ---- multiple concurrent fc_tpool_wait callers (lost-wakeup regression) ---- */
+
+typedef struct {
+    fc_tpool_t *pool;
+    _Atomic int started;
+    _Atomic int done;
+} waiter_arg_t;
+
+static int waiter_thread(void *arg)
+{
+    waiter_arg_t *data = (waiter_arg_t *)arg;
+
+    atomic_store(&data->started, 1);
+    fc_tpool_wait(data->pool);
+    atomic_store(&data->done, 1);
+    return 0;
+}
+
+static int wait_all_done(waiter_arg_t *waiters, size_t count)
+{
+    size_t iter = 0;
+
+    for (iter = 0; iter < 2000000; iter++) {
+        size_t i = 0;
+        size_t done_count = 0;
+
+        for (i = 0; i < count; i++) {
+            if (atomic_load(&waiters[i].done) == 1) {
+                done_count++;
+            }
+        }
+        if (done_count == count) {
+            return 1;
+        }
+        FC_TEST_YIELD;
+    }
+    return 0;
+}
+
+static size_t count_done(waiter_arg_t *waiters, size_t count)
+{
+    size_t i = 0;
+    size_t done_count = 0;
+
+    for (i = 0; i < count; i++) {
+        if (atomic_load(&waiters[i].done) == 1) {
+            done_count++;
+        }
+    }
+    return done_count;
+}
+
+static void waiter_args_init(waiter_arg_t *waiters, size_t count, fc_tpool_t *pool)
+{
+    size_t i = 0;
+
+    for (i = 0; i < count; i++) {
+        waiters[i].pool = pool;
+        atomic_init(&waiters[i].started, 0);
+        atomic_init(&waiters[i].done, 0);
+    }
+}
+
+static void waiter_args_start(waiter_arg_t *waiters, size_t count, fc_thread_t **threads)
+{
+    size_t i = 0;
+
+    for (i = 0; i < count; i++) {
+        threads[i] = NULL;
+        (void)fc_thread_create(&threads[i], waiter_thread, &waiters[i]);
+    }
+}
+
+static void waiter_args_join(fc_thread_t **threads, size_t count)
+{
+    size_t i = 0;
+
+    for (i = 0; i < count; i++) {
+        (void)fc_thread_join(threads[i]);
+        fc_thread_destroy(threads[i]);
+        threads[i] = NULL;
+    }
+}
+
+static void test_multi_waiter(void)
+{
+    enum { FC_MULTI_WAITERS = 4 };
+    _Atomic int counter;
+    fc_tpool_t *pool = NULL;
+    gate_t gate;
+    waiter_arg_t waiters[FC_MULTI_WAITERS];
+    fc_thread_t *threads[FC_MULTI_WAITERS];
+    int i = 0;
+    int submitted = 0;
+
+    atomic_init(&counter, 0);
+    pool = fc_tpool_default();
+    CHECK(pool != NULL, "multi-waiter default pool created");
+    if (pool == NULL) {
+        return;
+    }
+    CHECK(gate_init(&gate, &counter), "multi-waiter gate init");
+    for (i = 0; i < FC_MULTI_WAITERS; i++) {
+        if (fc_tpool_submit(pool, gated_task, &gate) == FC_OK) {
+            submitted++;
+        }
+    }
+    CHECK(submitted == FC_MULTI_WAITERS, "multi-waiter gated tasks submitted to default pool");
+    gate_wait_entered(&gate);
+
+    waiter_args_init(waiters, FC_MULTI_WAITERS, pool);
+    waiter_args_start(waiters, FC_MULTI_WAITERS, threads);
+    for (i = 0; i < FC_MULTI_WAITERS; i++) {
+        CHECK(wait_for_flag(&waiters[i].started, 1), "multi-waiter thread started");
+    }
+    for (i = 0; i < 10000; i++) {
+        FC_TEST_YIELD;
+    }
+    CHECK(count_done(waiters, FC_MULTI_WAITERS) == 0,
+          "multi-waiter: no waiter returned while gated tasks pending");
+
+    gate_release(&gate);
+    /* Bounded poll: if the pending==0 wakeup is lost (signal instead of
+       broadcast) this fails by count instead of hanging on join. */
+    CHECK(wait_all_done(waiters, FC_MULTI_WAITERS),
+          "multi-waiter: all 4 waiters returned after pending reached 0");
+    waiter_args_join(threads, FC_MULTI_WAITERS);
+    fc_tpool_wait(pool);
+    CHECK(atomic_load(&counter) == FC_MULTI_WAITERS, "multi-waiter gated tasks all ran");
+    /* The default pool is shut down by main before the leak check. */
+    gate_destroy(&gate);
+}
+
+/* ---- cancel_pending wakes waiters once pending drains to 0 ---- */
+
+static void test_cancel_wakes_waiters(void)
+{
+    enum { FC_CANCEL_WAITERS = 3 };
+    _Atomic int counter;
+    fc_tpool_t *pool = NULL;
+    gate_t gate;
+    waiter_arg_t waiters[FC_CANCEL_WAITERS];
+    fc_thread_t *threads[FC_CANCEL_WAITERS];
+    int i = 0;
+
+    atomic_init(&counter, 0);
+    CHECK(gate_init(&gate, &counter), "cancel-wakes-waiters gate init");
+    CHECK(fc_tpool_create_bounded(1, 16, &pool) == FC_OK && pool != NULL,
+          "cancel-wakes-waiters pool create");
+    if (pool == NULL) {
+        gate_destroy(&gate);
+        return;
+    }
+    CHECK(fc_tpool_submit(pool, gated_task, &gate) == FC_OK,
+          "cancel-wakes-waiters gated task submitted");
+    gate_wait_entered(&gate);
+    for (i = 0; i < 3; i++) {
+        (void)fc_tpool_submit(pool, atomic_increment_task, &counter);
+    } /* 3 queued behind the gated worker */
+
+    waiter_args_init(waiters, FC_CANCEL_WAITERS, pool);
+    waiter_args_start(waiters, FC_CANCEL_WAITERS, threads);
+    for (i = 0; i < FC_CANCEL_WAITERS; i++) {
+        CHECK(wait_for_flag(&waiters[i].started, 1), "cancel-wakes-waiters thread started");
+    }
+    for (i = 0; i < 10000; i++) {
+        FC_TEST_YIELD;
+    }
+    CHECK(count_done(waiters, FC_CANCEL_WAITERS) == 0,
+          "cancel-wakes-waiters: waiters blocked while work pending");
+    CHECK(fc_tpool_cancel_pending(pool) == 3, "cancel-wakes-waiters dropped 3 queued tasks");
+    for (i = 0; i < 10000; i++) {
+        FC_TEST_YIELD;
+    }
+    /* The gated task is still running (pending == 1), so waiters must
+       remain blocked; they are released when it finishes and pending
+       reaches 0. */
+    CHECK(count_done(waiters, FC_CANCEL_WAITERS) == 0,
+          "cancel-wakes-waiters: waiters still blocked while gated task runs");
+    gate_release(&gate);
+    CHECK(wait_all_done(waiters, FC_CANCEL_WAITERS),
+          "cancel-wakes-waiters: all waiters returned after pending reached 0");
+    waiter_args_join(threads, FC_CANCEL_WAITERS);
+    CHECK(atomic_load(&counter) == 1, "cancel-wakes-waiters only the gated task ran");
+    fc_tpool_destroy(pool);
+    gate_destroy(&gate);
+}
+
+/* ---- destroy releases a submitter blocked on a full queue ---- */
+
+typedef struct {
+    fc_tpool_t *pool;
+    _Atomic int done;
+} destroyer_arg_t;
+
+static int destroyer_thread(void *arg)
+{
+    destroyer_arg_t *data = (destroyer_arg_t *)arg;
+
+    fc_tpool_destroy(data->pool);
+    atomic_store(&data->done, 1);
+    return 0;
+}
+
+static void test_destroy_releases_blocked_submitter(void)
+{
+    _Atomic int counter;
+    _Atomic int blocked_counter;
+    fc_tpool_t *pool = NULL;
+    fc_thread_t *producer_thread = NULL;
+    fc_thread_t *destroy_thread = NULL;
+    blocked_producer_t producer;
+    destroyer_arg_t destroyer;
+    gate_t gate;
+    int i = 0;
+    int destroyer_started = 0;
+
+    atomic_init(&counter, 0);
+    atomic_init(&blocked_counter, 0);
+    CHECK(gate_init(&gate, &counter), "destroy-blocked gate init");
+    CHECK(fc_tpool_create_bounded(1, 1, &pool) == FC_OK && pool != NULL,
+          "destroy-blocked pool create");
+    if (pool == NULL) {
+        gate_destroy(&gate);
+        return;
+    }
+    CHECK(fc_tpool_submit(pool, gated_task, &gate) == FC_OK,
+          "destroy-blocked gated task submitted");
+    gate_wait_entered(&gate);
+    CHECK(fc_tpool_submit(pool, atomic_increment_task, &counter) == FC_OK,
+          "destroy-blocked queued task fills pool (capacity 1)");
+
+    producer.pool = pool;
+    producer.counter = &blocked_counter;
+    atomic_init(&producer.started, 0);
+    atomic_init(&producer.finished, 0);
+    producer.status = FC_OK;
+    CHECK(fc_thread_create(&producer_thread, blocked_producer_thread, &producer) == FC_OK,
+          "destroy-blocked producer created");
+    CHECK(wait_for_flag(&producer.started, 1), "destroy-blocked producer started");
+    for (i = 0; i < 10000; i++) {
+        FC_TEST_YIELD;
+    }
+    CHECK(atomic_load(&producer.finished) == 0, "destroy-blocked producer blocked on full queue");
+    CHECK(fc_tpool_try_submit(pool, atomic_increment_task, &counter) == FC_ERR_BOUNDS,
+          "destroy-blocked queue still full before destroy");
+
+    destroyer.pool = pool;
+    atomic_init(&destroyer.done, 0);
+    destroyer_started =
+        fc_thread_create(&destroy_thread, destroyer_thread, &destroyer) == FC_OK;
+    CHECK(destroyer_started, "destroy-blocked destroyer thread created");
+    if (destroyer_started) {
+        /* Destroy sets stopping and broadcasts before joining the gated
+           worker, so the blocked submitter must be released (and must
+           touch only still-alive pool storage) while the worker is
+           still gated. Bounded poll: fail by count, not by hanging. */
+        CHECK(wait_for_flag(&producer.finished, 1),
+              "destroy-blocked submitter released by destroy");
+    }
+    gate_release(&gate); /* worker drains gated+queued tasks, then exits */
+    if (!destroyer_started) {
+        /* Thread-creation failure cleanup only: wake the producer and
+           destroy from this thread. */
+        (void)fc_tpool_cancel_pending(pool);
+        (void)wait_for_flag(&producer.finished, 1);
+        fc_tpool_destroy(pool);
+    } else {
+        CHECK(wait_for_flag(&destroyer.done, 1), "destroy-blocked destroy completed");
+    }
+    CHECK(fc_thread_join(producer_thread) == FC_OK, "destroy-blocked producer joined");
+    fc_thread_destroy(producer_thread);
+    if (destroyer_started) {
+        CHECK(fc_thread_join(destroy_thread) == FC_OK, "destroy-blocked destroyer joined");
+        fc_thread_destroy(destroy_thread);
+    }
+    CHECK(producer.status == FC_ERR_CANCELED,
+          "destroy-blocked submit returned FC_ERR_CANCELED");
+    CHECK(atomic_load(&blocked_counter) == 0, "destroy-blocked submitter task never queued");
+    if (destroyer_started) {
+        /* Destroy drained the gated and queued tasks before freeing. */
+        CHECK(atomic_load(&counter) == 2, "destroy-blocked gated + queued tasks ran");
+    }
+    /* Pool storage is freed by the destroyer thread; never touch pool. */
+    gate_destroy(&gate);
+}
+
 int main(void)
 {
     fc_mem_stats_t baseline;
@@ -422,6 +709,9 @@ int main(void)
     test_cancel_pending();
     test_blocked_submitter_cancelled();
     test_parallel_for_bounded();
+    test_multi_waiter();
+    test_cancel_wakes_waiters();
+    test_destroy_releases_blocked_submitter();
 
     /* Own pools are all destroyed above; shut the default pool down too
        in case anything created it, before the leak baseline check.

@@ -3,7 +3,8 @@
 #include <string.h>
 
 #include "fc_accel_internal.h"
-#include "framecore/fc_alloc.h"
+#include "framecore/fc_error.h"
+#include "framecore/fc_image.h"
 
 /*
  * D3D11VA hardware H.264 decode (Windows, FC_GPU_ENABLED + _WIN32).
@@ -45,10 +46,20 @@
  *      between DecoderBeginFrame and DecoderEndFrame.
  *      The bitstream buffer holds, per slice, a 00 00 01 start code
  *      followed by the slice NAL (header byte included, emulation
- *      prevention bytes kept), padded so the total size is a
+ *      prevention bytes kept verbatim, as FFmpeg's DXVA2/D3D11VA
+ *      code copies the NAL), padded so the total size is a
  *      multiple of 128 and BSNALunitDataLocation/
- *      SliceBytesInBuffer point at each slice's start code
- *      (the layout FFmpeg's DXVA2/D3D11VA H.264 code uses).
+ *      SliceBytesInBuffer point at each slice's start code.
+ *      BitOffsetToSliceData is the DXVA-spec RBSP-relative bit
+ *      offset (emulation-prevention bytes before slice_data are
+ *      excluded; the driver adds its own EP count K to locate the
+ *      byte at BSNALunitDataLocation + (offset>>3) + 4 + K), and
+ *      for CABAC it is rounded up past cabac_alignment_one_bit
+ *      to a byte boundary (offset % 8 == 0) as the spec requires.
+ *      The QMatrix buffer carries the default lists in zig-zag
+ *      scan order (DXVA spec section 5.2), permuted from the
+ *      raster-order tables below that match fc_h264.c; see
+ *      fc_d3d_fill_qmatrix.
  *   5. Readback: the decoder writes an NV12 texture-array slice.
  *      An ID3D11VideoProcessor (enumerator checked for NV12 input
  *      and B8G8R8A8 output) blits that slice to a
@@ -65,8 +76,9 @@
  *     are rejected; reference lists are therefore always empty.
  *   - Signalled SPS/PPS scaling lists (seq_scaling_matrix_present
  *     or pic_scaling_list_present) are rejected; when absent the
- *     QMatrix buffer is filled with the H.264 default intra/inter
- *     4x4 and 8x8 lists (DXVA_Qmatrix_H264 has no present flags).
+ *     H.264 spec's default intra/inter lists apply, so the QMatrix
+ *     buffer is filled with those defaults (DXVA_Qmatrix_H264 has
+ *     no present flags: the driver always consumes the lists).
  *   - Interlaced / MBAFF (frame_mbs_only=0), non-4:2:0 chroma and
  *     bit depths other than 8 are rejected (NV12 output only).
  *   - VUI full-range / colour fields are parsed and stored but the
@@ -93,6 +105,8 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dxva.h>
+
+#include "framecore/fc_alloc.h"
 
 /* ------------------------------------------------------------------ */
 /* Small bit reader over an RBSP copy (emulation prevention removed). */
@@ -775,7 +789,11 @@ static int fc_d3d_parse_sps(const uint8_t *rbsp, size_t len, fc_d3d_sps_t *sps)
         FC_D3D_CHECK(fc_d3d_br_ue(&br, &cr));
         FC_D3D_CHECK(fc_d3d_br_ue(&br, &ct));
         FC_D3D_CHECK(fc_d3d_br_ue(&br, &cb));
-        /* 4:2:0 frame cropping units are 2x2 pixels. */
+        /* 4:2:0 progressive-frame cropping units are 2 luma samples
+         * per axis (CropUnitX = SubWidthC = 2, CropUnitY = 2), so the
+         * stored values are already luma pixels -- the same convention
+         * as crop_left et al. in fc_h264.c. Even offsets also keep the
+         * VP blit source rect chroma-aligned for NV12. */
         if (cl > 16384u || cr > 16384u || ct > 16384u || cb > 16384u) {
             return 0;
         }
@@ -1154,9 +1172,23 @@ static int fc_d3d_parse_slice(const fc_d3d_nal_t *nal, const fc_d3d_parse_t *set
                 }
             }
         }
+        if (pps->entropy_coding_mode != 0) {
+            /* CABAC: cabac_alignment_one_bit pads the header to a
+             * byte boundary before slice_data. DXVA requires
+             * BitOffsetToSliceData % 8 == 0 in this case (mirrors the
+             * byte-align step in fc_h264.c before CABAC init). */
+            br.bitpos = (br.bitpos + 7u) & ~(size_t)7u;
+            if (br.bitpos > rbsp_len * 8u) {
+                break;
+            }
+        }
         if (br.bitpos > 0xffffffffull) {
             break;
         }
+        /* RBSP-relative offset from the first slice_header bit to the
+         * first slice_data bit, emulation-prevention bytes before
+         * slice_data excluded (this reader runs on the EP-stripped
+         * copy). That is the DXVA definition of the field. */
         slice->bit_offset_to_slice_data = (uint32_t)br.bitpos;
         ok = 1;
     } while (0);
@@ -1320,9 +1352,11 @@ static int fc_d3d_parse_stream(fc_d3d_parse_t *parse, const uint8_t *data, size_
 static const GUID fc_d3d_guid_h264_vld = {
     0x1b81be68u, 0xa0c7u, 0x11d3u, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
 
-/* H.264 default scaling lists (intra/inter), same values as the
- * CPU decoder's fc_h264_default_scaling4/8 tables. DXVA list order:
- * 4x4 indices 0..5 = intra,inter per component; 8x8 [0]=intra,[1]=inter. */
+/* H.264 default scaling lists (intra/inter) in raster (row-major)
+ * order, same values as the CPU decoder's fc_h264_default_scaling4/8
+ * tables in fc_h264.c (verified identical entry by entry). These are
+ * the internal layout fc_h264.c dequantises with; the DXVA buffer
+ * below permutes them (see fc_d3d_fill_qmatrix). */
 static const uint8_t fc_d3d_scaling4_intra[16] = {6,  13, 20, 28, 13, 20, 28, 32,
                                                   20, 28, 32, 37, 28, 32, 37, 42};
 static const uint8_t fc_d3d_scaling4_inter[16] = {10, 14, 20, 24, 14, 20, 24, 27,
@@ -1336,18 +1370,47 @@ static const uint8_t fc_d3d_scaling8_inter[64] = {
     25, 27, 17, 19, 21, 22, 24, 25, 27, 28, 19, 21, 22, 24, 25, 27, 28, 30, 21, 22, 24, 25,
     27, 28, 30, 32, 22, 24, 25, 27, 28, 30, 32, 33, 24, 25, 27, 28, 30, 32, 33, 35};
 
+/* Raster index (row*width+col) of each position in zig-zag scan
+ * order. The 4x4 table is fc_h264_zigzag_scan (H.264 Table 8-13
+ * frame scan); the 8x8 table is the Table 8-14 frame zig-zag scan,
+ * the same table FFmpeg uses as ff_zigzag_direct and RetroArch as
+ * dxva_h264_zigzag8. */
+static const uint8_t fc_d3d_zigzag4[16] = {0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15};
+static const uint8_t fc_d3d_zigzag8[64] = {
+    0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
+    41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
+    30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+
+/* DXVA spec section 5.2: each list in DXVA_Qmatrix_H264 is ordered
+ * in zig-zag scan order (the Tables 7-3/7-4 coding order, before the
+ * inverse scanning of H.264 8.5.5/8.5.6), and the host fills in the
+ * default lists when the bitstream signals none -- this struct has
+ * no present flags, so the driver always consumes what is sent.
+ * FFmpeg's ff_dxva2_h264_fill_scaling_lists makes the same raster ->
+ * zig-zag permutation (paired with Reserved16Bits == 3) from its
+ * raster-ordered internal tables; permuting fc_d3d_scaling4/8_intra/
+ * inter here reproduces the Tables 7-3/7-4 sequences exactly.
+ * Slot order is H.264 Table 7-2 order, as in FFmpeg's direct
+ * scaling_matrix4[i] -> bScalingLists4x4[i] copy: 4x4 slots 0..2 are
+ * the intra lists (Y, Cb, Cr) and 3..5 the inter lists; the 8x8
+ * slots are [0] intra Y and [1] inter Y only (8x8 chroma lists exist
+ * only for 4:4:4, which this backend rejects). */
 static void fc_d3d_fill_qmatrix(DXVA_Qmatrix_H264 *qm)
 {
     int i;
+    int j;
 
     memset(qm, 0, sizeof(*qm));
     for (i = 0; i < 6; i++) {
-        memcpy(qm->bScalingLists4x4[i],
-               (i & 1) != 0 ? fc_d3d_scaling4_inter : fc_d3d_scaling4_intra,
-               sizeof(qm->bScalingLists4x4[i]));
+        const uint8_t *src = i < 3 ? fc_d3d_scaling4_intra : fc_d3d_scaling4_inter;
+        for (j = 0; j < 16; j++) {
+            qm->bScalingLists4x4[i][j] = src[fc_d3d_zigzag4[j]];
+        }
     }
-    memcpy(qm->bScalingLists8x8[0], fc_d3d_scaling8_intra, sizeof(qm->bScalingLists8x8[0]));
-    memcpy(qm->bScalingLists8x8[1], fc_d3d_scaling8_inter, sizeof(qm->bScalingLists8x8[1]));
+    for (j = 0; j < 64; j++) {
+        qm->bScalingLists8x8[0][j] = fc_d3d_scaling8_intra[fc_d3d_zigzag8[j]];
+        qm->bScalingLists8x8[1][j] = fc_d3d_scaling8_inter[fc_d3d_zigzag8[j]];
+    }
 }
 
 static void fc_d3d_fill_pic_params(DXVA_PicParams_H264 *pp, const fc_d3d_sps_t *sps,
@@ -1365,7 +1428,19 @@ static void fc_d3d_fill_pic_params(DXVA_PicParams_H264 *pp, const fc_d3d_sps_t *
     pp->CurrPic.bPicEntry = 0u;
     pp->num_ref_frames = (UCHAR)sps->max_num_ref_frames;
 
-    /* wBitFields bit order per <dxva.h> (mirrors FFmpeg's fill). */
+    /* wBitFields union bit order per mingw <dxva.h> (bit 0 first, as
+     * FFmpeg packs it): 0 field_pic_flag, 1 MbaffFrameFlag,
+     * 2 residual_colour_transform_flag, 3 sp_for_switch_flag,
+     * 4-5 chroma_format_idc, 6 RefPicFlag, 7 constrained_intra_pred,
+     * 8 weighted_pred_flag, 9-10 weighted_bipred_idc,
+     * 11 MbsConsecutiveFlag, 12 frame_mbs_only_flag,
+     * 13 transform_8x8_mode_flag, 14 MinLumaBipredSize8x8Flag,
+     * 15 IntraPicFlag. Bits 0, 1 and 3 stay 0 here by construction
+     * (frame pictures only, MBAFF/interlace rejected in the SPS
+     * parser, I slices only so never SP-for-switch). Manual shifts
+     * rather than the named bitfields: mingw names the union members
+     * via DUMMYUNIONNAME/DUMMYSTRUCTNAME, and every Windows target is
+     * little-endian, so LSB-first packing matches the header. */
     w_bits |= (uint32_t)((sps->transform_bypass & 1) << 2);  /* residual_colour_transform */
     w_bits |= (uint32_t)((sps->chroma_format_idc & 3) << 4); /* chroma_format_idc */
     w_bits |= (uint32_t)(((first_slice->nal_ref_idc != 0) ? 1 : 0) << 6); /* RefPicFlag */
@@ -1381,7 +1456,14 @@ static void fc_d3d_fill_pic_params(DXVA_PicParams_H264 *pp, const fc_d3d_sps_t *
 
     pp->bit_depth_luma_minus8 = (UCHAR)sps->bit_depth_luma_minus8;
     pp->bit_depth_chroma_minus8 = (UCHAR)sps->bit_depth_chroma_minus8;
-    pp->Reserved16Bits = 3u; /* FFmpeg default (non-Intel-workaround) value */
+    /* Not a generic reserved field: the DXVA H.264 spec enumerates
+     * 0..3 for Reserved16Bits (values assigned before successive
+     * 2007/2009 spec revisions) and says software decoders should
+     * set 3 as soon as feasible; 3 is the value paired with the
+     * zig-zag QMatrix ordering in fc_d3d_fill_qmatrix. Driver-specific
+     * exceptions FFmpeg detects (0 for old zig-zag-workaround drivers,
+     * 0x34c for Intel ClearVideo) are not detected here. */
+    pp->Reserved16Bits = 3u;
     pp->StatusReportFeedbackNumber = 1u;
 
     /* Stateless single-frame decode: no reference surfaces. 0xFF is
@@ -1406,11 +1488,20 @@ static void fc_d3d_fill_pic_params(DXVA_PicParams_H264 *pp, const fc_d3d_sps_t *
     pp->pic_init_qs_minus26 = (CHAR)pps->pic_init_qs_minus26;
     pp->chroma_qp_index_offset = (CHAR)pps->chroma_qp_index_offset;
     pp->second_chroma_qp_index_offset = (CHAR)pps->second_chroma_qp_index_offset;
-    pp->ContinuationFlag = 1u; /* FFmpeg practice for this submission style */
+    /* 1 = the remainder of this struct is present and valid (we
+     * submit the full sizeof(*pp)); with 0 the driver would ignore
+     * every field after this one, which are the off-host-parse
+     * copies of the SPS/PPS/slice values filled below. */
+    pp->ContinuationFlag = 1u;
     pp->pic_init_qp_minus26 = (CHAR)pps->pic_init_qp_minus26;
     pp->num_ref_idx_l0_active_minus1 = (UCHAR)pps->num_ref_idx_l0_default_minus1;
     pp->num_ref_idx_l1_active_minus1 = (UCHAR)pps->num_ref_idx_l1_default_minus1;
+    pp->Reserved8BitsA = 0u;
 
+    /* FieldOrderCntList[]/FrameNumList[] stay at the memset zero:
+     * every RefFrameList entry above is the 0xFF unused sentinel,
+     * so there are no reference POCs/frame numbers to report (the
+     * same zeroing FFmpeg applies to unused RefFrameList slots). */
     pp->UsedForReferenceFlags = 0u;
     pp->NonExistingFrameFlags = 0u;
     pp->frame_num = (USHORT)first_slice->frame_num;
@@ -1427,6 +1518,10 @@ static void fc_d3d_fill_pic_params(DXVA_PicParams_H264 *pp, const fc_d3d_sps_t *
     pp->slice_group_map_type = 0u;
     pp->deblocking_filter_control_present_flag = (UCHAR)pps->deblocking_present;
     pp->redundant_pic_cnt_present_flag = (UCHAR)pps->redundant_pic_cnt_present;
+    pp->Reserved8BitsB = 0u;
+    /* num_slice_groups_minus1 == 0 is enforced by the PPS parser, so
+     * slice_group_map_type/change_rate and SliceGroupMap[] (memset
+     * zero) are never consulted. */
     pp->slice_group_change_rate_minus1 = 0u;
 }
 
@@ -1486,37 +1581,50 @@ static int fc_d3d_put_decoder_buffer(ID3D11VideoContext *video_context, ID3D11Vi
     return 1;
 }
 
-/* Best-effort fence between ReleaseDecoderBuffer and
- * SubmitDecoderBuffers (FFmpeg waits for the copies to reach the GPU
- * with an event query; without it some drivers submit stale data).
- * Failure to create/wait on the query is not fatal. */
-static void fc_d3d_fence(ID3D11Device *device, ID3D11DeviceContext *context)
+/* Fence between ReleaseDecoderBuffer and SubmitDecoderBuffers
+ * (FFmpeg waits for the copies to reach the GPU with an event query;
+ * without it some drivers submit stale data). Bounded poll: at most
+ * FC_D3D_FENCE_MAX_ATTEMPTS attempts. Returns 1 once the event has
+ * signalled (GetData == S_OK); query creation failure, a GetData
+ * error other than S_FALSE (not yet signalled), or exhausting the
+ * attempt cap all return 0 so the caller maps the decode to
+ * FC_ERR_UNSUPPORTED instead of submitting possibly stale buffers.
+ * The cap is 200 attempts * 2 ms of sleep ~= 400 ms worst case. */
+#define FC_D3D_FENCE_MAX_ATTEMPTS 200
+
+static int fc_d3d_fence(ID3D11Device *device, ID3D11DeviceContext *context)
 {
     D3D11_QUERY_DESC query_desc;
     ID3D11Query *query = NULL;
     int iter;
+    int signalled = 0;
 
     if (device == NULL || context == NULL) {
-        return;
+        return 0;
     }
     memset(&query_desc, 0, sizeof(query_desc));
     query_desc.Query = D3D11_QUERY_EVENT;
     query_desc.MiscFlags = 0u;
     if (FAILED(ID3D11Device_CreateQuery(device, &query_desc, &query)) || query == NULL) {
         fc_d3d_release(query);
-        return;
+        return 0;
     }
     ID3D11DeviceContext_Begin(context, (ID3D11Asynchronous *)query);
     ID3D11DeviceContext_End(context, (ID3D11Asynchronous *)query);
-    for (iter = 0; iter < 100; iter++) {
+    for (iter = 0; iter < FC_D3D_FENCE_MAX_ATTEMPTS; iter++) {
         HRESULT hr =
             ID3D11DeviceContext_GetData(context, (ID3D11Asynchronous *)query, NULL, 0u, 0u);
-        if (hr == S_OK || hr != S_FALSE) {
+        if (hr == S_OK) {
+            signalled = 1;
+            break;
+        }
+        if (hr != S_FALSE) {
             break;
         }
         Sleep(2u);
     }
     fc_d3d_release(query);
+    return signalled;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1601,8 +1709,23 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
     if (sps->mb_width > 0xffffffffu / sps->mb_height_map) {
         goto done;
     }
+    /* VP source-rect units are luma samples and the NV12 input is
+     * 2x2 chroma-subsampled, so crop origins must be even. The SPS
+     * parser stores crops already multiplied by the 2-sample crop
+     * unit, making this unreachable today; keep it as the guard that
+     * documents the alignment the rect at the blit relies on. */
+    if ((sps->crop_left | sps->crop_right | sps->crop_top | sps->crop_bottom) & 1u) {
+        goto done;
+    }
     mb_count = sps->mb_width * sps->mb_height_map;
     for (i = 0u; i < parse->slice_count; i++) {
+        /* The header byte copied into the GPU bitstream must be the
+         * slice's own NAL header (forbidden_zero_bit clear, type
+         * matching the parsed slice), not a synthesised zero. */
+        if ((slices[i].header_byte & 0x80u) != 0u ||
+            (int)(slices[i].header_byte & 31u) != slices[i].nal_type) {
+            goto done;
+        }
         if (slices[i].first_mb >= mb_count) {
             goto done;
         }
@@ -1656,7 +1779,18 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
             if (next_mb - slice->first_mb > 0xffffu) {
                 goto done;
             }
+            /* Next slice's first MB, or the coded MB count for the
+             * last slice: a final slice that ends mid-row still owns
+             * every remaining MB (its slice_data carries the
+             * end_of_slice terminator), matching FFmpeg's
+             * mb_count - first_mb_in_slice for the last slice. */
             dxva->NumMbsForSlice = (USHORT)(next_mb - slice->first_mb);
+            /* RBSP-relative bits from slice_header start to
+             * slice_data start (EP bytes excluded, CABAC-aligned);
+             * see the file-header note. The 00 00 01 prefix and NAL
+             * header byte in the buffer are accounted for by the
+             * driver's +4 in the DXVA byte-location formula, so they
+             * are deliberately not added here. */
             dxva->BitOffsetToSliceData = (USHORT)slice->bit_offset_to_slice_data;
             dxva->slice_type = (UCHAR)slice->slice_type_raw;
             dxva->luma_log2_weight_denom = 0u;
@@ -1665,7 +1799,25 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
             dxva->num_ref_idx_l1_active_minus1 = (UCHAR)pps->num_ref_idx_l1_default_minus1;
             dxva->slice_alpha_c0_offset_div2 = (CHAR)slice->slice_alpha_c0_offset_div2;
             dxva->slice_beta_offset_div2 = (CHAR)slice->slice_beta_offset_div2;
-            /* RefPicList/Weights stay zeroed: I slices, no references. */
+            dxva->Reserved8Bits = 0u;
+            /* RefPicList is only specified for non-I/SI slices (DXVA
+             * spec section 6.0); an I slice has no reference list, so
+             * every entry takes the 0xFF unused sentinel (FFmpeg's
+             * fill_slice_long does the same for empty slots) instead
+             * of the memset 0, which would mean "RefFrameList[0]".
+             * Weights stay zero: no weighted prediction on I slices. */
+            {
+                int list;
+                int ref;
+                for (list = 0; list < 2; list++) {
+                    for (ref = 0; ref < 32; ref++) {
+                        dxva->RefPicList[list][ref].bPicEntry = 0xffu;
+                    }
+                }
+            }
+            /* slice_qs_delta is signalled only in SP/SI slice headers
+             * (H.264 syntax; FFmpeg parses it there and only there),
+             * so I slices infer 0. */
             dxva->slice_qs_delta = 0;
             dxva->slice_qp_delta = (CHAR)slice->slice_qp_delta;
             dxva->redundant_pic_cnt = (UCHAR)slice->redundant_pic_cnt;
@@ -1680,12 +1832,12 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
          * when already aligned; mirrored here). */
         {
             size_t padding = 128u - (total & 127u);
-            if (parse->slice_count > 0u) {
-                dxva_slices[parse->slice_count - 1u].SliceBytesInBuffer += (UINT)padding;
+            if (total > (size_t)0xffffffffu - padding) {
+                goto done;
             }
             total += padding;
-            if (total > 0xffffffffu || total > (size_t)0xffffffffu) {
-                goto done;
+            if (parse->slice_count > 0u) {
+                dxva_slices[parse->slice_count - 1u].SliceBytesInBuffer += (UINT)padding;
             }
             bitstream_size = total;
         }
@@ -1837,7 +1989,9 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
                                    bitstream, bitstream_size)) {
         goto done;
     }
-    fc_d3d_fence(device, context);
+    if (!fc_d3d_fence(device, context)) {
+        goto done;
+    }
     {
         D3D11_VIDEO_DECODER_BUFFER_DESC descs[4];
         HRESULT hr_submit = E_FAIL;
@@ -1950,6 +2104,14 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
                 goto done;
             }
         }
+        /* Source rect units are luma samples of the coded NV12
+         * surface. crop_* were stored by the SPS parser already
+         * multiplied by the 2-sample crop unit (luma pixels, exactly
+         * as fc_h264.c stores them), so no further scaling: left/
+         * top are the crop offsets and right/bottom land on
+         * coded - opposite crop. The destination is the whole
+         * display-sized BGRA texture (the default dest rect), so no
+         * VideoProcessorSetStreamDestRect is needed. */
         if (sps->crop_left != 0u || sps->crop_top != 0u || sps->display_width != coded_width ||
             sps->display_height != coded_height) {
             RECT src_rect;
@@ -2011,6 +2173,13 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
             goto done;
         }
         mapped = 1;
+        /* RowPitch may exceed display_width*4 (driver row alignment
+         * padding): reject a pitch too small to hold one row, then
+         * copy row by row through RowPitch below -- never a flat
+         * width*height*4 memcpy over the mapped block. */
+        if ((size_t)mapped_sub.RowPitch < (size_t)sps->display_width * 4u) {
+            goto done;
+        }
         result = fc_image_create(sps->display_width, sps->display_height, FC_PIXFMT_RGB24, &image);
         if (result != FC_OK) {
             goto done;
@@ -2037,6 +2206,13 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
     }
 
 done:
+    /* COM objects are released in reverse creation order: views
+     * (which AddRef their textures) before the textures they view,
+     * the processor before its enumerator, and the decoder output
+     * view before the decoder texture array it views. COM refcounting
+     * would tolerate other orders; this one also keeps every object
+     * alive until its last user is gone. The staging mapping is
+     * dropped before its texture/context are released. */
     if (mapped) {
         ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging_texture, 0u);
         mapped = 0;
@@ -2062,7 +2238,6 @@ done:
     if (result != FC_OK && out != NULL) {
         *out = NULL;
     }
-    (void)slices;
     return result;
 }
 

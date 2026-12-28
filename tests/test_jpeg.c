@@ -454,6 +454,148 @@ int main(void)
         }
     }
 
+    /* #5: SOF patched to 16384x16384 (268Mpx, over the 64Mpx cap)
+       is rejected as OVERFLOW before any plane allocation. */
+    {
+        fc_buffer_t buf;
+        fc_image_t *mdec = NULL;
+        fc_mem_stats_t mstats;
+        size_t i;
+        size_t found = (size_t)-1;
+        fc_buffer_init(&buf);
+        st = make_image(16u, 16u, FC_PIXFMT_RGB24, &img);
+        if (st == FC_OK) {
+            fill_gradient(img);
+            st = fc_jpeg_encode(img, &buf, 90);
+        }
+        check(st == FC_OK && buf.len > 8u, "max-dims patch setup encodes");
+        if (st == FC_OK) {
+            for (i = 0; i + 1u < buf.len; ++i) {
+                if (buf.data[i] == 0xFF && buf.data[i + 1u] == 0xC0) {
+                    found = i;
+                    break;
+                }
+            }
+            check(found != (size_t)-1, "found SOF0 marker for dims patch");
+            if (found != (size_t)-1) {
+                /* SOF payload after marker+len: precision, height BE,
+                   width BE. Patch both dims to 16384. */
+                buf.data[found + 5u] = 0x40;
+                buf.data[found + 6u] = 0x00;
+                buf.data[found + 7u] = 0x40;
+                buf.data[found + 8u] = 0x00;
+                fc_mem_reset_stats();
+                st = fc_jpeg_decode(buf.data, buf.len, &mdec);
+                fc_mem_get_stats(&mstats);
+                snprintf(name, sizeof(name),
+                         "16384x16384 patched header -> OVERFLOW, peak<500MiB (st=%d peak=%zu)",
+                         (int)st, mstats.peak_live_bytes);
+                check(st == FC_ERR_OVERFLOW && mdec == NULL &&
+                          mstats.peak_live_bytes < (size_t)500u * 1024u * 1024u,
+                      name);
+                if (mdec != NULL) {
+                    fc_image_destroy(mdec);
+                    mdec = NULL;
+                }
+                /* #5 discriminating case: 16384x4096 is exactly the
+                   64Mpx cap, so it passes dimension validation and the
+                   768MiB ceiling (planes ~192MiB + output ~192MiB +
+                   one MCU row of coefficients ~1.5MiB). The decoder
+                   allocates the planes, then the tiny scan proves
+                   truncated/invalid during the first MCU row. The old
+                   full-frame coefficient buffer would have peaked at
+                   ~960MiB (planes 192MiB + coeffs 768MiB); asserting
+                   peak < 500MiB -- and > 100MiB, proving the planes
+                   really were allocated -- proves it is gone. */
+                buf.data[found + 5u] = 0x10;
+                buf.data[found + 6u] = 0x00;
+                buf.data[found + 7u] = 0x40;
+                buf.data[found + 8u] = 0x00;
+                fc_mem_reset_stats();
+                st = fc_jpeg_decode(buf.data, buf.len, &mdec);
+                fc_mem_get_stats(&mstats);
+                snprintf(name, sizeof(name),
+                         "16384x4096 patched header rejected, 100MiB<peak<500MiB (st=%d peak=%zu)",
+                         (int)st, mstats.peak_live_bytes);
+                check(st != FC_OK && mdec == NULL &&
+                          mstats.peak_live_bytes > (size_t)100u * 1024u * 1024u &&
+                          mstats.peak_live_bytes < (size_t)500u * 1024u * 1024u,
+                      name);
+                if (mdec != NULL) {
+                    fc_image_destroy(mdec);
+                }
+            }
+        }
+        fc_buffer_free(&buf);
+        if (img != NULL) {
+            fc_image_destroy(img);
+            img = NULL;
+        }
+    }
+
+    /* #16: encoder rejects an image whose data_size does not cover
+       every row it would read, before touching the pixels. */
+    {
+        fc_buffer_t buf;
+        static uint8_t px[16u * 16u * 3u];
+        static uint8_t gray_px[16u * 32u];
+        fc_image_t fake;
+        fc_buffer_init(&buf);
+        memset(&fake, 0, sizeof(fake));
+        memset(px, 0x7F, sizeof(px));
+        fake.width = 16u;
+        fake.height = 16u;
+        fake.format = FC_PIXFMT_RGB24;
+        fake.data = px;
+        fake.stride = 48u;
+        fake.data_size = 48u; /* first row only; needed is 48*15+48 */
+        check(fc_jpeg_encode(&fake, &buf, 90) == FC_ERR_INVALID_ARG,
+              "encoder short data_size rejected (rgb)");
+        fake.data_size = 0u;
+        check(fc_jpeg_encode(&fake, &buf, 90) == FC_ERR_INVALID_ARG,
+              "encoder zero data_size rejected (rgb)");
+        /* Grayscale reads the source directly (no convert step), so
+           this is the path the row check guards most directly. */
+        memset(gray_px, 0x40, sizeof(gray_px));
+        fake.format = FC_PIXFMT_GRAY8;
+        fake.data = gray_px;
+        fake.stride = 16u;
+        fake.data_size = 16u; /* needed is 16*15+16 */
+        check(fc_jpeg_encode(&fake, &buf, 90) == FC_ERR_INVALID_ARG,
+              "encoder short data_size rejected (gray)");
+        /* Exact minimum passes: stride 32 with packed row 16 needs
+           32*15+16 bytes; the last row's padding is never read. */
+        fake.stride = 32u;
+        fake.data_size = 32u * 15u + 16u;
+        st = fc_jpeg_encode(&fake, &buf, 90);
+        snprintf(name, sizeof(name),
+                 "encoder exact-minimum data_size accepted (st=%d len=%zu)", (int)st, buf.len);
+        check(st == FC_OK && buf.len > 0u, name);
+        fc_buffer_free(&buf);
+    }
+
+    /* Wider image: 128px wide is 16 MCUs per row, which takes the
+       parallel per-row IDCT path (all cases above are serial). */
+    dec = NULL;
+    max_err = 0;
+    mean_err = 0.0;
+    st = make_image(128u, 32u, FC_PIXFMT_RGB24, &img);
+    if (st == FC_OK) {
+        fill_gradient(img);
+        st = roundtrip(img, 90, &dec, &max_err, &mean_err);
+    }
+    snprintf(name, sizeof(name), "gradient 128x32 q90 parallel-row max<=8 (max=%d mean=%.3f st=%d)",
+             max_err, mean_err, (int)st);
+    check(st == FC_OK && max_err <= 8, name);
+    if (dec != NULL) {
+        fc_image_destroy(dec);
+        dec = NULL;
+    }
+    if (img != NULL) {
+        fc_image_destroy(img);
+        img = NULL;
+    }
+
     fc_tpool_default_shutdown();
     fc_mem_get_stats(&end_stats);
     snprintf(name, sizeof(name), "no leaked allocations (baseline live=%zu/%zu, end live=%zu/%zu)",

@@ -35,27 +35,25 @@
 
 static int image_valid(const fc_image_t *img)
 {
+    size_t packed = 0;
+    size_t tail = 0;
+    size_t needed = 0;
+
     if (img == NULL || img->data == NULL || img->width == 0u || img->height == 0u) {
         return 0;
     }
-    int channels = fc_image_num_channels(img->format);
-    if (channels <= 0) {
+    if (fc_image_stride_for_width(img->width, img->format, &packed) != FC_OK) {
         return 0;
     }
-    size_t packed = (size_t)img->width * (size_t)channels;
     if (img->stride < packed) {
         return 0;
     }
     if (img->data_size != 0u) {
-        size_t needed = packed;
-        if (img->height > 1u) {
-            if (img->stride > ((size_t)-1) / (size_t)(img->height - 1u)) {
-                return 0;
-            }
-            needed += img->stride * (size_t)(img->height - 1u);
-            if (needed < packed) {
-                return 0;
-            }
+        if (fc_checked_mul_size(img->stride, (size_t)(img->height - 1u), &tail) != FC_OK) {
+            return 0;
+        }
+        if (fc_checked_add_size(tail, packed, &needed) != FC_OK) {
+            return 0;
         }
         if (img->data_size < needed) {
             return 0;

@@ -91,29 +91,33 @@ static fc_status_t fc_br_read_aligned_byte(fc_bit_reader_t *br, uint8_t *out)
 
 /* -------------------------------------------------------- Overflow caps */
 
-static fc_status_t fc_out_check_cap(const fc_buffer_t *out, size_t amount)
+/* limit is an absolute ceiling on out->len for this decompress call:
+   FC_MAX_OUTPUT for the unbounded entry points, or
+   start_len + max_out for fc_zlib_decompress_bounded. */
+static fc_status_t fc_out_check_cap(const fc_buffer_t *out, size_t amount, size_t limit)
 {
-    if (out->len > FC_MAX_OUTPUT) {
+    if (out->len > limit) {
         return FC_ERR_OVERFLOW;
     }
-    if (amount > FC_MAX_OUTPUT - out->len) {
+    if (amount > limit - out->len) {
         return FC_ERR_OVERFLOW;
     }
     return FC_OK;
 }
 
-static fc_status_t fc_out_append_byte(fc_buffer_t *out, uint8_t v)
+static fc_status_t fc_out_append_byte(fc_buffer_t *out, uint8_t v, size_t limit)
 {
-    fc_status_t st = fc_out_check_cap(out, 1);
+    fc_status_t st = fc_out_check_cap(out, 1, limit);
     if (st != FC_OK) {
         return st;
     }
     return fc_buffer_append_u8(out, v);
 }
 
-static fc_status_t fc_out_append_bytes(fc_buffer_t *out, const uint8_t *data, size_t len)
+static fc_status_t fc_out_append_bytes(fc_buffer_t *out, const uint8_t *data, size_t len,
+                                       size_t limit)
 {
-    fc_status_t st = fc_out_check_cap(out, len);
+    fc_status_t st = fc_out_check_cap(out, len, limit);
     if (st != FC_OK) {
         return st;
     }
@@ -218,7 +222,7 @@ static const uint8_t fc_dist_extra[30] = {0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4
 
 /* ------------------------------------------------------------ Blocks */
 
-static fc_status_t fc_inflate_stored(fc_bit_reader_t *br, fc_buffer_t *out)
+static fc_status_t fc_inflate_stored(fc_bit_reader_t *br, fc_buffer_t *out, size_t limit)
 {
     uint8_t hdr[4];
     uint16_t len;
@@ -238,7 +242,7 @@ static fc_status_t fc_inflate_stored(fc_bit_reader_t *br, fc_buffer_t *out)
     if ((uint16_t)(len ^ nlen) != 0xFFFFu) {
         return FC_ERR_INVALID_FORMAT;
     }
-    st = fc_out_check_cap(out, (size_t)len);
+    st = fc_out_check_cap(out, (size_t)len, limit);
     if (st != FC_OK) {
         return st;
     }
@@ -255,7 +259,7 @@ static fc_status_t fc_inflate_stored(fc_bit_reader_t *br, fc_buffer_t *out)
                 (void)fc_br_read_aligned_byte(br, &b);
                 tmp[j] = b;
             }
-            st = fc_out_append_bytes(out, tmp, take);
+            st = fc_out_append_bytes(out, tmp, take, limit);
             if (st != FC_OK) {
                 return st;
             }
@@ -265,7 +269,7 @@ static fc_status_t fc_inflate_stored(fc_bit_reader_t *br, fc_buffer_t *out)
             if (remaining > br->len - br->pos) {
                 return FC_ERR_TRUNCATED;
             }
-            st = fc_out_append_bytes(out, br->data + br->pos, remaining);
+            st = fc_out_append_bytes(out, br->data + br->pos, remaining, limit);
             if (st != FC_OK) {
                 return st;
             }
@@ -277,7 +281,7 @@ static fc_status_t fc_inflate_stored(fc_bit_reader_t *br, fc_buffer_t *out)
 
 static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
                                          const fc_huffman_t *lit, const fc_huffman_t *dist,
-                                         size_t start_len)
+                                         size_t start_len, size_t limit)
 {
     for (;;) {
         int sym = 0;
@@ -286,7 +290,7 @@ static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
             return st;
         }
         if (sym < 256) {
-            st = fc_out_append_byte(out, (uint8_t)sym);
+            st = fc_out_append_byte(out, (uint8_t)sym, limit);
             if (st != FC_OK) {
                 return st;
             }
@@ -328,7 +332,9 @@ static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
             if ((size_t)distance > produced) {
                 return FC_ERR_INVALID_FORMAT;
             }
-            st = fc_out_check_cap(out, (size_t)length);
+            /* Whole match must fit under the limit before any of it is
+             * emitted; the per-byte appends below are then within cap. */
+            st = fc_out_check_cap(out, (size_t)length, limit);
             if (st != FC_OK) {
                 return st;
             }
@@ -344,7 +350,8 @@ static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
     }
 }
 
-static fc_status_t fc_inflate_fixed_block(fc_bit_reader_t *br, fc_buffer_t *out, size_t start_len)
+static fc_status_t fc_inflate_fixed_block(fc_bit_reader_t *br, fc_buffer_t *out, size_t start_len,
+                                          size_t limit)
 {
     uint8_t lit_lengths[FC_LITLEN_SYMBOLS];
     uint8_t dist_lengths[FC_DIST_SYMBOLS];
@@ -376,10 +383,11 @@ static fc_status_t fc_inflate_fixed_block(fc_bit_reader_t *br, fc_buffer_t *out,
     if (st != FC_OK) {
         return st;
     }
-    return fc_inflate_compressed(br, out, &lit, &dist, start_len);
+    return fc_inflate_compressed(br, out, &lit, &dist, start_len, limit);
 }
 
-static fc_status_t fc_inflate_dynamic_block(fc_bit_reader_t *br, fc_buffer_t *out, size_t start_len)
+static fc_status_t fc_inflate_dynamic_block(fc_bit_reader_t *br, fc_buffer_t *out, size_t start_len,
+                                            size_t limit)
 {
     static const uint8_t order[19] = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
                                       11, 4,  12, 3, 13, 2, 14, 1, 15};
@@ -508,10 +516,11 @@ static fc_status_t fc_inflate_dynamic_block(fc_bit_reader_t *br, fc_buffer_t *ou
     if (st != FC_OK) {
         return st;
     }
-    return fc_inflate_compressed(br, out, &lit, &dist, start_len);
+    return fc_inflate_compressed(br, out, &lit, &dist, start_len, limit);
 }
 
-fc_status_t fc_deflate_decompress(const uint8_t *in, size_t in_len, fc_buffer_t *out)
+static fc_status_t fc_deflate_decompress_capped(const uint8_t *in, size_t in_len, size_t limit,
+                                                fc_buffer_t *out)
 {
     fc_bit_reader_t br;
     size_t start_len;
@@ -539,11 +548,11 @@ fc_status_t fc_deflate_decompress(const uint8_t *in, size_t in_len, fc_buffer_t 
             return st;
         }
         if (btype == 0) {
-            st = fc_inflate_stored(&br, out);
+            st = fc_inflate_stored(&br, out, limit);
         } else if (btype == 1) {
-            st = fc_inflate_fixed_block(&br, out, start_len);
+            st = fc_inflate_fixed_block(&br, out, start_len, limit);
         } else if (btype == 2) {
-            st = fc_inflate_dynamic_block(&br, out, start_len);
+            st = fc_inflate_dynamic_block(&br, out, start_len, limit);
         } else {
             return FC_ERR_INVALID_FORMAT;
         }
@@ -554,7 +563,13 @@ fc_status_t fc_deflate_decompress(const uint8_t *in, size_t in_len, fc_buffer_t 
     return FC_OK;
 }
 
-fc_status_t fc_zlib_decompress(const uint8_t *in, size_t in_len, fc_buffer_t *out)
+fc_status_t fc_deflate_decompress(const uint8_t *in, size_t in_len, fc_buffer_t *out)
+{
+    return fc_deflate_decompress_capped(in, in_len, FC_MAX_OUTPUT, out);
+}
+
+static fc_status_t fc_zlib_decompress_capped(const uint8_t *in, size_t in_len, size_t limit,
+                                             fc_buffer_t *out)
 {
     uint32_t cmf;
     uint32_t flg;
@@ -587,7 +602,7 @@ fc_status_t fc_zlib_decompress(const uint8_t *in, size_t in_len, fc_buffer_t *ou
     }
 
     start_len = out->len;
-    st = fc_deflate_decompress(in + 2, in_len - 6, out);
+    st = fc_deflate_decompress_capped(in + 2, in_len - 6, limit, out);
     if (st != FC_OK) {
         return st;
     }
@@ -607,6 +622,29 @@ fc_status_t fc_zlib_decompress(const uint8_t *in, size_t in_len, fc_buffer_t *ou
         }
     }
     return FC_OK;
+}
+
+fc_status_t fc_zlib_decompress(const uint8_t *in, size_t in_len, fc_buffer_t *out)
+{
+    return fc_zlib_decompress_capped(in, in_len, FC_MAX_OUTPUT, out);
+}
+
+fc_status_t fc_zlib_decompress_bounded(const uint8_t *in, size_t in_len, size_t max_out,
+                                       fc_buffer_t *out)
+{
+    size_t limit = 0;
+    fc_status_t st;
+
+    if (out == NULL) {
+        return FC_ERR_INVALID_ARG;
+    }
+    /* max_out bounds bytes produced by this call on top of what is
+     * already in *out, so the absolute limit is out->len + max_out. */
+    st = fc_checked_add_size(out->len, max_out, &limit);
+    if (st != FC_OK) {
+        return FC_ERR_OVERFLOW;
+    }
+    return fc_zlib_decompress_capped(in, in_len, limit, out);
 }
 
 /* ------------------------------------------------------------ Compress */

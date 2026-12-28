@@ -309,6 +309,106 @@ static void test_avi_timestamp_saturation(void)
     fc_buffer_free(&file);
 }
 
+static void test_avi_huge_chunk_size(void)
+{
+    char name[256];
+    fc_buffer_t file;
+    fc_parsed_container_t parsed;
+    fc_status_t st = FC_OK;
+    size_t k;
+    static const size_t cuts[] = {0u, 5u, 12u, 64u};
+
+    fc_buffer_init(&file);
+    st = build_avi_timestamp_file(&file, 1u, 30u, 0u, 1u, 0u);
+    check(st == FC_OK && file.data != NULL && file.len > 100u,
+          "avi huge-size build (baseline file)");
+
+    memset(&parsed, 0, sizeof(parsed));
+    fc_parsed_container_init(&parsed);
+    st = fc_avi_parse_container(file.data, file.len, &parsed);
+    snprintf(name, sizeof(name), "avi huge-size baseline parses (st=%d)", (int)st);
+    check(st == FC_OK, name);
+    fc_parsed_container_free(&parsed);
+
+    /* RIFF size near UINT32_MAX in a small buffer: must be rejected
+     * against the real buffer length, not truncated/narrowed. */
+    put_u32le_at(file.data + 4u, 0xFFFFFFF0u);
+    memset(&parsed, 0, sizeof(parsed));
+    fc_parsed_container_init(&parsed);
+    st = fc_avi_parse_container(file.data, file.len, &parsed);
+    snprintf(name, sizeof(name),
+             "avi RIFF size 0xFFFFFFF0 in small buffer -> TRUNCATED (st=%d)", (int)st);
+    check(st == FC_ERR_TRUNCATED, name);
+    fc_parsed_container_free(&parsed);
+    put_u32le_at(file.data + 4u, (uint32_t)(file.len - 8u));
+
+    /* Sample chunk declaring 0xFFFFFFF0 bytes inside a valid movi LIST
+     * whose size covers the whole small buffer. */
+    {
+        uint8_t *sample = NULL;
+        uint8_t *movi = NULL;
+        for (k = 0; k + 4u <= file.len; k++) {
+            if (memcmp(file.data + k, "00dc", 4u) == 0 && sample == NULL) {
+                sample = file.data + k;
+            }
+            if (memcmp(file.data + k, "movi", 4u) == 0 && movi == NULL) {
+                movi = file.data + k;
+            }
+        }
+        check(sample != NULL && movi != NULL, "avi huge-size: located 00dc/movi chunks");
+        if (sample != NULL && movi != NULL) {
+            size_t chunk_off = (size_t)(sample - file.data);
+            put_u32le_at(sample + 4u, 0xFFFFFFF0u);
+            memset(&parsed, 0, sizeof(parsed));
+            fc_parsed_container_init(&parsed);
+            st = fc_avi_parse_container(file.data, file.len, &parsed);
+            snprintf(name, sizeof(name),
+                     "avi sample chunk size 0xFFFFFFF0 -> TRUNCATED (st=%d)", (int)st);
+            check(st == FC_ERR_TRUNCATED, name);
+            fc_parsed_container_free(&parsed);
+
+            /* Same huge chunk header ending exactly at the buffer end:
+             * shrink movi LIST and RIFF sizes to fit the truncated
+             * buffer so parsing reaches the sample chunk itself. */
+            put_u32le_at(movi - 4u, 12u); /* LIST size: "movi" + sample header */
+            put_u32le_at(file.data + 4u, (uint32_t)(chunk_off + 8u - 8u));
+            memset(&parsed, 0, sizeof(parsed));
+            fc_parsed_container_init(&parsed);
+            st = fc_avi_parse_container(file.data, chunk_off + 8u, &parsed);
+            snprintf(name, sizeof(name),
+                     "avi huge chunk header at buffer end -> TRUNCATED (st=%d)", (int)st);
+            check(st == FC_ERR_TRUNCATED, name);
+            fc_parsed_container_free(&parsed);
+        }
+    }
+    fc_buffer_free(&file);
+
+    /* Every truncation of a fresh valid file (RIFF size still declares
+     * the full length) must fail cleanly. */
+    fc_buffer_init(&file);
+    st = build_avi_timestamp_file(&file, 1u, 30u, 0u, 1u, 0u);
+    check(st == FC_OK && file.data != NULL, "avi huge-size build (truncation file)");
+    for (k = 0; k < sizeof(cuts) / sizeof(cuts[0]); k++) {
+        size_t cut = cuts[k] < file.len ? cuts[k] : file.len;
+        memset(&parsed, 0, sizeof(parsed));
+        fc_parsed_container_init(&parsed);
+        st = fc_avi_parse_container(file.data, cut, &parsed);
+        snprintf(name, sizeof(name), "avi truncated at %zu rejected (st=%d)", cut, (int)st);
+        check(st != FC_OK, name);
+        fc_parsed_container_free(&parsed);
+    }
+    {
+        size_t cut = file.len > 0u ? file.len - 1u : 0u;
+        memset(&parsed, 0, sizeof(parsed));
+        fc_parsed_container_init(&parsed);
+        st = fc_avi_parse_container(file.data, cut, &parsed);
+        snprintf(name, sizeof(name), "avi truncated at len-1 rejected (st=%d)", (int)st);
+        check(st != FC_OK, name);
+        fc_parsed_container_free(&parsed);
+    }
+    fc_buffer_free(&file);
+}
+
 int main(void)
 {
     fc_mem_stats_t base_stats;
@@ -543,6 +643,7 @@ int main(void)
     }
 
     test_avi_timestamp_saturation();
+    test_avi_huge_chunk_size();
 
     for (i = 0; i < 3; ++i) {
         if (frames[i] != NULL) {

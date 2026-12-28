@@ -389,3 +389,194 @@ to be converted with the wrong matrix.
   the default encodes capture unspecified, and the per-pixel helper
   reproduces the four `fc_h264.c` coefficient sets exactly on a
   checked sample.
+
+## Wave 7 additions
+
+Wave 7 audited the wave 6 Android branch against the AOSP headers and
+the Android MediaCodec reference. The audit fetched those sources
+over the network. This host still has no NDK and no device, so every
+change below is compile-checked and stub-checked only. Several wave 6
+details were wrong against the real headers. They are fixed here and
+listed plainly, because they would have mattered on a first device
+run.
+
+### Format constant and AImage typedef audit
+
+Verdict on the value. `AIMAGE_FORMAT_YUV_420_888` is 0x23 in
+`NdkImage.h`. The current `android/hardware_buffer.h` calls the same
+value `AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420`, and
+`HAL_PIXEL_FORMAT_YCBCR_420_888` is also 35. Wave 6 used the older
+name `YCBCR_420_P` for the literal 35. The number was right, the name
+was stale, so the macro is now `FC_MC_FORMAT_YUV_420_888`.
+
+Verdict on the typedef premise in the wave 7 brief. There is no
+uint64 format type here. `AImage_getFormat` takes an `int32_t *` out
+parameter in `NdkImage.h`, which is what wave 6 already had. The
+uint64 field in `AHardwareBuffer_Desc` is `usage`. Its `format`
+field is uint32_t. So the typedef stays `int32_t *` and only the
+comment changed.
+
+The acceptance logic stands, and the header text explains why it has
+to. Format 35 is the flexible YUV 420 format. It can describe planar
+or semiplanar buffers. `NdkImage.h` guarantees the Y pixel stride is
+1 and the U/V strides match each other, but U/V may sit interleaved
+in one buffer at pixel stride 2. The code accepts format 35 only
+with three planes, pixel stride 1 on every plane, row strides
+covering the picture, and plane data lengths covering every row the
+converter reads. Semiplanar images fall through to the byte buffer
+path and then to the CPU.
+
+Two invented symbols surfaced while checking this. Wave 6 resolved a
+combined `AImage_getPlane` call. No such symbol exists in
+`NdkImage.h`. The real calls are `AImage_getPlaneData`,
+`AImage_getPlaneRowStride`, and `AImage_getPlanePixelStride`. The
+code now resolves and uses those three. Wave 6 also resolved
+`AMediaCodec_getOutputImage`. The master `NdkMediaCodec.h` declares
+no such function. `getOutputImage` is a Java MediaCodec method. The
+probe stays in place and is harmless, since a missing symbol just
+disables the path, but on a stock `libmediandk.so` this path will
+never run. Real NDK image output needs an `AImageReader` surface
+configured as the decoder output. That is a bigger restructure and
+wave 7 does not do it. Until then the byte buffer path is the only
+operative one, and the remaining steps below say so.
+
+### Other ABI fixes found in the same audit
+
+`AMediaCodecBufferInfo` in `NdkMediaCodec.h` is two int32 fields, an
+int64, and a uint32. Wave 6 mirrored it as `long` plus `size_t`.
+On LP64 Android that is a different layout, and the callee would
+have written offset and size into the low half of the mirrored
+`long offset` field. The mirror now matches the header field for
+field. Only `offset` is read. The other three fields stay unread on
+purpose so the layout matches. Tidy warnings about those unread
+fields are expected.
+
+`AMediaFormat_setString`, `AMediaFormat_setInt32`, and
+`AMediaFormat_setBuffer` return void in `NdkMediaFormat.h`. Wave 6
+typed them as returning a status and tested the result, which read
+a register the callee never sets. The typedefs and call sites now
+match the void signatures. There is nothing to check per key, so a
+bad format fails at `configure` instead.
+
+### Output format keys and colour whitelist
+
+The byte buffer path reads `stride`, `slice-height`, and
+`color-format` from `AMediaCodec_getOutputFormat`. Wave 7 pre-loads
+SPS fallbacks before each `AMediaFormat_getInt32` call. Absent
+`stride` now falls back to the picture width instead of failing at
+once, and absent `slice-height` falls back to the picture height as
+before. The risk is real and worth stating. A device that pads its
+rows but omits a key will be read at the wrong pitch. The output
+will be wrong, not unsafe, since the needed-bytes check still bounds
+reads to the output buffer. An absent `color-format` gets no such
+fallback. It stays at the -1 sentinel and is rejected.
+
+Colour acceptance is now a whitelist instead of a blocklist. Wave 6
+rejected only values 21 and one vendor RGB value and treated every
+other layout as planar. The copy accepts 19, which is
+`COLOR_FormatYUV420Planar` in the Android MediaCodec constants, and
+6, the OMX planar value some stacks surface. Value 6 also means
+16-bit RGB565 in the Android namespace, so that acceptance carries
+an ambiguity only a device run can settle. Flexible
+`COLOR_FormatYUV420Flexible` (0x7F420888), semiplanar 21 and
+packed-semiplanar 39, the QCOM and TI semiplanar vendor values,
+packed-planar 20, and every 4:2:2 or 4:4:4 format are rejected on
+the byte buffer path. A flexible buffer can be accepted only on the
+AImage path, where per-plane pixel strides prove planarity. Most
+modern devices report the flexible format, so expect this path to
+return `FC_ERR_UNSUPPORTED` on many of them until the AImageReader
+work happens. That is the safe failure.
+
+### Dequeue loops
+
+Both dequeue calls took timeout 0 and busy-yielded, 100 tries for
+input and 1000 for output. They now pass a 10000 microsecond timeout
+to the codec and let it block. Input gets at most 10 attempts, the
+best-effort end-of-stream probe gets 1, and output gets at most 100
+attempts, about one second in total. Output results -1, -2, and -3
+(try again, format changed, buffers changed) retry within that
+bound. Anything else stops at once. Exhaustion returns
+`FC_ERR_UNSUPPORTED` as before, but now the bound is in wall-clock
+terms a reader can reason about. The `sched.h` include went away
+with the yields.
+
+### HEVC codec specific data
+
+The Android MediaCodec reference has a codec specific data table.
+For H.265 HEVC it lists one buffer. Buffer 0 holds VPS plus SPS plus
+PPS, each starting with a `00 00 00 01` start code. Buffers 1 and 2
+are not used. Wave 6 put VPS plus SPS in `csd-0` and the PPS alone
+in `csd-1`, copying the H.264 shape. The builder now concatenates all
+three parameter sets into `csd-0` and the format carries no `csd-1`
+for HEVC. H.264 `csd-0` and `csd-1` are unchanged.
+
+The uncertainty left is narrow. The table is the documented
+contract, and this code follows it. No device run has confirmed
+that every vendor HEVC decoder accepts exactly this shape, and some
+may tolerate the old split. If a device rejects HEVC configure
+while H.264 works, this layout is the first thing to check there.
+
+### VUI colour bounds
+
+Both SPS readers capture colour through the same bounds-checked bit
+reader used for dimensions. Every read checks the bit position
+against the stripped RBSP length before touching a byte, and the
+Exp-Golomb reader caps its leading-zero count, so the VUI walk
+cannot read past the parameter set. A failed read stops the walk
+and keeps the dimensions already read, with whatever colour fields
+completed before the failure. Two details changed in wave 7. The
+H.264 reader now resets the colour struct on entry, matching the
+HEVC reader, so a truncated SPS cannot leak a stale result to a
+direct caller. The HEVC walk still stops at an explicit scaling
+list, as wave 6 documented. That leaves colour unspecified rather
+than guessed.
+
+### Wave 7 verification on this host
+
+- Locked compiles, all through
+  `flock /tmp/framecore-wave4.lock -c '...'`: gcc and clang at the
+  project warning level with `-Werror`, as the stub, with
+  `FC_GPU_ENABLED`, with `-D__ANDROID__` forced, and with both
+  macros. All clean. The forced compiles use glibc headers, so they
+  prove syntax and warnings for the Android branch. They do not
+  prove the local declarations match a given NDK build.
+- `fc_gpu_mediacodec` from a CMake build with
+  `FC_SANITIZERS=address,undefined`: all stub checks pass.
+- A throwaway harness in `/tmp` that includes the Android branch
+  directly, run under AddressSanitizer and UBSan against the CMake
+  library: the BufferInfo mirror is 24 bytes with fields at offsets
+  0, 4, 8, and 16. The HEVC CSD builder emits VPS, SPS, and PPS start
+  codes in order in one buffer, with the expected total length. The
+  H.264 CSD builders still emit SPS in `csd-0` and PPS in `csd-1`.
+  A truncated H.264 SPS resets the colour fields. The byte copy
+  accepts colour formats 19 and 6 and rejects 21, the flexible
+  value, packed-planar 20, and the absent-key sentinel -1.
+- `clang-tidy` with bugprone, performance, and portability checks on
+  the forced-Android config reported nothing. No cppcheck binary is
+  installed on this host, so the wave 6 cppcheck pass was not rerun.
+  The two unread-member groups, BufferInfo and the captured-but-
+  unused colour primaries and transfer fields, carry comments
+  explaining why they stay.
+
+### Remaining Android verification steps
+
+1. Build with a real NDK for arm64-v8a and x86_64. Confirm the local
+   declarations in this file against that NDK's `NdkMediaCodec.h`,
+   `NdkMediaFormat.h`, and `NdkImage.h`. The BufferInfo layout and
+   the void setters are the corrections most worth re-checking,
+   along with the absence of `AMediaCodec_getOutputImage`.
+2. On one device, decode a known H.264 IDR and a known HEVC IDR.
+   Log the output format keys the device actually reports. That log
+   settles whether stride and slice-height arrive, which colour
+   format byte buffers carry, and whether value 6 ever appears.
+3. Compare decoded pixels against the software decoders on the same
+   bytes. Include a BT.709 stream and a full-range stream so the VUI
+   selection gets exercised, plus odd-sized and cropped streams.
+4. Check HEVC configure with the single-buffer CSD. If a vendor
+   decoder refuses it, record the device and the error before trying
+   the wave 6 split layout again.
+5. Decide the AImageReader surface path. It is the only route to
+   zero-copy output and to flexible-format devices, which the byte
+   path now rejects. It needs async surface handling in a session
+   shaped API, so it belongs with the streaming work already listed
+   above, not in this single-frame entry point.

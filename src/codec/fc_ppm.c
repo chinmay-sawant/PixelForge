@@ -177,6 +177,51 @@ fc_status_t fc_ppm_decode(const uint8_t *data, size_t len, fc_image_t **out)
         return st;
     }
 
+    /* Validate the raster is present before allocating the full image, so
+     * a tiny file claiming huge dimensions is rejected without a huge
+     * allocation. Binary rasters have an exact byte count; ASCII samples
+     * each need at least one digit byte, giving a necessary lower bound. */
+    size_t bytes_per_sample = (maxval > 255u) ? 2u : 1u;
+    size_t raster_pos = pos;
+    if (!is_ascii) {
+        if (pos >= len) {
+            return FC_ERR_TRUNCATED;
+        }
+        if (data[pos] == '\r' && pos + 1 < len && data[pos + 1] == '\n') {
+            raster_pos = pos + 2u;
+        } else if (ppm_is_ws(data[pos])) {
+            raster_pos = pos + 1u;
+        } else if (data[pos] == '#') {
+            size_t p = pos;
+            while (p < len && data[p] != '\n' && data[p] != '\r') {
+                p++;
+            }
+            if (p >= len) {
+                return FC_ERR_TRUNCATED;
+            }
+            if (data[p] == '\r' && p + 1 < len && data[p + 1] == '\n') {
+                raster_pos = p + 2u;
+            } else {
+                raster_pos = p + 1u;
+            }
+        } else {
+            return FC_ERR_INVALID_FORMAT;
+        }
+        if (raster_pos > len) {
+            return FC_ERR_TRUNCATED;
+        }
+        size_t raster_bytes = 0;
+        st = fc_checked_mul_size(sample_count, bytes_per_sample, &raster_bytes);
+        if (st != FC_OK) {
+            return st;
+        }
+        if (len - raster_pos < raster_bytes) {
+            return FC_ERR_TRUNCATED;
+        }
+    } else if (sample_count > len - pos) {
+        return FC_ERR_TRUNCATED;
+    }
+
     fc_pixel_format_t format = is_color ? FC_PIXFMT_RGB24 : FC_PIXFMT_GRAY8;
     fc_image_t *img = NULL;
     st = fc_image_create(width, height, format, &img);
@@ -189,46 +234,8 @@ fc_status_t fc_ppm_decode(const uint8_t *data, size_t len, fc_image_t **out)
     }
 
     if (!is_ascii) {
-        /* Binary raster follows a single whitespace delimiter (CRLF counts as one). */
-        if (pos >= len) {
-            fc_image_destroy(img);
-            return FC_ERR_TRUNCATED;
-        }
-        if (data[pos] == '\r' && pos + 1 < len && data[pos + 1] == '\n') {
-            pos += 2;
-        } else if (ppm_is_ws(data[pos])) {
-            pos++;
-        } else if (data[pos] == '#') {
-            while (pos < len && data[pos] != '\n' && data[pos] != '\r') {
-                pos++;
-            }
-            if (pos >= len) {
-                fc_image_destroy(img);
-                return FC_ERR_TRUNCATED;
-            }
-            if (data[pos] == '\r' && pos + 1 < len && data[pos + 1] == '\n') {
-                pos += 2;
-            } else {
-                pos++;
-            }
-        } else {
-            fc_image_destroy(img);
-            return FC_ERR_INVALID_FORMAT;
-        }
-
-        size_t bytes_per_sample = (maxval > 255u) ? 2u : 1u;
-        size_t raster_bytes = 0;
-        st = fc_checked_mul_size(sample_count, bytes_per_sample, &raster_bytes);
-        if (st != FC_OK) {
-            fc_image_destroy(img);
-            return st;
-        }
-        if (len - pos < raster_bytes) {
-            fc_image_destroy(img);
-            return FC_ERR_TRUNCATED;
-        }
-
-        const uint8_t *raster = data + pos;
+        /* Raster start and length were validated before allocation above. */
+        const uint8_t *raster = data + raster_pos;
         for (uint32_t y = 0; y < height; y++) {
             uint8_t *dst_row = img->data + (size_t)y * img->stride;
             for (uint32_t x = 0; x < width; x++) {
@@ -290,6 +297,32 @@ fc_status_t fc_ppm_encode(const fc_image_t *image, fc_buffer_t *out)
     }
     if (image->data == NULL || image->stride == 0) {
         return FC_ERR_INVALID_ARG;
+    }
+
+    /* The row loop below reads stride*(height-1)+row_bytes bytes; reject a
+     * hand-built image whose data_size cannot cover them before any read
+     * (including inside fc_image_convert) or partial output. */
+    {
+        size_t packed_row = 0;
+        size_t tail = 0;
+        size_t needed = 0;
+        fc_status_t vst = fc_image_stride_for_width(image->width, image->format, &packed_row);
+        if (vst != FC_OK) {
+            return vst;
+        }
+        if (image->height > 0u) {
+            vst = fc_checked_mul_size(image->stride, (size_t)(image->height - 1u), &tail);
+            if (vst != FC_OK) {
+                return vst;
+            }
+            vst = fc_checked_add_size(tail, packed_row, &needed);
+            if (vst != FC_OK) {
+                return vst;
+            }
+            if (image->data_size < needed) {
+                return FC_ERR_INVALID_ARG;
+            }
+        }
     }
 
     int is_gray = (image->format == FC_PIXFMT_GRAY8 || image->format == FC_PIXFMT_GRAY_ALPHA8);

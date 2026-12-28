@@ -331,6 +331,11 @@ static fc_status_t fc_h265_parse_sps(const uint8_t *nal, size_t len,
     if (st != FC_OK) return st;
     st = fc_br_ue(&br, &i); /* log2_max_pic_order_cnt_lsb_minus4 */
     if (st != FC_OK) return st;
+    if (i > 12u) {
+        /* i + 4 must not exceed 16; checking i first also prevents the
+         * addition wrapping past UINT32_MAX back into the valid range. */
+        return FC_ERR_INVALID_FORMAT;
+    }
     log2_max_pic_order_cnt_lsb = i + 4;
     if (log2_max_pic_order_cnt_lsb > 16) {
         return FC_ERR_INVALID_FORMAT;
@@ -661,7 +666,12 @@ static int fc_h265_find_start_code(const uint8_t *data, size_t len, size_t from,
                                    size_t *code_out, size_t *payload_out)
 {
     size_t i;
-    for (i = from; i + 2 < len; i++) {
+    if (from > len) {
+        return 0;
+    }
+    /* Subtraction form: len - i cannot wrap (i <= len invariant), unlike
+     * i + 2 / i + 3 / i + 4 near SIZE_MAX. */
+    for (i = from; len - i >= 3; i++) {
         if (data[i] != 0 || data[i + 1] != 0) {
             continue;
         }
@@ -670,7 +680,7 @@ static int fc_h265_find_start_code(const uint8_t *data, size_t len, size_t from,
             *payload_out = i + 3;
             return 1;
         }
-        if (i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1) {
+        if (len - i >= 4 && data[i + 2] == 0 && data[i + 3] == 1) {
             *code_out = i;
             *payload_out = i + 4;
             return 1;

@@ -338,3 +338,183 @@ repo `.clang-tidy` config.
 - ASan stub harness: the stub entries return
   `FC_ERR_UNSUPPORTED` (and clear `*out`) for every filter,
   bicubic included; the Apple branch was not executed.
+
+## Wave 7 (Metal deepening audit)
+
+Status is unchanged: **not compiled against an Apple SDK, not run
+on Apple hardware, not validated.** This wave re-read the Apple
+branch against Metal API semantics and fixed what was wrong. No
+benchmarks were run. `docs/SECURITY_REVIEW2.md` was checked for
+Metal findings first; it has none (its GPU coverage is the Vulkan
+compute file). The findings below are the audit results, fixed
+ones first.
+
+### Fixed
+
+1. Medium. Device lookup could never succeed in a process that had
+   not already loaded Metal. `MTLCreateSystemDefaultDevice` was
+   resolved only through `dlsym(RTLD_DEFAULT, ...)`, which finds
+   the symbol only when the host image already carries Metal (true
+   for AppKit/UIKit apps and explicit links, false for a plain C
+   tool that linked only libobjc). The miss is then cached by
+   `pthread_once`, so the backend would fall back to CPU forever
+   on such hosts despite a usable device existing. Fallback was
+   safe, so this was an availability bug, not a crash.
+   `fc_metal_create_system_device()` now falls back to `dlopen` of
+   `/System/Library/Frameworks/Metal.framework/Metal` and looks the
+   symbol up in that handle. The handle is never `dlclose`d: the
+   cached device lives in that image for the process lifetime.
+   Unexecuted on Apple hardware; the macOS CI job still needs to
+   confirm the path loads in a bare command line tool (see risks).
+2. Low. `fc_metal_last_error` had a data race. The wave 6 note
+   said writes were serialised by `pthread_once`, but resize and
+   blur have separate once objects, so two threads failing cache
+   creation at the same time could write the 256 byte buffer
+   concurrently. The buffer has no reader, so the worst case was a
+   garbled diagnostic, but a C data race is undefined behaviour
+   regardless. `fc_metal_note_error()` now composes the text in a
+   stack buffer and publishes it under a
+   `PTHREAD_MUTEX_INITIALIZER` lock, held only for the copy and
+   never across Objective-C messaging. A spinlock would also have
+   worked; the mutex was already paid for by the `pthread_once`
+   use in this branch.
+3. Low. `fc_metal_pool_begin()` leaked the `alloc` result if the
+   `init` message returned nil: the +1 pool object had no owner
+   left on that path. It now releases the allocation when init
+   fails (and when init returns something other than self, which
+   the convention says it will not).
+4. Low, latent. Buffer options were the literal `(size_t)0` with a
+   comment naming only the CPU cache mode. The value was correct,
+   but the audit brief's own guess (shared = 1) shows how easy the
+   wrong fix would be. The bare enum is `MTLStorageModeShared = 0`,
+   `Managed = 1`, `Private = 2`, `Memoryless = 3`, and resource
+   options pack the storage mode at bit 4, so
+   `MTLResourceStorageModeShared = 0 << 4 = 0`, Managed would be
+   `1 << 4 = 16`, Private `2 << 4 = 32`. Options 0 therefore means
+   shared storage plus the default CPU cache mode, which is what
+   both buffers need (CPU copy in through `newBufferWithBytes`,
+   CPU readback through `contents` after completion, no explicit
+   synchronise step; Managed has no effect on Apple Silicon). The
+   value is now the named `FC_METAL_RESOURCE_OPTIONS_SHARED` with
+   static asserts on all three packed values, and the misleading
+   comment is gone.
+5. Info. Layouts were correct and are now pinned. `MTLSize` is
+   three `NSUInteger` fields (24 bytes, offsets 0/8/16 on LP64)
+   and the local struct already used `size_t` fields in order;
+   static asserts now fix the size and each offset, plus the 8
+   byte field size under `__LP64__`. The kernel parameter structs
+   also already matched the MSL field for field (resize:
+   `src_w, src_h, dst_w, dst_h, mode`; blur: `width, height,
+   radius`, all `uint`), and asserts now pin both sizes and the
+   last-field offsets. Buffer indices were already 0 = input,
+   1 = output, 2 = params in both kernels and at the three
+   `setBuffer`/`setBytes` call sites; a comment at the encode site
+   now states that contract where a future edit would break it.
+
+### Audited, no change needed
+
+Selectors and ownership were checked one by one and all match the
+Metal API: `newLibraryWithSource:options:error:`,
+`newFunctionWithName:`, `newComputePipelineStateWithFunction:error:`
+(on the device, not a pipeline-state factory on the library),
+`setComputePipelineState:`, `setBuffer:offset:atIndex:`,
+`setBytes:length:atIndex:`, `dispatchThreadgroups:threadsPerThreadgroup:`
+(the argument is `threadsPerThreadgroup`, not `threadsPerGroup`),
+`endEncoding`, `commit`, `waitUntilCompleted`, `error`,
+`newCommandQueue`, `commandBuffer`, `computeCommandEncoder`,
+`contents`, both `newBufferWith...:options:` forms,
+`stringWithUTF8String:`, `localizedDescription`, `UTF8String`, and
+`alloc`/`init`/`drain`/`release`. Return ownership also matches
+the existing discipline: `MTLCreateSystemDefaultDevice` is
+`NS_RETURNS_RETAINED` (+1, so the cache keeping it without a
+second retain is right), every `new*` result is +1 and released or
+cache-retained, and the +0 temporaries (strings, command buffer,
+encoder, `NSError` out-params) are left for the pool drain. The
+`pthread_once` failure caching is as intended: a failed device or
+per-kernel creation is consumed once and the NULL slot then falls
+back forever, with no retry storm. Cache creation pools are
+correctly nested (device pool inside before the per-kernel pool,
+error text copied out before either drains), and reads of the
+cached slots after `pthread_once` returns are synchronised by the
+once call itself.
+
+Guard consistency against `fc_accel.c` was checked against the
+CPU contract. Nothing the entries return contradicts it: NULL,
+zero-dimension, or bad-stride sources and unknown filter enums
+return `FC_ERR_INVALID_ARG` (hard error, same as the CPU APIs),
+while non-RGBA32 input, lanczos, bilinear tap products over 4096,
+bicubic tap products over 16384, blur radius over 128, and every
+device/library/pipeline/buffer/command failure return
+`FC_ERR_UNSUPPORTED` so the dispatcher runs the CPU path. Radius
+over 1024 returns `FC_ERR_INVALID_ARG`, matching
+`fc_image_box_blur`. Radius 0 still clones and returns `FC_OK`,
+which mirrors the D3D12 entry and the CPU API; the only cost is
+that `fc_accel` credits the Metal backend in `backend_used` for
+that CPU-side clone (Vulkan returns `UNSUPPORTED` there instead).
+The image is identical either way, so this stays as is. The one
+hard error inside a run, staging allocation failure returning
+`FC_ERR_OOM`, propagates through `fc_accel` rather than falling
+back; the CPU path would be out of memory on the same input, so
+that is consistent too.
+
+### clang-tidy (this file only)
+
+Baseline before this wave, run locked: Linux stub reported 0
+warnings. Forced Apple reported 17
+`clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+notices (the bounded `memcpy`/`memset` class documented in wave 6)
+and 1 `misc-include-cleaner` false positive (`pthread_once_t`).
+After this wave the stub is still 0, forced Apple still reports
+17 analyzer notices (the new error-publish copy is a plain byte
+loop, so it added none), and include-cleaner reports 2: the same
+`pthread_once_t` false positive plus `pthread_mutex_t` for the
+new lock, from the same cause. `<pthread.h>` is included directly
+at `src/gpu/fc_metal.c:71`, at the top of the same branch; the
+checker does not credit it under the forced define on a Linux
+header set. No other check fired in either configuration, and no
+real tidy warning was suppressed.
+
+### Verification on this host (locked, no benchmarks)
+
+- Linux `gcc`/`clang`, with and without `FC_GPU_ENABLED`, project
+  warning set plus `-Werror`: clean.
+- Forced `__APPLE__` branch compile (`-D__APPLE__` with
+  `FC_GPU_ENABLED`, both compilers, `-Werror`, `-fsyntax-only`):
+  clean, including the new static asserts. This type-checks the
+  Apple branch against Linux headers only. It proves nothing
+  about Apple SDK headers, the arm64 `MTLSize`-by-value dispatch
+  through `objc_msgSend`, the `dlopen` fallback, or any runtime
+  behaviour.
+- ASan+UBSan stub harness (own file outside the repo tree): both
+  stub entries return `FC_ERR_UNSUPPORTED` and clear `*out` for
+  nearest, bilinear, bicubic, lanczos, an invalid filter value,
+  and blur radii 0/1/128/1024/1025, including NULL `out` and NULL
+  source calls. The Apple branch was not executed.
+
+### Remaining unverified risks
+
+- Everything in the wave 6 validation plan still stands: compile
+  on a macOS CI runner with the SDK (confirming the forced branch
+  is the one built), run the size/filter/radius tolerance matrix
+  against CPU, and run the leak loop. The wave 7 additions to
+  confirm there are the `dlopen` of Metal.framework in a bare
+  tool, the `NSAutoreleasePool` alloc/init/drain dance on current
+  OS versions, and the last-error mutex under concurrent first
+  failures.
+- Apple docs note the system default device on macOS may need
+  Core Graphics linked in the app for automatic graphics
+  switching. Whether `dlopen` of Metal alone is enough in a bare
+  command line tool was not testable here; if the macOS job shows
+  a nil device there, the fix belongs in the probe step
+  (link or load Core Graphics), not in fallback handling, which
+  already degrades safely.
+- The consuming Apple link still needs libobjc (`-lobjc`) for
+  `objc_msgSend`/`sel_registerName`/`objc_getClass`; no CMake
+  target wires that yet (pre-existing follow-up, unchanged).
+- The fixed 8x8 threadgroup assumes `maxTotalThreadsPerThreadgroup`
+  of at least 64, which holds on all shipping Apple GPUs but is
+  never queried from the pipeline state. Low risk, noted for the
+  hardware pass.
+- `fc_device_enumerate()` still reports Metal absent, so
+  `fc_accel` will not dispatch here until the hardware validation
+  above passes and the probe in `fc_platform_backends.c` changes.

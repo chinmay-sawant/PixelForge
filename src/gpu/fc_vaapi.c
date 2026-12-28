@@ -7,7 +7,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "framecore/fc_alloc.h"
 #include "framecore/fc_error.h"
 #include "framecore/fc_image.h"
 
@@ -81,6 +80,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+
+#include "framecore/fc_alloc.h"
 
 /* ------------------------------------------------------------------ */
 /* Minimal VA-API typedefs (no va.h available).                       */
@@ -196,19 +197,24 @@ typedef struct {
     uint8_t bit_depth_luma_minus8;
     uint8_t bit_depth_chroma_minus8;
     uint8_t num_ref_frames;
+    /* va.h bit names in trailing comments; most fields are unnamed
+       padding because values are written via .value shifts (see
+       fc_vaapi_build_picture_param), never through .bits. One member
+       per union keeps a name (assigned in the builder) so the struct
+       has named members under -Wpedantic. */
     union {
         struct {
-            uint32_t chroma_format_idc : 2;
-            uint32_t residual_colour_transform_flag : 1;
-            uint32_t gaps_in_frame_num_value_allowed_flag : 1;
-            uint32_t frame_mbs_only_flag : 1;
-            uint32_t mb_adaptive_frame_field_flag : 1;
-            uint32_t direct_8x8_inference_flag : 1;
+            uint32_t : 2; /* chroma_format_idc */
+            uint32_t : 1; /* residual_colour_transform_flag */
+            uint32_t : 1; /* gaps_in_frame_num_value_allowed_flag */
+            uint32_t : 1; /* frame_mbs_only_flag */
+            uint32_t : 1; /* mb_adaptive_frame_field_flag */
+            uint32_t : 1; /* direct_8x8_inference_flag */
             uint32_t min_luma_bi_pred_size8x8 : 1;
-            uint32_t log2_max_frame_num_minus4 : 4;
-            uint32_t pic_order_cnt_type : 2;
-            uint32_t log2_max_pic_order_cnt_lsb_minus4 : 4;
-            uint32_t delta_pic_order_always_zero_flag : 1;
+            uint32_t : 4; /* log2_max_frame_num_minus4 */
+            uint32_t : 2; /* pic_order_cnt_type */
+            uint32_t : 4; /* log2_max_pic_order_cnt_lsb_minus4 */
+            uint32_t : 1; /* delta_pic_order_always_zero_flag */
         } bits;
         uint32_t value;
     } seq_fields;
@@ -219,18 +225,19 @@ typedef struct {
     int8_t pic_init_qs_minus26;
     int8_t chroma_qp_index_offset;
     int8_t second_chroma_qp_index_offset;
+    /* Same unnamed-padding rationale as seq_fields above. */
     union {
         struct {
-            uint32_t entropy_coding_mode_flag : 1;
-            uint32_t weighted_pred_flag : 1;
-            uint32_t weighted_bipred_idc : 2;
-            uint32_t transform_8x8_mode_flag : 1;
+            uint32_t : 1; /* entropy_coding_mode_flag */
+            uint32_t : 1; /* weighted_pred_flag */
+            uint32_t : 2; /* weighted_bipred_idc */
+            uint32_t : 1; /* transform_8x8_mode_flag */
             uint32_t field_pic_flag : 1;
-            uint32_t constrained_intra_pred_flag : 1;
-            uint32_t pic_order_present_flag : 1;
-            uint32_t deblocking_filter_control_present_flag : 1;
-            uint32_t redundant_pic_cnt_present_flag : 1;
-            uint32_t reference_pic_flag : 1;
+            uint32_t : 1; /* constrained_intra_pred_flag */
+            uint32_t : 1; /* pic_order_present_flag */
+            uint32_t : 1; /* deblocking_filter_control_present_flag */
+            uint32_t : 1; /* redundant_pic_cnt_present_flag */
+            uint32_t : 1; /* reference_pic_flag */
         } bits;
         uint32_t value;
     } pic_fields;
@@ -483,12 +490,16 @@ typedef struct {
 
 static void fc_vaapi_session_init(fc_vaapi_session_t *session)
 {
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(session, 0, sizeof(*session));
     session->fd = -1;
 }
 
 /* Resolve one symbol; memcpy avoids the pedantic object-to-function
-   pointer conversion (same idiom as fc_platform_backends.c). */
+   pointer conversion (same idiom as fc_platform_backends.c). Every
+   memcpy in this group copies sizeof(void *) bytes from a void *
+   into a function pointer member or a void **, so the length is one
+   pointer and cannot overrun either side. */
 static int fc_vaapi_resolve(void *handle, const char *name, void **out)
 {
     void *symbol;
@@ -501,6 +512,7 @@ static int fc_vaapi_resolve(void *handle, const char *name, void **out)
     if (symbol == NULL) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)out, (const void *)&symbol, sizeof(symbol));
     return 1;
 }
@@ -512,102 +524,127 @@ static int fc_vaapi_resolve_all(fc_vaapi_session_t *session)
     if (!fc_vaapi_resolve(session->va_handle, "vaInitialize", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->initialize, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaTerminate", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->terminate, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaQueryConfigProfiles", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->query_config_profiles, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaGetConfigAttributes", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->get_config_attributes, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaCreateConfig", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->create_config, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaCreateContext", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->create_context, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaCreateSurfaces", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->create_surfaces, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaDestroySurfaces", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->destroy_surfaces, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaDestroyContext", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->destroy_context, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaDestroyConfig", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->destroy_config, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaBeginPicture", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->begin_picture, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaRenderPicture", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->render_picture, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaEndPicture", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->end_picture, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaSyncSurface", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->sync_surface, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaCreateImage", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->create_image, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaMapBuffer", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->map_buffer, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaUnmapBuffer", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->unmap_buffer, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaDestroyImage", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->destroy_image, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaCreateBuffer", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->create_buffer, (const void *)&raw, sizeof(raw));
     if (!fc_vaapi_resolve(session->va_handle, "vaDestroyBuffer", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->destroy_buffer, (const void *)&raw, sizeof(raw));
     /* Surface-export symbols are optional individually: deriving an
        image needs vaDeriveImage, the fallback needs the other three;
        export fails cleanly later if neither path is usable. */
     if (fc_vaapi_resolve(session->va_handle, "vaDeriveImage", &raw)) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         (void)memcpy((void *)&session->derive_image, (const void *)&raw, sizeof(raw));
     }
     if (fc_vaapi_resolve(session->va_handle, "vaQueryImageFormats", &raw)) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         (void)memcpy((void *)&session->query_image_formats, (const void *)&raw, sizeof(raw));
     }
     if (fc_vaapi_resolve(session->va_handle, "vaGetImage", &raw)) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         (void)memcpy((void *)&session->get_image, (const void *)&raw, sizeof(raw));
     }
     if (fc_vaapi_resolve(session->va_handle, "vaMaxNumImageFormats", &raw)) {
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         (void)memcpy((void *)&session->max_num_image_formats, (const void *)&raw, sizeof(raw));
     }
     /* vaGetDisplayDRM lives in libva-drm.so.2, not libva.so.2. */
     if (!fc_vaapi_resolve(session->drm_handle, "vaGetDisplayDRM", &raw)) {
         return 0;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     (void)memcpy((void *)&session->get_display_drm, (const void *)&raw, sizeof(raw));
     return 1;
 }
@@ -884,6 +921,7 @@ static fc_status_t fc_vaapi_parse_sps(const uint8_t *rbsp, size_t len, fc_vaapi_
     if (rbsp == NULL || sps == NULL || len < 4u) {
         return FC_ERR_UNSUPPORTED;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(sps, 0, sizeof(*sps));
     sps->full_range = -1;
     sps->matrix_coeffs = -1;
@@ -1087,6 +1125,7 @@ static fc_status_t fc_vaapi_parse_pps(const uint8_t *rbsp, size_t len, const fc_
     if (rbsp == NULL || sps == NULL || pps == NULL || len == 0u) {
         return FC_ERR_UNSUPPORTED;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(pps, 0, sizeof(*pps));
     br.data = rbsp;
     br.len = len;
@@ -1164,8 +1203,8 @@ typedef struct {
     uint32_t cabac_init_idc;
     int64_t slice_qp_delta;
     uint32_t disable_deblocking_filter_idc;
-    int32_t slice_alpha_c0_offset;
-    int32_t slice_beta_offset;
+    int32_t slice_alpha_c0_offset_div2; /* se(v) value as signalled */
+    int32_t slice_beta_offset_div2;
     uint32_t slice_data_bit_offset; /* incl. NAL header byte, CABAC-aligned */
     uint32_t dec_ref_no_output;
     uint32_t dec_ref_long_term;
@@ -1190,6 +1229,7 @@ static fc_status_t fc_vaapi_parse_slice_header(const uint8_t *rbsp, size_t len, 
     if (rbsp == NULL || sps == NULL || pps == NULL || slice == NULL || len == 0u) {
         return FC_ERR_UNSUPPORTED;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(slice, 0, sizeof(*slice));
     slice->nal_type = nal_type;
     slice->ref_idc = ref_idc;
@@ -1237,7 +1277,9 @@ static fc_status_t fc_vaapi_parse_slice_header(const uint8_t *rbsp, size_t len, 
             return FC_ERR_UNSUPPORTED;
         }
     }
-    if (nos == 0u || nos == 1u || nos == 3u) { /* P, B, SP */
+    /* P, B, SP. The spec repeats this guard for ref_pic_list_modification
+       below; merged into one block (cppcheck duplicateCondition). */
+    if (nos == 0u || nos == 1u || nos == 3u) {
         uint32_t override_flag = 0u;
         if (!fc_vaapi_br_bits(&br, 1, &override_flag)) {
             return FC_ERR_UNSUPPORTED;
@@ -1252,8 +1294,6 @@ static fc_status_t fc_vaapi_parse_slice_header(const uint8_t *rbsp, size_t len, 
                 return FC_ERR_UNSUPPORTED;
             }
         }
-    }
-    if (nos == 0u || nos == 1u || nos == 3u) {
         /* ref_pic_list_modification(): any modification is out of
            scope for an IDR-only, reference-free decode. */
         if (!fc_vaapi_br_bits(&br, 1, &v)) {
@@ -1338,8 +1378,8 @@ static fc_status_t fc_vaapi_parse_slice_header(const uint8_t *rbsp, size_t len, 
                 alpha > 6 || beta < -6 || beta > 6) {
                 return FC_ERR_UNSUPPORTED;
             }
-            slice->slice_alpha_c0_offset = (int32_t)alpha;
-            slice->slice_beta_offset = (int32_t)beta;
+            slice->slice_alpha_c0_offset_div2 = (int32_t)alpha;
+            slice->slice_beta_offset_div2 = (int32_t)beta;
         }
     }
 
@@ -1702,6 +1742,7 @@ static void fc_vaapi_yuv_to_rgb(uint8_t yv, uint8_t cb, uint8_t cr, int full_ran
 
 static void fc_vaapi_mark_picture_invalid(fc_vaapi_picture_h264_t *pic, uint32_t frame_idx)
 {
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(pic, 0, sizeof(*pic));
     pic->picture_id = FC_VAAPI_INVALID_SURFACE;
     pic->frame_idx = frame_idx;
@@ -1736,6 +1777,7 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
         return FC_ERR_UNSUPPORTED;
     }
     *out = NULL;
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&va_image, 0, sizeof(va_image));
     width = sps->width;
     height = sps->height;
@@ -1749,6 +1791,7 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
     } else if (session->create_image != NULL && session->get_image != NULL) {
         fc_vaapi_image_format_t chosen;
         int have_chosen = 0;
+        // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
         memset(&chosen, 0, sizeof(chosen));
         if (session->query_image_formats != NULL) {
             int capacity = 64;
@@ -1765,7 +1808,6 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
                     NULL, (size_t)capacity, sizeof(*formats));
                 static const uint32_t preference[3] = {FC_VAAPI_FOURCC_NV12, FC_VAAPI_FOURCC_I420,
                                                        FC_VAAPI_FOURCC_YV12};
-                size_t p;
                 if (formats == NULL) {
                     return FC_ERR_OOM;
                 }
@@ -1776,7 +1818,7 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
                     if (num_formats > capacity) {
                         num_formats = capacity;
                     }
-                    for (p = 0u; p < 3u && !have_chosen; p++) {
+                    for (size_t p = 0u; p < 3u && !have_chosen; p++) {
                         for (i = 0; i < num_formats; i++) {
                             if (formats[i].fourcc == preference[p]) {
                                 chosen = formats[i];
@@ -1825,6 +1867,7 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
         uint64_t need_y = (uint64_t)va_image.offsets[0] +
                           (uint64_t)va_image.pitches[0] * (uint64_t)(height - 1u) + width;
         uint32_t chroma_h = (height + 1u) / 2u;
+        /* Plane-1 pitch either way; dup-arm ternary removed (cppcheck). */
         uint32_t chroma_pitch = va_image.pitches[1];
         uint64_t need_c = (uint64_t)va_image.offsets[1] +
                           (uint64_t)chroma_pitch * (uint64_t)(chroma_h - 1u) +
@@ -1913,6 +1956,7 @@ static fc_status_t fc_vaapi_build_picture_param(const fc_vaapi_sps_t *sps,
         pps->pic_init_qs_minus26 < -26 || pps->pic_init_qs_minus26 > 25) {
         return FC_ERR_UNSUPPORTED;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(pic, 0, sizeof(*pic));
 
     pic->curr_pic.picture_id = surface_id;
@@ -1946,9 +1990,9 @@ static fc_status_t fc_vaapi_build_picture_param(const fc_vaapi_sps_t *sps,
 
     /* seq_fields built through the union value: shifts follow the
        declared bitfield order above (LSB first, as GCC/Clang lay out
-       the real va.h struct on the supported targets). Assigning the
-       named bitfields directly trips -Wconversion on the narrowing
-       uint32_t -> bitfield conversions; the masked value form does
+       the real va.h struct on the supported targets). Assigning
+       through .bits trips -Wconversion on the narrowing uint32_t ->
+       bitfield conversions; the masked value form does
        not, and pic was memset to zero so unset bits stay zero
        (min_luma_bi_pred_size8x8 = 0 included). */
     pic->seq_fields.value =
@@ -1958,6 +2002,7 @@ static fc_status_t fc_vaapi_build_picture_param(const fc_vaapi_sps_t *sps,
         ((sps->log2_max_frame_num_minus4 & 0xfu) << 8) | ((sps->poc_type & 0x3u) << 12) |
         (((sps->poc_type == 0u ? sps->log2_max_poc_lsb_minus4 : 0u) & 0xfu) << 14) |
         ((sps->delta_pic_order_always_zero & 0x1u) << 18);
+    pic->seq_fields.bits.min_luma_bi_pred_size8x8 = 0u;
 
     pic->num_slice_groups_minus1 = 0u;
     pic->slice_group_map_type = 0u;
@@ -1976,6 +2021,7 @@ static fc_status_t fc_vaapi_build_picture_param(const fc_vaapi_sps_t *sps,
         ((pps->deblocking_filter_control_present & 0x1u) << 8) |
         ((pps->redundant_pic_cnt_present & 0x1u) << 9) |
         ((first_slice->ref_idc != 0u ? 1u : 0u) << 10);
+    pic->pic_fields.bits.field_pic_flag = 0u;
     pic->frame_num = (uint16_t)first_slice->frame_num;
     return FC_OK;
 }
@@ -2016,8 +2062,9 @@ static fc_status_t fc_vaapi_build_slice_params(const fc_vaapi_slice_t *slices, s
         sp->cabac_init_idc = (uint8_t)slices[i].cabac_init_idc;
         sp->slice_qp_delta = (int8_t)slices[i].slice_qp_delta;
         sp->disable_deblocking_filter_idc = (uint8_t)slices[i].disable_deblocking_filter_idc;
-        sp->slice_alpha_c0_offset_div2 = (int8_t)(slices[i].slice_alpha_c0_offset / 2);
-        sp->slice_beta_offset_div2 = (int8_t)(slices[i].slice_beta_offset / 2);
+        /* Parser already holds the div2 syntax values; copy verbatim. */
+        sp->slice_alpha_c0_offset_div2 = (int8_t)slices[i].slice_alpha_c0_offset_div2;
+        sp->slice_beta_offset_div2 = (int8_t)slices[i].slice_beta_offset_div2;
         for (j = 0u; j < 32u; j++) {
             fc_vaapi_mark_picture_invalid(&sp->ref_pic_list0[j], j);
             fc_vaapi_mark_picture_invalid(&sp->ref_pic_list1[j], j);
@@ -2079,7 +2126,9 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     if (cp_len > 0u && codec_private == NULL) {
         return FC_ERR_INVALID_ARG;
     }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&sps, 0, sizeof(sps));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&pps, 0, sizeof(pps));
     fc_vaapi_session_init(&session);
 
@@ -2198,7 +2247,9 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     }
 
     /* Packed slice data: NAL payloads concatenated, start codes /
-       length prefixes stripped, emulation bytes retained verbatim. */
+       length prefixes stripped, emulation bytes retained verbatim.
+       packed_len is the sum of the same raw_len values copied here,
+       and packed holds packed_len bytes, so each copy fits. */
     packed = (uint8_t *)fc_mem_alloc(NULL, packed_len);
     if (packed == NULL) {
         result = FC_ERR_OOM;
@@ -2207,6 +2258,7 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     {
         size_t off = 0u;
         for (i = 0u; i < slice_count; i++) {
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
             (void)memcpy(packed + off, slices[i].raw, slices[i].raw_len);
             off += slices[i].raw_len;
         }
@@ -2278,8 +2330,11 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     pic_param.curr_pic.picture_id = session.surface_id;
 
     /* ---- VA buffers ------------------------------------------------------ */
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(&iq_matrix, 0, sizeof(iq_matrix));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(iq_matrix.scaling_list4x4, 16, sizeof(iq_matrix.scaling_list4x4));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(iq_matrix.scaling_list8x8, 16, sizeof(iq_matrix.scaling_list8x8));
 
     if (session.create_buffer(session.display, session.context_id, FC_VAAPI_BUF_PICTURE_PARAM,
@@ -2308,6 +2363,7 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     have_slice_data_buf = 1;
 
     /* ---- Submit the picture ---------------------------------------------- */
+    /* No picture_begun flag: render failure ends the picture inline. */
     if (session.begin_picture(session.display, session.context_id, session.surface_id) !=
         FC_VAAPI_STATUS_OK) {
         goto cleanup_buffers;

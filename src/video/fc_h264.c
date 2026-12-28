@@ -73,6 +73,9 @@ static fc_status_t fc_br_read(fc_br_t *br, int n, uint32_t *out)
     if (n == 0) {
         return FC_OK;
     }
+    if (br->len > SIZE_MAX / 8u) {
+        return FC_ERR_TRUNCATED; /* len * 8 would wrap on 32-bit size_t */
+    }
     if (br->bitpos > br->len * 8u || (size_t)n > br->len * 8u - br->bitpos) {
         return FC_ERR_TRUNCATED;
     }
@@ -168,6 +171,9 @@ static size_t fc_rbsp_content_bits(const uint8_t *data, size_t len)
         }
         trailing_zeros += 8u;
         i--;
+    }
+    if (len > SIZE_MAX / 8u) {
+        return SIZE_MAX; /* 32-bit guard: total bits not representable */
     }
     if (trailing_zeros >= len * 8u) {
         return 0u;
@@ -725,9 +731,17 @@ static fc_status_t fc_h264_parse_sps(const uint8_t *rbsp, size_t len,
         if (st != FC_OK) {
             goto fail;
         }
+        if (depth > 56u) {
+            st = FC_ERR_INVALID_FORMAT;
+            goto fail;
+        }
         sps->bit_depth_luma = (int)depth + 8;
         st = fc_br_ue(&br, &depth);
         if (st != FC_OK) {
+            goto fail;
+        }
+        if (depth > 56u) {
+            st = FC_ERR_INVALID_FORMAT;
             goto fail;
         }
         sps->bit_depth_chroma = (int)depth + 8;
@@ -1037,11 +1051,17 @@ static fc_status_t fc_h264_parse_sps(const uint8_t *rbsp, size_t len,
                 goto fail;
             }
             if (num_units != 0u && time_scale != 0u) {
-                uint32_t den = 2u * num_units;
-                uint32_t g = fc_h264_gcd32(time_scale, den);
-                sps->timing_present = 1;
-                sps->fps_num = time_scale / g;
-                sps->fps_den = den / g;
+                uint64_t den64 = (uint64_t)2u * (uint64_t)num_units;
+
+                if (den64 <= 0xffffffffull) {
+                    uint32_t den = (uint32_t)den64;
+                    uint32_t g = fc_h264_gcd32(time_scale, den);
+                    sps->timing_present = 1;
+                    sps->fps_num = time_scale / g;
+                    sps->fps_den = den / g;
+                }
+                /* Else 2*num_units would wrap uint32: leave fps at
+                 * 0/0 (unknown) instead of reporting a wrapped rate. */
             }
         }
         /* Remaining VUI (HRD, bitstream restriction) is not needed. */

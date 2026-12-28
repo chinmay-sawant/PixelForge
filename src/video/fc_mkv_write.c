@@ -431,8 +431,10 @@ fc_status_t fc_video_remux_mkv(const char *input_path, const char *output_path)
         included++;
     }
     if (included == 0u) {
+        /* No output has been opened yet (output_opened is still 0 and the
+           cleanup path below only unlinks when it is set), so a pre-existing
+           file at output_path must be left untouched here. */
         st = FC_ERR_UNSUPPORTED;
-        fc_mkw_remove_output(input_path, output_path);
         goto cleanup;
     }
 
@@ -664,6 +666,10 @@ fc_status_t fc_video_remux_mkv(const char *input_path, const char *output_path)
     }
 
 cleanup:
+    /* Only unlink when we created/truncated the output ourselves
+       (output_opened, set after a successful fopen "wb"). If that fopen
+       truncated a pre-existing file and the write then failed, removing the
+       partial output is intended. Failures before creation never unlink. */
     if (st != FC_OK && output_opened) {
         fc_mkw_remove_output(input_path, output_path);
     }

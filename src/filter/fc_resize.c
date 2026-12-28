@@ -429,36 +429,42 @@ fc_status_t fc_image_resize(const fc_image_t *src, uint32_t width, uint32_t heig
             fc_mem_free(NULL, hb_pool.block);
         }
 
-        /* One dst plane (one channel at a time), reused per channel. */
-        size_t plane_bytes = 0u;
-        status = fc_resize_mul_size((size_t)width, (size_t)height, &count);
+        /* Guard the vertical pass on the horizontal pass having run: if
+           the scratch-pool init above failed, tmp is still uninitialized
+           and must never reach fc_resize_v_range. The status assignments
+           inside this block overwrite only FC_OK (wave8 #3). */
         if (status == FC_OK) {
-            status = fc_resize_mul_size(count, sizeof(float), &plane_bytes);
-        }
-        if (status == FC_OK) {
-            plane = (float *)fc_mem_alloc(NULL, plane_bytes);
-            if (plane == NULL) {
-                status = FC_ERR_OOM;
+            /* One dst plane (one channel at a time), reused per channel. */
+            size_t plane_bytes = 0u;
+            status = fc_resize_mul_size((size_t)width, (size_t)height, &count);
+            if (status == FC_OK) {
+                status = fc_resize_mul_size(count, sizeof(float), &plane_bytes);
             }
-        }
-        int c = 0;
-        for (c = 0; status == FC_OK && c < channels; c++) {
-            fc_resize_v_ctx_t vctx;
-            vctx.src_plane = tmp + (size_t)c * plane_elems;
-            vctx.dst_plane = plane;
-            vctx.width = (size_t)width;
-            vctx.src_len = (size_t)src->height;
-            vctx.dst_len = (size_t)height;
-            vctx.kind = kind;
-            fc_resize_run_rows((size_t)height, fc_resize_v_range, &vctx);
-            uint32_t y = 0;
-            for (y = 0u; y < height; y++) {
-                uint8_t *dst_row = dst->data + (size_t)y * dst->stride;
-                const float *plane_row = plane + (size_t)y * (size_t)width;
-                uint32_t x = 0;
-                for (x = 0u; x < width; x++) {
-                    dst_row[(size_t)x * (size_t)channels + (size_t)c] =
-                        fc_resize_round_to_byte(plane_row[x]);
+            if (status == FC_OK) {
+                plane = (float *)fc_mem_alloc(NULL, plane_bytes);
+                if (plane == NULL) {
+                    status = FC_ERR_OOM;
+                }
+            }
+            int c = 0;
+            for (c = 0; status == FC_OK && c < channels; c++) {
+                fc_resize_v_ctx_t vctx;
+                vctx.src_plane = tmp + (size_t)c * plane_elems;
+                vctx.dst_plane = plane;
+                vctx.width = (size_t)width;
+                vctx.src_len = (size_t)src->height;
+                vctx.dst_len = (size_t)height;
+                vctx.kind = kind;
+                fc_resize_run_rows((size_t)height, fc_resize_v_range, &vctx);
+                uint32_t y = 0;
+                for (y = 0u; y < height; y++) {
+                    uint8_t *dst_row = dst->data + (size_t)y * dst->stride;
+                    const float *plane_row = plane + (size_t)y * (size_t)width;
+                    uint32_t x = 0;
+                    for (x = 0u; x < width; x++) {
+                        dst_row[(size_t)x * (size_t)channels + (size_t)c] =
+                            fc_resize_round_to_byte(plane_row[x]);
+                    }
                 }
             }
         }

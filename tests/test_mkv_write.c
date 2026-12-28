@@ -1884,6 +1884,72 @@ static void test_avi_pcm_audio_skipped(void)
     free(out_data);
 }
 
+/* Regression (#20): a remux that fails before the output is opened must not
+   unlink a pre-existing file at output_path. The unsupported input is the AVI
+   PCM fixture with every "MJPG" FourCC patched to "XXXX": it still parses,
+   but the video codec becomes OTHER (no Matroska CodecID) and the PCM audio
+   is WAVEFORMATEX-skipped, so included==0 -> FC_ERR_UNSUPPORTED before any
+   fopen. A successful remux must still overwrite the sentinel. */
+static void test_unsupported_preserves_preexisting_output(void)
+{
+    const char *unsupported_path = "/tmp/fc_mkv_w8_unsupported.avi";
+    const char *valid_path = "/tmp/fc_mkv_w8_valid.mp4";
+    const char *out_path = "/tmp/fc_mkv_w8_out.mkv";
+    static const char sentinel[] = "SENTINEL-PREEXISTING-OUTPUT-DO-NOT-DELETE";
+    uint8_t *patched = NULL;
+    uint8_t *back = NULL;
+    size_t back_len = 0u;
+    size_t i = 0u;
+    fc_status_t st = FC_OK;
+
+    patched = (uint8_t *)malloc(sizeof(kAviPcmFixture));
+    CHECK(patched != NULL, "w8 patched AVI copy allocated");
+    if (patched == NULL) {
+        return;
+    }
+    memcpy(patched, kAviPcmFixture, sizeof(kAviPcmFixture));
+    for (i = 0u; i + 4u <= sizeof(kAviPcmFixture); i++) {
+        if (memcmp(patched + i, "MJPG", 4u) == 0) {
+            memcpy(patched + i, "XXXX", 4u);
+        }
+    }
+    CHECK(write_file(unsupported_path, patched, sizeof(kAviPcmFixture)),
+          "w8 unsupported AVI written");
+    free(patched);
+
+    CHECK(write_file(out_path, (const uint8_t *)sentinel, sizeof(sentinel) - 1u),
+          "w8 sentinel output written");
+    st = fc_video_remux_mkv(unsupported_path, out_path);
+    CHECK(st == FC_ERR_UNSUPPORTED, "w8 unsupported input returns FC_ERR_UNSUPPORTED");
+
+    back = read_file(out_path, &back_len);
+    CHECK(back != NULL && back_len == sizeof(sentinel) - 1u &&
+              memcmp(back, sentinel, sizeof(sentinel) - 1u) == 0,
+          "w8 pre-existing output intact after unsupported remux");
+    free(back);
+    back = NULL;
+
+    /* Sanity: a successful remux still overwrites the sentinel. */
+    CHECK(write_file(out_path, (const uint8_t *)sentinel, sizeof(sentinel) - 1u),
+          "w8 sentinel rewritten");
+    CHECK(write_file(valid_path, kMp4Fixture, sizeof(kMp4Fixture)), "w8 valid MP4 written");
+    st = fc_video_remux_mkv(valid_path, out_path);
+    CHECK(st == FC_OK, "w8 valid remux ok");
+    back = read_file(out_path, &back_len);
+    CHECK(back != NULL && back_len > 100u && back_len != sizeof(sentinel) - 1u &&
+              !(back_len >= sizeof(sentinel) - 1u &&
+                memcmp(back, sentinel, sizeof(sentinel) - 1u) == 0),
+          "w8 successful remux overwrites sentinel");
+    CHECK(back != NULL && back_len >= 4u && back[0] == 0x1Au && back[1] == 0x45u &&
+              back[2] == 0xDFu && back[3] == 0xA3u,
+          "w8 overwritten output starts with EBML magic");
+    free(back);
+
+    remove(unsupported_path);
+    remove(valid_path);
+    remove(out_path);
+}
+
 int main(void)
 {
     fc_mem_stats_t baseline;
@@ -1898,6 +1964,7 @@ int main(void)
     test_avi_pcm_audio_skipped();
     test_mjpeg_avi_remux();
     test_errors();
+    test_unsupported_preserves_preexisting_output();
 
     fc_tpool_default_shutdown();
     memset(&after, 0, sizeof(after));

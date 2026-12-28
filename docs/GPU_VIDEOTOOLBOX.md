@@ -376,3 +376,140 @@ only a Mac can answer.
 6. Only after a real frame decodes on the runner, flip
    `supports_video_decode` in `fc_device.c` and the Apple probe in
    `fc_platform_backends.c`. Separate files, separate changes.
+
+## Wave 7: deepening audit (implemented, unverified on macOS)
+
+This wave audited the wave-6 path against VideoToolbox/CoreMedia
+semantics and fixed what it found. It proves syntax only: this host
+has no Apple SDK, the forced-define check below is
+`clang -D__APPLE__ -fblocks -fsyntax-only`, and nothing in this
+section is runtime-verified until a macOS runner executes it. The
+Linux stub is unchanged. The CMake `-fblocks` per-file property for
+this file on `APPLE` is present (checked in `CMakeLists.txt`).
+
+### Audit findings, by item
+
+1. `CMSampleBufferCreate` arguments — verified, no code change beyond
+   the comment. Entry counts must be 0, 1, or `numSamples`; this call
+   passes 1 sample, 1 timing entry, and 1 size entry, the matched
+   form. The explicit one-entry size array (`au_len`) is kept over
+   the NULL array with 0 entries: both describe the one
+   whole-buffer sample, and the explicit form states it without
+   relying on that reading. The timing and size arrays are copied by
+   the create call, so the stack values here do not need to outlive
+   it. Timing is zero presentation/decode with the valid flag and an
+   all-zero (invalid) duration.
+2. `CMBlockBufferCreateWithMemoryBlock` + `ReplaceDataBytes` —
+   verified, no code change beyond the comment. A NULL memory block
+   makes the block buffer allocate `blockLength` bytes (block
+   allocator NULL = default allocator), and `ReplaceDataBytes`
+   copies the access-unit bytes in and assures the block memory. The
+   malloc'd `au` buffer is therefore copied, not referenced, and
+   freeing it at teardown — after the asynchronous wait — is safe
+   with margin to spare. (The referencing case would be a non-NULL
+   memory block; this file never uses that form.)
+3. Hardware decoder specification — implemented, best-effort. When
+   `VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)` returns
+   true, the session is now created with a one-entry specification
+   dictionary `{EnableHardwareAcceleratedVideoDecoder: true}`
+   instead of NULL, and the dictionary is released immediately after
+   the create call. The pieces are resolved optionally through
+   `dlsym` and never gate the decode: `CFDictionaryCreateMutable`
+   and `CFDictionarySetValue` from CoreFoundation, the callback
+   structs at the addresses of `kCFTypeDictionaryKeyCallBacks` and
+   `kCFTypeDictionaryValueCallBacks`, and two dereferenced data
+   symbols — `kCFBooleanTrue` (CoreFoundation) and
+   `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`
+   (VideoToolbox). Data symbols need the care the code now documents:
+   `dlsym` returns the address of the exported variable, the variable
+   holds the CF reference for these constants, so the reference is
+   copied out; the callback structs are the opposite case and their
+   address is used directly. Any piece missing, or creation failing,
+   falls back to a NULL specification (VideoToolbox chooses, the
+   wave-6 behaviour). Whether the data-symbol names resolve on a
+   given macOS version is a runner question; the fallback makes a
+   wrong name harmless.
+4. Output-handler synchronisation — fixed. Wave 6 used a `volatile`
+   done flag: the wait call very likely provided the synchronisation
+   in practice, but the flag itself carried no ordering guarantee for
+   the status/image writes racing ahead of it. The block now
+   `CFRetain`s the borrowed pixel buffer, stores status and image,
+   and then release-stores `done` with `__atomic_store_n`; the caller
+   acquire-loads `done` with `__atomic_load_n` after the wait, so the
+   block's writes happen-before the reads. The wait also moved
+   inside the block's scope and now runs even when the submit call
+   returns an error (the headers say the handler is not called then,
+   so draining is harmless, and it covers an implementation that
+   queued the invocation anyway) — before the result struct is read
+   or anything is torn down. The struct stays on the stack for the
+   whole call either way.
+5. Colour and pixel formats — one real defect fixed. Wave 6 labelled
+   `'420f'` as the planar format; it is not. `'420f'` is bi-planar
+   full range (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`):
+   two planes, chroma interleaved, full range. The planar
+   video-range format is `'y420'`
+   (`kCVPixelFormatType_420YpCbCr8Planar`). As written, a `'420f'`
+   buffer would have been read as three planes and a `'y420'` buffer
+   ignored; both would at best fall back to CPU. The planar branch
+   now keys on `'y420'`. The `'420v'` bi-planar loop was audited and
+   is correct as written: plane 1 is one interleaved Cb/Cr row per
+   two luma rows (Cb first), its stride is bytes per Cb/Cr row
+   (validated at >= 2*chroma_width), and the loop reads Cb at
+   `(x/2)*2` and Cr at `(x/2)*2+1` on row `y/2`. Full-range formats
+   (`'420f'` bi-planar, `'f420'` planar) are now documented in the
+   code and deliberately unsupported: this file has no SPS RBSP
+   parser, so the SPS VUI `video_full_range_flag`/colour description
+   is never captured, and both converters assume BT.601 limited
+   range (same assumption as the wave-6 code and the CPU path, so
+   BT.709/full-range streams will differ until that changes).
+6. Teardown — verified, comment added. Order on every path: the
+   retained pixel buffer (released once, via `image_buffer` or
+   `decode_ctx.image`), `VTDecompressionSessionInvalidate` then
+   release of the session, sample buffer, block buffer, format
+   description, the malloc'd access-unit copy last, then `dlclose`.
+   All of it happens after the wait from item 4, and the decoder
+   specification dictionary is released right after session
+   creation, before decode even starts.
+
+### Compile checks done on this Linux host
+
+- `gcc` and `clang -O2 -std=c17` with
+  `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wconversion
+  -Wsign-conversion -Werror`, plain and with `-DFC_GPU_ENABLED`.
+  All clean; the Linux stub is untouched by this wave.
+- Forced Apple branch, syntax only:
+  `clang -std=c17 -D__APPLE__ -DFC_GPU_ENABLED -fblocks
+  -fsyntax-only` with the same warning set. Clean.
+- `clang-tidy` with the forced-Apple defines. Two cleanups landed:
+  the `FC_VTB_RESOLVE` macro now casts its `memcpy` arguments
+  explicitly (silencing the multi-level pointer conversion
+  warnings), and the new data-symbol helper dereferences directly
+  instead of copying through `memcpy`. What remains is one
+  category: 26 `insecureAPI` reports on exact-size `memcpy`/`memset`
+  calls (the `dlsym` resolve pattern and the sample assembly), all
+  with compile-time-known sizes. No other tidy category fires on
+  this file.
+
+### Remaining macOS-runner verification
+
+1. Build with `FC_ENABLE_GPU=ON` under Xcode; confirm the `-fblocks`
+   link and the first block invocation work. Record OS/Xcode
+   versions.
+2. Confirm the wave-7 data symbols resolve on the runner
+   (`kCFBooleanTrue`, the VT hardware key, the two dictionary
+   callback structs) and that the specification dictionary is
+   accepted. The code falls back to NULL silently, so use a small
+   standalone probe resolving the same names to observe this.
+3. Decode a real intra frame (avcC) and compare against
+   `fc_h264_decode_frame` with tolerance. Observe which pixel
+   format the session returns with NULL attributes, confirm the
+   `'420v'` Cb-first order and, if it ever appears, `'y420'`;
+   confirm full-range input falls back to CPU rather than decoding
+   with the wrong range. Include an emulation-prevention frame and
+   an odd-sized/cropped frame: pixel-buffer dimensions versus the
+   format description's clean aperture is still unchecked here.
+4. Stress the callback path (repeated single-frame calls, ASan,
+   garbage input must error, never crash) now that synchronisation
+   is atomic release/acquire plus the wait.
+5. Only after a real frame decodes on the runner, flip the
+   capability flags in `fc_device.c`/`fc_platform_backends.c`.

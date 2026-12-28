@@ -342,6 +342,203 @@ static void test_deflate_compression(void)
     }
 }
 
+/* ------------------------------------------- bounded inflate / PNG bomb */
+static void test_zlib_bounded_and_png_bomb(void)
+{
+    static const char payload[] = "bounded inflate payload bounded inflate";
+    const size_t payload_len = sizeof(payload) - 1u;
+    fc_buffer_t compressed;
+    fc_buffer_t out;
+    fc_status_t st = FC_OK;
+
+    fc_buffer_init(&compressed);
+    st = fc_zlib_compress((const uint8_t *)payload, payload_len, &compressed);
+    check(st == FC_OK, "zlib bounded: compress payload");
+
+    fc_buffer_init(&out);
+    st = fc_zlib_decompress_bounded(compressed.data, compressed.len, payload_len - 1u, &out);
+    check(st == FC_ERR_OVERFLOW, "zlib bounded: cap one byte short overflows");
+    fc_buffer_free(&out);
+
+    fc_buffer_init(&out);
+    st = fc_zlib_decompress_bounded(compressed.data, compressed.len, payload_len, &out);
+    check(st == FC_OK && out.len == payload_len &&
+              memcmp(out.data, payload, payload_len) == 0,
+          "zlib bounded: exact cap succeeds");
+    fc_buffer_free(&out);
+
+    /* Bytes already in the buffer do not count against max_out. */
+    fc_buffer_init(&out);
+    st = fc_buffer_append(&out, "PRE", 3);
+    if (st == FC_OK) {
+        st = fc_zlib_decompress_bounded(compressed.data, compressed.len, payload_len, &out);
+    }
+    check(st == FC_OK && out.len == 3u + payload_len && memcmp(out.data, "PRE", 3) == 0 &&
+              memcmp(out.data + 3, payload, payload_len) == 0,
+          "zlib bounded: max_out counts only bytes produced by this call");
+    fc_buffer_free(&out);
+    fc_buffer_free(&compressed);
+
+    /* PNG bomb: 1 MiB of zeros in a 1x1 gray8 IHDR (expected raw = 2
+     * bytes). Decode must reject it without ever allocating anywhere
+     * near the inflated size. The payload buffer is plain malloc so it
+     * stays out of the fc_mem peak accounting. */
+    {
+        const size_t bomb_len = 1024u * 1024u;
+        uint8_t *bomb = (uint8_t *)malloc(bomb_len);
+        fc_buffer_t png;
+        fc_image_t *decoded = NULL;
+        fc_mem_stats_t before;
+        fc_mem_stats_t during;
+        size_t peak_delta = 0;
+
+        if (bomb == NULL) {
+            check(0, "png bomb rejected as invalid format");
+            check(0, "png bomb peak allocation delta < 1 MiB");
+            return;
+        }
+        memset(bomb, 0, bomb_len); /* first byte is the filter type */
+        fc_buffer_init(&png);
+        st = build_png(&png, 1, 1, 8, 0, NULL, 0, bomb, bomb_len);
+        free(bomb);
+        if (st != FC_OK) {
+            check(0, "png bomb rejected as invalid format");
+            check(0, "png bomb peak allocation delta < 1 MiB");
+            fc_buffer_free(&png);
+            return;
+        }
+        fc_mem_get_stats(&before);
+        fc_mem_reset_stats(); /* resets peak, keeps live counters */
+        st = fc_png_decode(png.data, png.len, &decoded);
+        fc_mem_get_stats(&during);
+        if (during.peak_live_bytes > before.live_bytes) {
+            peak_delta = during.peak_live_bytes - before.live_bytes;
+        }
+        printf("INFO: png bomb file=%zu bytes into 1x1, status=%d, peak delta=%zu\n", png.len,
+               (int)st, peak_delta);
+        check(st == FC_ERR_INVALID_FORMAT && decoded == NULL,
+              "png bomb (1 MiB into 1x1) rejected as invalid format");
+        check(peak_delta < 1024u * 1024u, "png bomb peak allocation delta < 1 MiB");
+        fc_image_destroy(decoded);
+        fc_buffer_free(&png);
+    }
+}
+
+/* ------------------------------------- padded-stride PNG encode (#16) */
+static void test_png_encode_padded_stride(void)
+{
+    /* RGB24 3x2: packed row is 9 bytes, stride is padded to 13 with
+     * 0xEE sentinels. The allocation is the canonical minimum
+     * stride*(height-1)+packed = 22 bytes: last row has no padding. */
+    static const uint8_t logical[18] = {10, 20, 30, 40, 50, 60, 70, 80, 90,
+                                        15, 25, 35, 45, 55, 65, 75, 85, 95};
+    const size_t packed = 9;
+    const size_t stride = 13;
+    const size_t data_size = stride + packed; /* 22 */
+    uint8_t *data = (uint8_t *)malloc(data_size);
+    fc_image_t src; /* stack struct; data is plain malloc, so this image
+                       must never go through fc_image_destroy */
+    fc_buffer_t encoded;
+    fc_buffer_t inflated;
+    fc_image_t *decoded = NULL;
+    fc_status_t st = FC_OK;
+    size_t x;
+    size_t y;
+
+    if (data == NULL) {
+        check(0, "png encode padded-stride source decodes to logical pixels");
+        check(0, "png encode padded stride: inflated IDAT has no 0xEE padding");
+        return;
+    }
+    memset(data, 0xEE, data_size);
+    for (y = 0; y < 2u; y++) {
+        for (x = 0; x < packed; x++) {
+            data[y * stride + x] = logical[y * packed + x];
+        }
+    }
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(&src, 0, sizeof(src));
+    src.width = 3;
+    src.height = 2;
+    src.format = FC_PIXFMT_RGB24;
+    src.data = data;
+    src.stride = stride;
+    src.data_size = data_size;
+
+    {
+        fc_buffer_t short_out;
+        fc_buffer_init(&short_out);
+        src.data_size = data_size - 1u;
+        st = fc_png_encode(&src, &short_out);
+        check(st == FC_ERR_INVALID_ARG && short_out.len == 0,
+              "png encode rejects data_size one byte short of last packed row");
+        fc_buffer_free(&short_out);
+        src.data_size = data_size;
+    }
+    {
+        fc_buffer_t bad_out;
+        fc_buffer_init(&bad_out);
+        src.stride = packed - 1u;
+        st = fc_png_encode(&src, &bad_out);
+        check(st == FC_ERR_INVALID_ARG && bad_out.len == 0,
+              "png encode rejects stride smaller than packed row");
+        fc_buffer_free(&bad_out);
+        src.stride = stride;
+    }
+
+    fc_buffer_init(&encoded);
+    st = fc_png_encode(&src, &encoded);
+    if (st == FC_OK) {
+        st = fc_png_decode(encoded.data, encoded.len, &decoded);
+    }
+    check(st == FC_OK && decoded != NULL && decoded->data_size == sizeof(logical) &&
+              memcmp(decoded->data, logical, sizeof(logical)) == 0,
+          "png encode padded-stride source decodes to logical pixels");
+
+    /* The inflated IDAT must be filter byte + packed rows only: no
+     * sentinel padding bytes anywhere. */
+    {
+        size_t idat_pos = find_bytes(encoded.data, encoded.len, "IDAT");
+        size_t idat_len = 0;
+        size_t i;
+        int ok = 1;
+
+        fc_buffer_init(&inflated);
+        if (idat_pos == encoded.len || idat_pos < 4u) {
+            ok = 0;
+        } else {
+            const uint8_t *lenp = encoded.data + idat_pos - 4u;
+            idat_len = ((size_t)lenp[0] << 24) | ((size_t)lenp[1] << 16) |
+                       ((size_t)lenp[2] << 8) | (size_t)lenp[3];
+            if (idat_pos + 4u + idat_len > encoded.len ||
+                fc_zlib_decompress(encoded.data + idat_pos + 4u, idat_len, &inflated) != FC_OK) {
+                ok = 0;
+            }
+        }
+        if (ok && inflated.len != 2u * (1u + packed)) {
+            ok = 0;
+        }
+        if (ok) {
+            for (i = 0; i < inflated.len; i++) {
+                if (inflated.data[i] == 0xEEu) {
+                    ok = 0;
+                }
+            }
+            if (inflated.data[0] != 0u || memcmp(inflated.data + 1, logical, packed) != 0 ||
+                inflated.data[1u + packed] != 0u ||
+                memcmp(inflated.data + 2u + packed, logical + packed, packed) != 0) {
+                ok = 0;
+            }
+        }
+        check(ok, "png encode padded stride: inflated IDAT has no 0xEE padding");
+        fc_buffer_free(&inflated);
+    }
+
+    fc_image_destroy(decoded);
+    fc_buffer_free(&encoded);
+    free(data);
+}
+
 int main(void)
 {
     fc_mem_stats_t baseline;
@@ -633,6 +830,10 @@ int main(void)
 
     /* ------------------------------------------ real DEFLATE compression */
     test_deflate_compression();
+
+    /* ------------------------------- bounded inflate / padded encode */
+    test_zlib_bounded_and_png_bomb();
+    test_png_encode_padded_stride();
 
     /* ------------------------------------------------------------ leaks */
     fc_mem_get_stats(&after);

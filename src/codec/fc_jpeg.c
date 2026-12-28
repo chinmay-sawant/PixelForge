@@ -19,6 +19,23 @@
    FDCT/IDCT phase runs serially (still through the SIMD kernels). */
 #define JPEG_PARALLEL_MIN_MCU_ROWS 4u
 
+/* Below this many MCUs in a row the per-row IDCT phase runs serially. */
+#define JPEG_PARALLEL_MIN_MCUS_PER_ROW 16u
+
+/* Peak decode-memory ceiling (#5): planes + one MCU row of int32
+   coefficients + output image, estimated with checked arithmetic
+   before any plane is allocated; an estimate above this is rejected
+   with FC_ERR_OVERFLOW. 768 MiB admits the largest image
+   fc_image_validate_dimensions allows (16384 per dimension, 64Mpx:
+   e.g. 16384x4096 4:4:4 needs ~192 MiB of planes + ~192 MiB of
+   RGB24 output + a few MiB of row coefficients, ~387 MiB total)
+   with headroom for MCU-grid padding, so it is a backstop if those
+   caps ever grow rather than a limit any currently-legal image hits.
+   The full-frame coefficient buffer that used to be allocated here
+   (768 MiB on its own for that same image, ~960 MiB with planes)
+   is gone: decode now holds coefficients for one MCU row only. */
+#define FC_JPEG_MAX_DECODE_BYTES ((size_t)768u * 1024u * 1024u)
+
 /* Baseline JPEG (ITU T.81): SOF0 only, Huffman, 8-bit samples.
    Decode: 1 or 3 components, sampling factors 1..2 per axis,
    restart markers. Encode: 4:4:4 (or grayscale), standard
@@ -184,59 +201,62 @@ typedef struct {
     int64_t dc_pred;
 } jpeg_comp_t;
 
-/* Parallel IDCT phase (decode): entropy coding fills coeff[] in
-   sequential MCU order; this recovers each block's plane position
-   from its MCU row (the fc_parallel_for range) and dequantizes +
-   IDCTs it. comp_offset[ci] is block ci's offset within one MCU. */
+/* Parallel IDCT phase (decode): entropy coding fills coeffs[] in
+   sequential MCU order for a single MCU row; this recovers each
+   block's plane position from its MCU column (the fc_parallel_for
+   range over the row) and dequantizes + IDCTs it. coeffs[] is
+   row-local: block (mx,ci,vv,hh) sits at
+   mx*per_mcu + comp_offset[ci] + vv*h+hh within the row, and the
+   row's absolute MCU row is row_y. comp_offset[ci] is block ci's
+   offset within one MCU. */
 typedef struct {
     jpeg_comp_t *comps;
     int ncomp;
-    const int32_t *coeffs; /* sequential MCU order, 64/block */
+    const int32_t *coeffs; /* one MCU row, sequential MCU order, 64/block */
     const uint32_t *quant; /* [4][64] flattened */
     uint32_t mcus_x;
     uint32_t per_mcu;
     uint32_t comp_offset[3];
+    uint32_t row_y;
 } jpeg_idct_ctx_t;
 
 static void jpeg_idct_range(void *vctx, size_t begin, size_t end)
 {
     jpeg_idct_ctx_t *ctx = (jpeg_idct_ctx_t *)vctx;
-    size_t my_sz;
-    for (my_sz = begin; my_sz < end; ++my_sz) {
-        uint32_t my = (uint32_t)my_sz;
-        uint32_t mx;
+    size_t mx_sz;
+    for (mx_sz = begin; mx_sz < end; ++mx_sz) {
+        uint32_t mx = (uint32_t)mx_sz;
+        uint32_t my = ctx->row_y;
         int ci;
-        for (mx = 0; mx < ctx->mcus_x; ++mx) {
-            for (ci = 0; ci < ctx->ncomp; ++ci) {
-                jpeg_comp_t *comp = &ctx->comps[ci];
-                uint32_t vv;
-                uint32_t hh;
-                for (vv = 0; vv < (uint32_t)comp->v; ++vv) {
-                    for (hh = 0; hh < (uint32_t)comp->h; ++hh) {
-                        uint32_t bx = mx * (uint32_t)comp->h + hh;
-                        uint32_t by = my * (uint32_t)comp->v + vv;
-                        size_t seq = (size_t)(my * ctx->mcus_x + mx) * (size_t)ctx->per_mcu +
-                                     (size_t)ctx->comp_offset[ci] +
-                                     (size_t)(vv * (uint32_t)comp->h + hh);
-                        const int32_t *coeff = &ctx->coeffs[seq * 64u];
-                        const uint32_t *qt = &ctx->quant[(size_t)comp->qid * 64u];
-                        float freq[64];
-                        float spatial[64];
-                        size_t base;
-                        int k;
-                        int yy;
-                        int xx;
-                        for (k = 0; k < 64; ++k) {
-                            freq[k] = (float)coeff[k] * (float)qt[k];
-                        }
-                        fc_k_idct8x8(freq, spatial);
-                        base = (size_t)by * 8u * comp->plane_stride + (size_t)bx * 8u;
-                        for (yy = 0; yy < 8; ++yy) {
-                            size_t row = base + (size_t)yy * comp->plane_stride;
-                            for (xx = 0; xx < 8; ++xx) {
-                                comp->plane[row + (size_t)xx] =
-                                    clamp_round_255((double)spatial[yy * 8 + xx] + 128.0);
-                            }
+        for (ci = 0; ci < ctx->ncomp; ++ci) {
+            jpeg_comp_t *comp = &ctx->comps[ci];
+            uint32_t vv;
+            uint32_t hh;
+            for (vv = 0; vv < (uint32_t)comp->v; ++vv) {
+                for (hh = 0; hh < (uint32_t)comp->h; ++hh) {
+                    uint32_t bx = mx * (uint32_t)comp->h + hh;
+                    uint32_t by = my * (uint32_t)comp->v + vv;
+                    size_t seq = (size_t)mx * (size_t)ctx->per_mcu +
+                                 (size_t)ctx->comp_offset[ci] +
+                                 (size_t)(vv * (uint32_t)comp->h + hh);
+                    const int32_t *coeff = &ctx->coeffs[seq * 64u];
+                    const uint32_t *qt = &ctx->quant[(size_t)comp->qid * 64u];
+                    float freq[64];
+                    float spatial[64];
+                    size_t base;
+                    int k;
+                    int yy;
+                    int xx;
+                    for (k = 0; k < 64; ++k) {
+                        freq[k] = (float)coeff[k] * (float)qt[k];
+                    }
+                    fc_k_idct8x8(freq, spatial);
+                    base = (size_t)by * 8u * comp->plane_stride + (size_t)bx * 8u;
+                    for (yy = 0; yy < 8; ++yy) {
+                        size_t row = base + (size_t)yy * comp->plane_stride;
+                        for (xx = 0; xx < 8; ++xx) {
+                            comp->plane[row + (size_t)xx] =
+                                clamp_round_255((double)spatial[yy * 8 + xx] + 128.0);
                         }
                     }
                 }
@@ -478,7 +498,7 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
     uint32_t restart_interval = 0;
     size_t pos = 0;
     fc_image_t *img = NULL;
-    int32_t *dec_coeffs = NULL; /* freed in done: */
+    int32_t *row_coeffs = NULL; /* one MCU row of coefficients, freed in done: */
     fc_status_t status = FC_OK;
     int i;
 
@@ -764,9 +784,9 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
             uint32_t mcus_x;
             uint32_t mcus_y;
             uint32_t mcu_idx;
-            uint32_t mcu_total;
             uint32_t per_mcu = 0;
             uint32_t comp_offset[3] = {0, 0, 0};
+            size_t row_coeff_bytes = 0;
 
             if (!have_frame) {
                 status = FC_ERR_INVALID_FORMAT;
@@ -830,7 +850,86 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 (uint32_t)(((uint64_t)width + (uint64_t)(8u * hmax) - 1u) / (uint64_t)(8u * hmax));
             mcus_y =
                 (uint32_t)(((uint64_t)height + (uint64_t)(8u * vmax) - 1u) / (uint64_t)(8u * vmax));
+            {
+                /* Total MCUs must fit the uint32_t index mcu_idx is
+                   computed in below. */
+                uint64_t tot = (uint64_t)mcus_x * (uint64_t)mcus_y;
+                if (tot > 0xFFFFFFFFull) {
+                    status = FC_ERR_OVERFLOW;
+                    goto done;
+                }
+            }
+            for (i = 0; i < ncomp; ++i) {
+                comp_offset[i] = per_mcu;
+                per_mcu += (uint32_t)comps[i].h * (uint32_t)comps[i].v;
+            }
 
+            /* Peak-memory ceiling (#5), checked before allocating
+               anything: component planes at MCU-grid size + one MCU
+               row of coefficients + the output image (GRAY8 for one
+               component, RGB24 otherwise, stride*height with no row
+               padding). Any size arithmetic overflow also lands here
+               as FC_ERR_OVERFLOW. */
+            {
+                size_t peak = 0;
+                size_t nblocks_row = 0;
+                size_t ncoeff_row = 0;
+                size_t pixels = 0;
+                size_t out_bytes = 0;
+                for (i = 0; i < ncomp; ++i) {
+                    size_t pw = (size_t)mcus_x * (size_t)comps[i].h * 8u;
+                    size_t ph = (size_t)mcus_y * (size_t)comps[i].v * 8u;
+                    size_t sz = 0;
+                    status = fc_checked_mul_size(pw, ph, &sz);
+                    if (status == FC_OK) {
+                        status = fc_checked_add_size(peak, sz, &peak);
+                    }
+                    if (status != FC_OK) {
+                        goto done;
+                    }
+                }
+                status = fc_checked_mul_size((size_t)mcus_x, (size_t)per_mcu, &nblocks_row);
+                if (status == FC_OK) {
+                    status = fc_checked_mul_size(nblocks_row, 64u, &ncoeff_row);
+                }
+                if (status == FC_OK) {
+                    status =
+                        fc_checked_mul_size(ncoeff_row, sizeof(int32_t), &row_coeff_bytes);
+                }
+                if (status == FC_OK) {
+                    status = fc_checked_add_size(peak, row_coeff_bytes, &peak);
+                }
+                if (status == FC_OK) {
+                    status = fc_checked_mul_size((size_t)width, (size_t)height, &pixels);
+                }
+                if (status == FC_OK) {
+                    status = fc_checked_mul_size(pixels, (size_t)(ncomp == 1 ? 1u : 3u),
+                                                 &out_bytes);
+                }
+                if (status == FC_OK) {
+                    status = fc_checked_add_size(peak, out_bytes, &peak);
+                }
+                if (status != FC_OK) {
+                    goto done;
+                }
+                if (peak > FC_JPEG_MAX_DECODE_BYTES) {
+                    status = FC_ERR_OVERFLOW;
+                    goto done;
+                }
+            }
+
+            /* Residual risk (documented, #5): component planes are
+               still allocated full-frame before any entropy data is
+               validated, so a header claiming legal maximum dimensions
+               with a tiny scan still commits the planes (~192 MiB
+               worst case at the dimension caps) before the scan proves
+               truncated. That is bounded by
+               fc_image_validate_dimensions plus the ceiling above.
+               Streaming planes in MCU-row bands (with on-the-fly
+               conversion, which chroma upsampling across rows makes a
+               larger redesign) is deferred. What this change removes
+               is the extra full-frame coefficient array that took the
+               same header to ~960 MiB. */
             /* Allocate component planes sized to the MCU grid:
                mcus_x * H_i blocks wide, mcus_y * V_i blocks tall. */
             for (i = 0; i < ncomp; ++i) {
@@ -850,14 +949,6 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 comps[i].plane_h = ph;
                 comps[i].dc_pred = 0;
             }
-            {
-                uint64_t tot = (uint64_t)mcus_x * (uint64_t)mcus_y;
-                if (tot > 0xFFFFFFFFull) {
-                    status = FC_ERR_INVALID_FORMAT;
-                    goto done;
-                }
-                mcu_total = (uint32_t)tot;
-            }
 
             /* Length is sizeof() of the stack object it zeroes. */
             // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
@@ -868,93 +959,85 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
             br.bitbuf = 0;
             br.bitcnt = 0;
 
-            /* Coefficient buffer in sequential MCU order, filled by
-               the serial entropy pass below and consumed by the
-               parallel IDCT pass after it. */
-            for (i = 0; i < ncomp; ++i) {
-                comp_offset[i] = per_mcu;
-                per_mcu += (uint32_t)comps[i].h * (uint32_t)comps[i].v;
-            }
-            {
-                size_t nblocks = 0;
-                size_t ncoeff = 0;
-                size_t nbytes = 0;
-                status = fc_checked_mul_size((size_t)mcu_total, (size_t)per_mcu, &nblocks);
-                if (status == FC_OK) {
-                    status = fc_checked_mul_size(nblocks, 64u, &ncoeff);
-                }
-                if (status == FC_OK) {
-                    status = fc_checked_mul_size(ncoeff, sizeof(int32_t), &nbytes);
-                }
-                if (status != FC_OK) {
-                    goto done;
-                }
-                dec_coeffs = (int32_t *)fc_mem_calloc(NULL, nbytes == 0 ? 1u : nbytes, 1u);
-                if (dec_coeffs == NULL) {
-                    status = FC_ERR_OOM;
-                    goto done;
-                }
+            /* Coefficient buffer for one MCU row only, in sequential
+               MCU order within the row. The loop below entropy-decodes
+               one row into it, IDCTs that row into the planes, then
+               reuses it for the next row. MCU order is row-major, so
+               decoding row by row consumes the bitstream in exactly
+               the original order: DC prediction (in comps[]) carries
+               across rows and restart markers are still expected at
+               the same MCU indices, mid-row included. */
+            row_coeffs =
+                (int32_t *)fc_mem_calloc(NULL, row_coeff_bytes == 0 ? 1u : row_coeff_bytes, 1u);
+            if (row_coeffs == NULL) {
+                status = FC_ERR_OOM;
+                goto done;
             }
 
-            {
-                size_t dec_seq = 0;
-                for (mcu_idx = 0; mcu_idx < mcu_total; ++mcu_idx) {
-                    if (restart_interval > 0u && mcu_idx > 0u &&
-                        (mcu_idx % restart_interval) == 0u) {
-                        status = br_expect_restart(&br);
-                        if (status != FC_OK) {
-                            goto done;
-                        }
-                        for (i = 0; i < ncomp; ++i) {
-                            comps[i].dc_pred = 0;
-                        }
-                    }
-                    for (i = 0; i < ncomp; ++i) {
-                        uint32_t vv;
-                        uint32_t hh;
-                        for (vv = 0; vv < (uint32_t)comps[i].v; ++vv) {
-                            for (hh = 0; hh < (uint32_t)comps[i].h; ++hh) {
-                                status = decode_block_coeffs(
-                                    &br, &comps[i], &dc_tabs[comps[i].dc_id],
-                                    &ac_tabs[comps[i].ac_id], &dec_coeffs[dec_seq * 64u]);
-                                dec_seq += 1u;
-                                if (status != FC_OK) {
-                                    goto done;
-                                }
-                            }
-                        }
-                    }
-                }
-            } /* dec_seq scope */
-
-            /* Parallel IDCT into the component planes (entropy above
-               stayed serial: DC prediction and restart markers are
-               inherently sequential). */
             {
                 jpeg_idct_ctx_t idct_ctx;
                 int ci4;
+                uint32_t my;
                 /* Length is sizeof() of the stack object it zeroes. */
                 // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
                 memset(&idct_ctx, 0, sizeof(idct_ctx));
                 idct_ctx.comps = comps;
                 idct_ctx.ncomp = ncomp;
-                idct_ctx.coeffs = dec_coeffs;
+                idct_ctx.coeffs = row_coeffs;
                 idct_ctx.quant = &quant[0][0];
                 idct_ctx.mcus_x = mcus_x;
                 idct_ctx.per_mcu = per_mcu;
                 for (ci4 = 0; ci4 < ncomp; ++ci4) {
                     idct_ctx.comp_offset[ci4] = comp_offset[ci4];
                 }
-                if (mcus_y >= JPEG_PARALLEL_MIN_MCU_ROWS) {
-                    status = fc_parallel_for(NULL, (size_t)mcus_y, 1u, jpeg_idct_range, &idct_ctx);
-                    if (status != FC_OK) {
-                        jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_y);
+                for (my = 0; my < mcus_y; ++my) {
+                    size_t dec_seq = 0;
+                    uint32_t mx;
+                    for (mx = 0; mx < mcus_x; ++mx) {
+                        mcu_idx = (uint32_t)((uint64_t)my * (uint64_t)mcus_x + (uint64_t)mx);
+                        if (restart_interval > 0u && mcu_idx > 0u &&
+                            (mcu_idx % restart_interval) == 0u) {
+                            status = br_expect_restart(&br);
+                            if (status != FC_OK) {
+                                goto done;
+                            }
+                            for (i = 0; i < ncomp; ++i) {
+                                comps[i].dc_pred = 0;
+                            }
+                        }
+                        for (i = 0; i < ncomp; ++i) {
+                            uint32_t vv;
+                            uint32_t hh;
+                            for (vv = 0; vv < (uint32_t)comps[i].v; ++vv) {
+                                for (hh = 0; hh < (uint32_t)comps[i].h; ++hh) {
+                                    status = decode_block_coeffs(
+                                        &br, &comps[i], &dc_tabs[comps[i].dc_id],
+                                        &ac_tabs[comps[i].ac_id], &row_coeffs[dec_seq * 64u]);
+                                    dec_seq += 1u;
+                                    if (status != FC_OK) {
+                                        goto done;
+                                    }
+                                }
+                            }
+                        }
                     }
-                } else {
-                    jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_y);
+                    /* IDCT this row into the component planes before
+                       the next row overwrites row_coeffs. Entropy
+                       stayed serial (DC prediction and restart
+                       markers are inherently sequential); the IDCT
+                       itself parallelizes across the row's MCUs. */
+                    idct_ctx.row_y = my;
+                    if (mcus_x >= JPEG_PARALLEL_MIN_MCUS_PER_ROW) {
+                        status = fc_parallel_for(NULL, (size_t)mcus_x, 1u, jpeg_idct_range,
+                                                 &idct_ctx);
+                        if (status != FC_OK) {
+                            jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_x);
+                            status = FC_OK;
+                        }
+                    } else {
+                        jpeg_idct_range(&idct_ctx, 0, (size_t)mcus_x);
+                    }
                 }
-                fc_mem_free(NULL, dec_coeffs);
-                dec_coeffs = NULL;
             }
 
             /* Build output image at exact frame dimensions. */
@@ -1013,9 +1096,9 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
     }
 
 done:
-    if (dec_coeffs != NULL) {
-        fc_mem_free(NULL, dec_coeffs);
-        dec_coeffs = NULL;
+    if (row_coeffs != NULL) {
+        fc_mem_free(NULL, row_coeffs);
+        row_coeffs = NULL;
     }
     for (i = 0; i < 3; ++i) {
         if (comps[i].plane != NULL) {
@@ -1310,6 +1393,36 @@ fc_status_t fc_jpeg_encode(const fc_image_t *image, fc_buffer_t *out, int qualit
     }
     if (fc_image_num_channels(image->format) == 0) {
         return FC_ERR_INVALID_ARG;
+    }
+    /* #16: the plane-fill loop below (directly for grayscale, via
+       fc_image_convert for other formats) reads every row at
+       data + y*stride, so require data_size to cover the last row's
+       packed pixels: stride*(height-1) + packed_row_bytes. That is
+       the exact minimum -- padding after the last row's pixels is
+       never read. data_size==0 therefore rejects rather than being
+       treated as unknown, and a stride below the packed row width
+       rejects as well. */
+    {
+        size_t packed = 0;
+        size_t last_row = 0;
+        size_t needed = 0;
+        st = fc_image_stride_for_width(image->width, image->format, &packed);
+        if (st != FC_OK) {
+            return st;
+        }
+        if (image->stride < packed) {
+            return FC_ERR_INVALID_ARG;
+        }
+        st = fc_checked_mul_size(image->stride, (size_t)(image->height - 1u), &last_row);
+        if (st == FC_OK) {
+            st = fc_checked_add_size(last_row, packed, &needed);
+        }
+        if (st != FC_OK) {
+            return st;
+        }
+        if (image->data_size < needed) {
+            return FC_ERR_INVALID_ARG;
+        }
     }
 
     gray = (image->format == FC_PIXFMT_GRAY8);

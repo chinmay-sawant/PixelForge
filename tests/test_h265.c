@@ -75,6 +75,124 @@ static void check_probe(const char *label, const uint8_t *data, size_t len,
     CHECK(info.duration_us == -1 && info.is_audio == 0, msg);
 }
 
+/* --- Regression tests: start-code scan at buffer end, SPS i+4 wrap. --- */
+
+typedef struct {
+    uint8_t buf[512];
+    size_t bitpos;
+} fc_test_bw_t;
+
+static void fc_test_bw_put(fc_test_bw_t *bw, uint32_t value, uint32_t nbits)
+{
+    uint32_t k;
+    for (k = nbits; k > 0; k--) {
+        size_t byte = bw->bitpos / 8u;
+        uint32_t bit = (value >> (k - 1u)) & 1u;
+        if (bit != 0u) {
+            bw->buf[byte] = (uint8_t)(bw->buf[byte] | (uint8_t)(0x80u >> (bw->bitpos % 8u)));
+        }
+        bw->bitpos++;
+    }
+}
+
+static void fc_test_bw_ue(fc_test_bw_t *bw, uint32_t value)
+{
+    uint64_t vp = (uint64_t)value + 1u;
+    uint32_t leading = 0;
+    uint32_t k;
+    while ((UINT64_C(1) << (leading + 1u)) <= vp) {
+        leading++;
+    }
+    for (k = 0; k < leading; k++) {
+        fc_test_bw_put(bw, 0u, 1u);
+    }
+    fc_test_bw_put(bw, 1u, 1u);
+    if (leading > 0u) {
+        fc_test_bw_put(bw, value - (uint32_t)((UINT64_C(1) << leading) - 1u), leading);
+    }
+}
+
+static void test_h265_end_of_buffer_and_log2_wrap(void)
+{
+    fc_video_stream_info_t info;
+    fc_status_t st;
+    size_t cut;
+
+    /* Truncations inside/just after the 4-byte SPS start code of kAnnexB
+     * (start code at offsets 33..36, payload at 37): the start-code scan
+     * must not read past the end and must return a clean error. */
+    for (cut = 29; cut <= 40; cut++) {
+        st = fc_h265_probe(kAnnexB, cut, NULL, 0, &info);
+        if (st == FC_OK) {
+            break;
+        }
+    }
+    CHECK(cut > 40, "annexb truncations inside SPS start code: clean error, no crash");
+
+    /* Partial/complete start codes ending exactly at the buffer end. */
+    {
+        static const uint8_t partial3[] = {0x00, 0x00, 0x00};
+        static const uint8_t start3[] = {0x00, 0x00, 0x01};
+        static const uint8_t start4[] = {0x00, 0x00, 0x00, 0x01};
+        static const uint8_t tail_partial[] = {'x', 0x00, 0x00, 0x00};
+        static const uint8_t tail_two[] = {'x', 'y', 0x00, 0x00};
+        st = fc_h265_probe(partial3, sizeof(partial3), NULL, 0, &info);
+        CHECK(st != FC_OK, "partial 4-byte start code at end: error");
+        st = fc_h265_probe(start3, sizeof(start3), NULL, 0, &info);
+        CHECK(st != FC_OK, "3-byte start code with no payload: error");
+        st = fc_h265_probe(start4, sizeof(start4), NULL, 0, &info);
+        CHECK(st != FC_OK, "4-byte start code with no payload: error");
+        st = fc_h265_probe(tail_partial, sizeof(tail_partial), NULL, 0, &info);
+        CHECK(st != FC_OK, "garbage + partial start code at end: error");
+        st = fc_h265_probe(tail_two, sizeof(tail_two), NULL, 0, &info);
+        CHECK(st != FC_OK, "garbage + two zero bytes at end: error");
+    }
+
+    /* Crafted SPS: log2_max_pic_order_cnt_lsb_minus4 = UINT32_MAX-1.
+     * Unchecked i + 4 wraps to 2 and passes the <=16 check; the checked
+     * parser must reject it with INVALID_FORMAT before that. The 0xFF
+     * tail makes the unchecked path reach scaling-list parsing (which
+     * returns UNSUPPORTED), so INVALID_FORMAT proves the early reject. */
+    {
+        fc_test_bw_t bw;
+        size_t nals_len;
+        memset(&bw, 0, sizeof(bw));
+        /* Annex B 4-byte start code + SPS header (type 33). */
+        bw.buf[0] = 0x00;
+        bw.buf[1] = 0x00;
+        bw.buf[2] = 0x00;
+        bw.buf[3] = 0x01;
+        bw.buf[4] = 0x42;
+        bw.buf[5] = 0x01;
+        bw.bitpos = 6u * 8u;
+        fc_test_bw_put(&bw, 0u, 4u);          /* sps_video_parameter_set_id */
+        fc_test_bw_put(&bw, 0u, 3u);          /* max_sub_layers_minus1 */
+        fc_test_bw_put(&bw, 1u, 1u);          /* temporal_id_nesting_flag */
+        fc_test_bw_put(&bw, 0xFFFFFFFFu, 32u); /* ptl profile, part 1 */
+        fc_test_bw_put(&bw, 0xFFu, 8u);       /* ptl profile, part 2 (40 total) */
+        fc_test_bw_put(&bw, 0xFFFFFFFFu, 32u); /* ptl constraints, part 1 */
+        fc_test_bw_put(&bw, 0xFFFFu, 16u);    /* ptl constraints, part 2 (48 total) */
+        fc_test_bw_put(&bw, 0xFFu, 8u);       /* general_level_idc */
+        fc_test_bw_ue(&bw, 0u);               /* sps_seq_parameter_set_id */
+        fc_test_bw_ue(&bw, 1u);               /* chroma_format_idc */
+        fc_test_bw_ue(&bw, 160u);             /* pic_width_in_luma_samples */
+        fc_test_bw_ue(&bw, 120u);             /* pic_height_in_luma_samples */
+        fc_test_bw_put(&bw, 0u, 1u);          /* conformance_window_flag */
+        fc_test_bw_ue(&bw, 0u);               /* bit_depth_luma_minus8 */
+        fc_test_bw_ue(&bw, 0u);               /* bit_depth_chroma_minus8 */
+        fc_test_bw_ue(&bw, 4294967294u);      /* log2_max_pic_order_cnt_lsb_minus4 */
+        nals_len = (bw.bitpos + 7u) / 8u;
+        memset(&bw.buf[nals_len], 0xFF, 16u);
+        nals_len += 16u;
+        st = fc_h265_probe(bw.buf, nals_len, NULL, 0, &info);
+        CHECK(st == FC_ERR_INVALID_FORMAT,
+              "SPS log2_minus4 near UINT32_MAX: INVALID_FORMAT (no i+4 wrap)");
+        if (st != FC_ERR_INVALID_FORMAT) {
+            printf("       status=%d (%s)\n", (int)st, fc_status_str(st));
+        }
+    }
+}
+
 int main(void)
 {
     fc_video_stream_info_t info;
@@ -170,6 +288,8 @@ int main(void)
         }
         CHECK(1, "mutated annexb: no crash");
     }
+
+    test_h265_end_of_buffer_and_log2_wrap();
 
     memset(&after, 0, sizeof(after));
     fc_mem_get_stats(&after);

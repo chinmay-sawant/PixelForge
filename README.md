@@ -22,8 +22,10 @@ filters, transforms and color (`fc_filter.h`, `fc_transform.h`,
 Phases 1 to 5, 7 (audio), 8 (video) and 10 (API/CLI/bindings) are complete.
 Phase 6 (multithreading) and Phase 11 (security) are nearly done;
 Phase 9 (GPU) has a Vulkan compute path verified on Lavapipe (software
-Vulkan) with the other backends compile-checked only: 110 of 130
-checklist tasks are done.
+Vulkan) with the other backends compile-checked only. Phase 12 has a
+published benchmark baseline, executed comparisons against
+FFmpeg/stb_image/Go/Rust, and CI perf thresholds; no release is
+tagged yet: 113 of 130 checklist tasks are done.
 `plans/README.md` is the source to check for the current phase and task
 counts, and for the last verified build results.
 
@@ -213,8 +215,8 @@ The checklists live in `plans/`.
 - Phase 8, video engine (done). Containers, frame model, codec evaluation, extraction.
 - Phase 9, GPU acceleration (partial). Backend interface, fallback and entry implementations landed; Vulkan verified on Lavapipe, other backends compile-checked only.
 - Phase 10, public API and CLI (done). C ABI frozen in `docs/ABI.md`, CLI finished, bindings, man page, completions.
-- Phase 11, security and reliability (nearly done). Fuzz in CI, sanitizer CI, overflow audit, allocation ceilings, leak checks, corpus and disclosure docs; see `docs/SECURITY.md`.
-- Phase 12, benchmarking and release (preparation). Reproducible harness hardened (`docs/BENCHMARKING.md`); thread-scaling, FFmpeg-throughput, and lavapipe GPU numbers measured into component docs, no consolidated baseline yet, releases not yet cut.
+- Phase 11, security and reliability (nearly done). Fuzz in CI, sanitizer CI, overflow audit, allocation ceilings, leak checks, corpus and disclosure docs; static-analysis record in `docs/STATIC_ANALYSIS.md` (cppcheck zero at error/warning severity, zero-warning tick still open); external review packaged in `docs/EXTERNAL_REVIEW.md`, not yet performed.
+- Phase 12, benchmarking and release (benchmarking done, releases not cut). Baseline numbers published in `benchmarks/baseline.json` and `benchmarks/RESULTS.md`; comparisons in `docs/PERF_COMPARISON.md`; regression thresholds in `.github/workflows/perf.yml` with `benchmarks/check_perf.py`; draft release notes in `docs/releases/`, no tags cut.
 
 The rules in `plans/README.md` apply to every phase. No known leaks, no
 sanitizer failures, no performance claim without a reproducible benchmark,

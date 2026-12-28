@@ -196,6 +196,82 @@ int main(void)
         check(after.live_bytes == before.live_bytes, "live bytes unchanged after repeated calls");
     }
 
+    /* Wave-7 appends: deterministic host-side rejections on every
+     * build (Linux stub returns UNSUPPORTED without parsing; the
+     * Windows path rejects each of these during parsing/validation,
+     * before any GPU call, so the expectation holds with or without
+     * a D3D11VA-capable GPU). */
+    {
+        /* Locate the Annex B start codes of kTinyIdr (the first NAL
+         * uses a 4-byte prefix, so the 00 00 01 patterns sit at
+         * offsets 1 (SPS), then the PPS and slice starts). Prefixes
+         * ending at the PPS/slice starts give SPS-only and
+         * SPS+PPS-with-no-slice inputs. */
+        size_t starts[3];
+        size_t n_starts = 0u;
+        size_t pos;
+
+        for (pos = 0u; pos + 2u < sizeof(kTinyIdr) && n_starts < 3u; pos++) {
+            if (kTinyIdr[pos] == 0u && kTinyIdr[pos + 1u] == 0u && kTinyIdr[pos + 2u] == 1u) {
+                starts[n_starts++] = pos;
+            }
+        }
+        check(n_starts == 3u, "tiny IDR has SPS/PPS/slice start codes");
+        if (n_starts == 3u) {
+            img = sentinel();
+            st = fc_gpu_d3d11va_decode_frame(kTinyIdr, starts[1], NULL, 0u, &img);
+            check(st == FC_ERR_UNSUPPORTED && img == NULL, "SPS-only AU -> UNSUPPORTED/null");
+
+            img = sentinel();
+            st = fc_gpu_d3d11va_decode_frame(kTinyIdr, starts[2], NULL, 0u, &img);
+            check(st == FC_ERR_UNSUPPORTED && img == NULL, "SPS+PPS, no slice -> UNSUPPORTED/null");
+        }
+    }
+    {
+        /* Two access units back to back: the second AU's slice
+         * restarts at first_mb 0, breaking the single-AU strictly
+         * increasing slice order this stateless entry point accepts. */
+        uint8_t double_au[2 * sizeof(kTinyIdr)];
+
+        memcpy(double_au, kTinyIdr, sizeof(kTinyIdr));
+        memcpy(double_au + sizeof(kTinyIdr), kTinyIdr, sizeof(kTinyIdr));
+        img = sentinel();
+        st = fc_gpu_d3d11va_decode_frame(double_au, sizeof(double_au), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED && img == NULL, "two AUs back to back -> UNSUPPORTED/null");
+    }
+    {
+        /* AUD-only AU plus a lone IDR header byte: no usable SPS,
+         * PPS or slice header on any platform. */
+        static const uint8_t kAudOnly[] = {0x00, 0x00, 0x01, 0x09, 0x10,
+                                           0x00, 0x00, 0x01, 0x65, 0x88};
+
+        img = sentinel();
+        st = fc_gpu_d3d11va_decode_frame(kAudOnly, sizeof(kAudOnly), NULL, 0u, &img);
+        check(st == FC_ERR_UNSUPPORTED && img == NULL,
+              "AUD + lone IDR header byte -> UNSUPPORTED/null");
+    }
+    {
+        /* Truncated avcC codec_private (record claims one SPS but
+         * carries no entry) with an otherwise valid AU. */
+        static const uint8_t kTruncatedAvcc[] = {0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0x00};
+
+        img = sentinel();
+        st = fc_gpu_d3d11va_decode_frame(kTinyIdr, sizeof(kTinyIdr), kTruncatedAvcc,
+                                         sizeof(kTruncatedAvcc), &img);
+        check(st == FC_ERR_UNSUPPORTED && img == NULL,
+              "truncated avcC codec_private -> UNSUPPORTED/null");
+    }
+    {
+        /* Non-avcC, non-AnnexB codec_private junk with garbage data. */
+        static const uint8_t kJunkCp[] = {0xde, 0xad, 0xbe, 0xef, 0x01, 0x02};
+
+        img = sentinel();
+        st =
+            fc_gpu_d3d11va_decode_frame(kGarbage, sizeof(kGarbage), kJunkCp, sizeof(kJunkCp), &img);
+        check(st == FC_ERR_UNSUPPORTED && img == NULL,
+              "junk codec_private + garbage -> UNSUPPORTED/null");
+    }
+
     if (failures == 0) {
         printf("PASS test_gpu_d3d11va\n");
         return 0;

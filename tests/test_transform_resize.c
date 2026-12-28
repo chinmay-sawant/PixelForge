@@ -523,6 +523,73 @@ static void test_invalid_args(const fc_image_t *src)
     check(ok, "invalid args (crop OOB/zero, resize zero/bad filter, NULL) error");
 }
 
+/* Wave8 #3 regression coverage: both separable orderings must fully
+ * produce their intermediate before the second pass reads it. (The OOM
+ * itself cannot be injected through the public API, which always uses
+ * the default allocator; the deterministic OOM PoC is external. These
+ * cases exercise the horizontal-first and vertical-first paths from
+ * both source orientations under ASan/MSan runs, with distinct channel
+ * values so any plane mix-up or uninitialized read breaks uniformity.)
+ * Ordering rule in fc_image_resize: horizontal-first unless
+ * dst_h*src_w < src_h*dst_w (the vertical-first intermediate is smaller). */
+static int resize_uniform_ok(const fc_image_t *image, const uint8_t *values, int channels,
+                             uint32_t width, uint32_t height, fc_resize_filter_t filter)
+{
+    fc_image_t *out = NULL;
+    if (fc_image_resize(image, width, height, filter, &out) != FC_OK || out == NULL) {
+        fc_image_destroy(out);
+        return 0;
+    }
+    int ok = out->width == width && out->height == height && out->format == image->format;
+    for (uint32_t y = 0u; ok && y < out->height; y++) {
+        for (uint32_t x = 0u; ok && x < out->width; x++) {
+            for (int c = 0; c < channels; c++) {
+                if (raw_channel(out, x, y, c) != values[c]) {
+                    ok = 0;
+                }
+            }
+        }
+    }
+    fc_image_destroy(out);
+    return ok;
+}
+
+static void test_resize_both_orderings(void)
+{
+    static const uint8_t values[3] = {30u, 120u, 210u};
+    static const fc_resize_filter_t filters[3] = {FC_RESIZE_BILINEAR, FC_RESIZE_BICUBIC,
+                                                  FC_RESIZE_LANCZOS};
+    int ok = 1;
+    fc_image_t *wide_src = NULL;
+    if (fc_image_create(16u, 4u, FC_PIXFMT_RGB24, &wide_src) != FC_OK || wide_src == NULL) {
+        ok = 0;
+    } else {
+        make_uniform_raw(wide_src, values, 3);
+        for (size_t f = 0u; f < 3u; f++) {
+            /* 16x4 -> 4x16: horizontal-first (4*4=16 < 16*16=256). */
+            ok &= resize_uniform_ok(wide_src, values, 3, 4u, 16u, filters[f]);
+            /* 16x4 -> 32x2: vertical-first (2*16=32 < 4*32=128). */
+            ok &= resize_uniform_ok(wide_src, values, 3, 32u, 2u, filters[f]);
+        }
+    }
+    fc_image_destroy(wide_src);
+
+    fc_image_t *tall_src = NULL;
+    if (fc_image_create(4u, 16u, FC_PIXFMT_RGB24, &tall_src) != FC_OK || tall_src == NULL) {
+        ok = 0;
+    } else {
+        make_uniform_raw(tall_src, values, 3);
+        for (size_t f = 0u; f < 3u; f++) {
+            /* 4x16 -> 16x4: vertical-first (4*4=16 < 16*16=256). */
+            ok &= resize_uniform_ok(tall_src, values, 3, 16u, 4u, filters[f]);
+            /* 4x16 -> 2x32: horizontal-first (16*2=32 < 32*4=128). */
+            ok &= resize_uniform_ok(tall_src, values, 3, 2u, 32u, filters[f]);
+        }
+    }
+    fc_image_destroy(tall_src);
+    check(ok, "resize both orderings (horizontal-first & vertical-first) preserve uniform");
+}
+
 int main(void)
 {
     fc_mem_stats_t baseline;
@@ -540,6 +607,7 @@ int main(void)
     }
     test_resize_uniform();
     test_resize_lanczos_gradient();
+    test_resize_both_orderings();
     fc_image_destroy(src);
     fc_tpool_default_shutdown();
 

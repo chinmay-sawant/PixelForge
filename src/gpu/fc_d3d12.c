@@ -28,7 +28,8 @@
  * library `framecore` is a static lib and neither the build nor its
  * consumers link those import libraries. Like the wave-5 probe, this
  * file loads dxgi.dll, d3d12.dll, and d3dcompiler_47.dll with
- * LoadLibraryW and resolves CreateDXGIFactory1, D3D12CreateDevice,
+ * LoadLibraryExW restricted to System32 and resolves
+ * CreateDXGIFactory1, D3D12CreateDevice,
  * D3D12SerializeRootSignature, and D3DCompile with GetProcAddress.
  * Under _WIN32 it includes the real SDK headers (<windows.h>,
  * <dxgi1_6.h>, <d3d12.h>, <d3dcompiler.h>), so every interface call
@@ -194,7 +195,8 @@ static HRESULT fc_d3d12_create_buffer(ID3D12Device *device, size_t bytes,
     resource_desc.Format = DXGI_FORMAT_UNKNOWN;
     resource_desc.SampleDesc.Count = 1u;
     resource_desc.SampleDesc.Quality = 0u;
-    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    /* Buffers must use ROW_MAJOR layout (D3D12_RESOURCE_DESC). */
+    resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     resource_desc.Flags = flags;
 
     return ID3D12Device_CreateCommittedResource(device, &heap_properties,
@@ -448,6 +450,17 @@ typedef struct {
 #define FC_D3D12_MAX_BOX_RADIUS 128u
 #define FC_D3D12_THREADGROUP 8u
 #define FC_D3D12_PARAM_COUNT 5u
+/* Bound on the fence wait in fc_d3d12_run_rgba. A job that runs past
+   the bound returns FC_ERR_UNSUPPORTED and the CPU path recomputes,
+   which beats blocking the caller forever on a hung GPU. TDR device
+   removal normally ends a hung job long before this bound. */
+#define FC_D3D12_FENCE_TIMEOUT_MS 30000u
+#define FC_D3D12_FENCE_POLL_MS 100u
+
+/* fc_d3d12_params_t must stay a packed match for cbuffer Params in
+   both HLSL sources: five uint32 fields, in order, no padding. */
+_Static_assert(sizeof(fc_d3d12_params_t) == (size_t)FC_D3D12_PARAM_COUNT * 4u,
+               "fc_d3d12_params_t layout must match HLSL cbuffer Params");
 
 /* RGBA32-only input gate shared by both entries, mirroring the Metal
    backend: structurally invalid images are FC_ERR_INVALID_ARG
@@ -538,9 +551,14 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     src_bytes = (size_t)src_pixels * 4u;
     dst_bytes = (size_t)dst_pixels * 4u;
 
-    dxgi_module = LoadLibraryW(L"dxgi.dll");
-    d3d12_module = LoadLibraryW(L"d3d12.dll");
-    compiler_module = LoadLibraryW(L"d3dcompiler_47.dll");
+    /* dxgi.dll, d3d12.dll, and d3dcompiler_47.dll are inbox DLLs in
+       System32 on Windows 10 and later. LOAD_LIBRARY_SEARCH_SYSTEM32
+       restricts the search to System32, blocking DLL search-order
+       hijacking from the application directory or PATH. */
+    dxgi_module = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    d3d12_module = LoadLibraryExW(L"d3d12.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    compiler_module =
+        LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (dxgi_module == NULL || d3d12_module == NULL || compiler_module == NULL) {
         goto done;
     }
@@ -810,9 +828,10 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     }
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, 2u, FC_D3D12_PARAM_COUNT, params,
                                                            0u);
+    /* (dim - 1) / group + 1 cannot overflow the way dim + group - 1 can. */
     ID3D12GraphicsCommandList_Dispatch(
-        list, (dst->width + FC_D3D12_THREADGROUP - 1u) / FC_D3D12_THREADGROUP,
-        (dst->height + FC_D3D12_THREADGROUP - 1u) / FC_D3D12_THREADGROUP, 1u);
+        list, (dst->width - 1u) / FC_D3D12_THREADGROUP + 1u,
+        (dst->height - 1u) / FC_D3D12_THREADGROUP + 1u, 1u);
 
     {
         D3D12_RESOURCE_BARRIER barrier;
@@ -839,15 +858,47 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
     if (FAILED(hr)) {
         goto done;
     }
-    while (ID3D12Fence_GetCompletedValue(fence) < (UINT64)1) {
-        DWORD wait_result = WAIT_FAILED;
+    /* Bounded wait on fence value 1. The event wait runs in short
+       slices against a deadline so a hung GPU cannot block the caller
+       forever; expiry falls through to FC_ERR_UNSUPPORTED (CPU
+       fallback) with submitted still set, so the DLL handles stay
+       loaded. A completed value of UINT64_MAX is the device-removed
+       sentinel, not success, and a removed device is also rejected
+       through GetDeviceRemovedReason before the readback is mapped. */
+    {
+        uint64_t completed = ID3D12Fence_GetCompletedValue(fence);
+        /* DWORD tick subtraction stays correct across the 49-day wrap
+           for any interval far below 2^31 ms, which 30 s is. */
+        DWORD start_ms = GetTickCount();
 
-        hr = ID3D12Fence_SetEventOnCompletion(fence, (UINT64)1, event);
-        if (FAILED(hr)) {
-            goto done;
+        if (completed < (UINT64)1) {
+            hr = ID3D12Fence_SetEventOnCompletion(fence, (UINT64)1, event);
+            if (FAILED(hr)) {
+                goto done;
+            }
+            while (completed < (UINT64)1) {
+                DWORD elapsed_ms = GetTickCount() - start_ms;
+                DWORD slice_ms;
+                DWORD wait_result;
+
+                if (elapsed_ms >= (DWORD)FC_D3D12_FENCE_TIMEOUT_MS) {
+                    goto done;
+                }
+                slice_ms = (DWORD)FC_D3D12_FENCE_TIMEOUT_MS - elapsed_ms >
+                                   (DWORD)FC_D3D12_FENCE_POLL_MS
+                               ? (DWORD)FC_D3D12_FENCE_POLL_MS
+                               : (DWORD)FC_D3D12_FENCE_TIMEOUT_MS - elapsed_ms;
+                wait_result = WaitForSingleObject(event, slice_ms);
+                if (wait_result == WAIT_FAILED) {
+                    goto done;
+                }
+                if (wait_result != WAIT_OBJECT_0 && wait_result != WAIT_TIMEOUT) {
+                    goto done;
+                }
+                completed = ID3D12Fence_GetCompletedValue(fence);
+            }
         }
-        wait_result = WaitForSingleObject(event, INFINITE);
-        if (wait_result != WAIT_OBJECT_0) {
+        if (completed == UINT64_MAX || FAILED(ID3D12Device_GetDeviceRemovedReason(device))) {
             goto done;
         }
     }

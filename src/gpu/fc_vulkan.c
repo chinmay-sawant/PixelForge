@@ -20,8 +20,8 @@ typedef struct {
 
 #if defined(FC_GPU_ENABLED) && !defined(__APPLE__)
 
-/* Loader shim: keeps <dlfcn.h> off Windows and LoadLibraryA off POSIX,
-   so this file never needs a link-time Vulkan dependency. */
+/* Loader shim: keeps <dlfcn.h> off Windows and the Windows loader off
+   POSIX, so this file never needs a link-time Vulkan dependency. */
 #if defined(_WIN32)
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -31,9 +31,36 @@ typedef struct {
 
 #define FC_VK_LIBRARY_NAME "vulkan-1.dll"
 
+/* vulkan-1.dll is an inbox DLL in System32 on Windows 10 and later, so
+   LOAD_LIBRARY_SEARCH_SYSTEM32 finds it there and nowhere else. That
+   blocks DLL search-order hijacking from the application directory or
+   PATH, which a plain LoadLibraryA of an unqualified name allows.
+   Names longer than the buffer, non-ASCII names, and names carrying a
+   path separator or drive colon are rejected. */
+static HMODULE fc_vk_load_system32(const char *ascii_name)
+{
+    WCHAR wide[MAX_PATH];
+    size_t i = 0;
+
+    if (ascii_name == NULL) {
+        return NULL;
+    }
+    for (i = 0; ascii_name[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)ascii_name[i];
+
+        if (i >= (size_t)MAX_PATH - 1u || c > 127u || c == (unsigned char)'\\' ||
+            c == (unsigned char)'/' || c == (unsigned char)':') {
+            return NULL;
+        }
+        wide[i] = (WCHAR)c;
+    }
+    wide[i] = L'\0';
+    return LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
 static void *fc_vk_dlopen(const char *path)
 {
-    return (void *)LoadLibraryA(path);
+    return (void *)fc_vk_load_system32(path);
 }
 
 static void *fc_vk_dlsym(void *handle, const char *name)

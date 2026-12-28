@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "fc_error.h"
+#include "fc_image.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -59,6 +60,52 @@ typedef struct {
 fc_status_t fc_h264_p_probe_first_row(const uint8_t *data, size_t len, const uint8_t *codec_private,
                                       size_t cp_len, fc_h264_mv_t *out_mvs, uint32_t max_mvs,
                                       uint32_t *out_count);
+
+/* Stateful CAVLC P-frame decoder (no deblocking).
+ *
+ * The state keeps the SPS/PPS parsed so far, a ring of up to 16
+ * previously decoded pictures as coded-size YCbCr planes (newest
+ * first, bounded by the SPS max_num_ref_frames sliding window;
+ * list 0 without reordering is frame_num-descending), and
+ * frame_num/POC tracking.
+ * Each call decodes one access unit (Annex B, or AVCC using
+ * codec_private SPS/PPS when present) and returns the picture as
+ * RGB24 in *out (caller destroys it with fc_image_destroy):
+ *
+ *  - An AU whose slices are all I slices is decoded through the
+ *    intra decoder fc_h264_decode_frame (included in this TU under
+ *    a renamed symbol, see fc_h264_p.c) and the resulting RGB image
+ *    is converted back to YCbCr planes (BT.601 limited-range
+ *    integer approximation, or full-range when the SPS says so) to
+ *    become the reference. That RGB round trip differs slightly
+ *    from the encoder's original YUV reference, so P pictures drift
+ *    a little versus a native YUV reference (measured in the test).
+ *  - An AU whose slices are all P slices is decoded here: full
+ *    macroblock rows, P_Skip / 16x16 / 16x8 / 8x16 / 8x8
+ *    sub-partitions, intra macroblocks inside the P slice, luma
+ *    6-tap half-pel and 8-tap quarter-pel motion compensation,
+ *    chroma bilinear eighth-pel compensation, CAVLC residual
+ *    reconstruction (dequantisation with the flat scaling list,
+ *    4x4 inverse transform). The result replaces the reference.
+ *    frame_num must be the previous frame's +1 (modulo the SPS
+ *    wrap), otherwise FC_ERR_INVALID_FORMAT and the reference is
+ *    dropped (resynchronise at the next I picture).
+ *
+ * Unsupported cases return FC_ERR_UNSUPPORTED: CABAC streams,
+ * weighted prediction (pps weighted_pred_flag), deblocking enabled
+ * in the slice header (disable idc != 1; encode fixtures with
+ * x264 no-deblock), custom scaling lists in the SPS/PPS,
+ * transform_8x8_mode, reference list reordering, adaptive memory
+ * management, a ref_idx past the retained ring, mixed I/P access
+ * units, B/SP/SI slices, and field pictures. On any decode error
+ * *out is NULL and the retained references are dropped. */
+typedef struct fc_h264_decoder_state fc_h264_decoder_state_t;
+
+fc_h264_decoder_state_t *fc_h264_decoder_create(void);
+void fc_h264_decoder_destroy(fc_h264_decoder_state_t *state);
+fc_status_t fc_h264_decode_frame_with_ref(fc_h264_decoder_state_t *state, const uint8_t *data,
+                                          size_t len, const uint8_t *codec_private, size_t cp_len,
+                                          fc_image_t **out);
 
 #ifdef __cplusplus
 }

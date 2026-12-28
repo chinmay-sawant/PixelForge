@@ -97,6 +97,43 @@ if(_fc_sanitizers)
 endif()
 
 # ---------------------------------------------------------------------------
+# Hardening probes (security fix #14, wave 8)
+# Flags are added only when a check_* probe passes, so compilers or
+# platforms without support skip them instead of failing the build.
+# fc_apply_hardening() and fc_apply_hardening_exe() below are the only
+# consumers of the FC_HAS_* results set here.
+# ---------------------------------------------------------------------------
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Do not preset the FC_HAS_* results: check_* only runs when the result
+# variable is undefined, and reads as false while it stays undefined on
+# platforms where a probe is skipped.
+
+if(MSVC)
+    # /GS is per-target in fc_apply_hardening(). ASLR/NX link flags are
+    # directory-wide here so every executable defined later gets them.
+    # The static library ignores link options.
+    add_link_options(/DYNAMICBASE /NXCOMPAT)
+elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag("-fstack-protector-strong" FC_HAS_STACK_PROTECTOR_STRONG)
+    check_c_compiler_flag("-fstack-clash-protection" FC_HAS_STACK_CLASH_PROTECTION)
+
+    # macOS and Windows linkers do not accept GNU ld -z / -pie flags the
+    # same way, so restrict those probes to other Unix (ELF) platforms.
+    # check_linker_flag() needs CMake 3.18; older versions just skip the
+    # linker hardening flags. (check_c_linker_flag() only exists in
+    # CMake 3.25+, so use the language form that works on 3.18+.)
+    if(NOT APPLE AND NOT WIN32 AND NOT CMAKE_VERSION VERSION_LESS "3.18")
+        include(CheckLinkerFlag)
+        check_linker_flag(C "-pie" FC_HAS_LINK_PIE)
+        check_linker_flag(C "-Wl,-z,relro" FC_HAS_LINK_RELRO)
+        check_linker_flag(C "-Wl,-z,now" FC_HAS_LINK_NOW)
+        check_linker_flag(C "-Wl,-z,noexecstack" FC_HAS_LINK_NOEXECSTACK)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 function(fc_apply_warnings target)
@@ -130,9 +167,54 @@ function(fc_apply_sanitizers target)
     endif()
 endfunction()
 
+# Hardening compile flags (see the probe section above).
+function(fc_apply_hardening target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /GS)
+    elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        if(FC_HAS_STACK_PROTECTOR_STRONG)
+            target_compile_options(${target} PRIVATE -fstack-protector-strong)
+        endif()
+        if(FC_HAS_STACK_CLASH_PROTECTION)
+            target_compile_options(${target} PRIVATE -fstack-clash-protection)
+        endif()
+        # _FORTIFY_SOURCE needs optimization, so gate it to optimized
+        # configs. This also covers multi-config generators where
+        # CMAKE_BUILD_TYPE is empty. -U first clears any fortify level
+        # the compiler spec may inject by default (some distros use 3).
+        target_compile_options(${target} PRIVATE
+            "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE>"
+            "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-D_FORTIFY_SOURCE=2>")
+    endif()
+endfunction()
+
+# Hardening link flags for executables only. MSVC executables get
+# /DYNAMICBASE and /NXCOMPAT from add_link_options() in the probe section.
+function(fc_apply_hardening_exe target)
+    if(NOT MSVC AND NOT APPLE AND NOT WIN32 AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        if(FC_HAS_LINK_PIE)
+            target_link_options(${target} PRIVATE -pie)
+        endif()
+        if(FC_HAS_LINK_RELRO)
+            target_link_options(${target} PRIVATE -Wl,-z,relro)
+        endif()
+        if(FC_HAS_LINK_NOW)
+            target_link_options(${target} PRIVATE -Wl,-z,now)
+        endif()
+        if(FC_HAS_LINK_NOEXECSTACK)
+            target_link_options(${target} PRIVATE -Wl,-z,noexecstack)
+        endif()
+    endif()
+endfunction()
+
 function(fc_apply_common target)
     fc_apply_warnings(${target})
     fc_apply_sanitizers(${target})
+    fc_apply_hardening(${target})
+    get_target_property(_fc_target_type ${target} TYPE)
+    if(_fc_target_type STREQUAL "EXECUTABLE")
+        fc_apply_hardening_exe(${target})
+    endif()
     if(UNIX)
         target_link_libraries(${target} PRIVATE m)
     endif()
@@ -287,6 +369,10 @@ if(FC_BUILD_FUZZ)
         add_executable(${_target} "${_fuzz_source}")
         target_link_libraries(${_target} PRIVATE framecore)
         fc_apply_warnings(${_target})
+        # Fuzz targets skip fc_apply_common (sanitizer flags differ), but
+        # hardening compile/link flags still apply.
+        fc_apply_hardening(${_target})
+        fc_apply_hardening_exe(${_target})
         target_compile_options(${_target} PRIVATE -fsanitize=fuzzer,address)
         target_link_options(${_target} PRIVATE -fsanitize=fuzzer,address)
         if(UNIX)

@@ -282,6 +282,11 @@ static fc_status_t fc_container_wrap(const uint8_t *data, size_t len, int data_o
 
     container = fc_mem_calloc(NULL, 1u, sizeof(*container));
     if (container == NULL) {
+        /* Owned data transfers to wrap on entry, so freeing it here leaves
+           exactly one owner on every failure path (see fc_container_open_file). */
+        if (data_owned != 0) {
+            fc_mem_free(NULL, (void *)data);
+        }
         return FC_ERR_OOM;
     }
     container->data = data;
@@ -369,7 +374,8 @@ fc_status_t fc_container_open_file(const char *path, fc_container_t **out)
     }
     /* Owned: the buffer bytes move into the container (data_owned) and are
        freed by fc_container_close, so fc_buffer_free must not run here.
-       fc_container_wrap frees them itself on a parse error. */
+       fc_container_wrap frees them itself on any failure (allocation or
+       parse), so the failure return below must not free them again. */
     st = fc_container_wrap(buf.data, buf.len, 1, out);
     if (st != FC_OK) {
         return st;

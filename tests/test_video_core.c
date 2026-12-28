@@ -329,6 +329,46 @@ static void test_av_sync(void)
           "video_time subtraction overflow");
 }
 
+/* Regression (#19): fc_container_open_file hands its read buffer to
+   fc_container_wrap with data_owned=1. On a parse failure wrap must free the
+   buffer itself (and open_file must not free it again), so the fc_mem
+   baseline must be unchanged and *out NULL. OOM of the container allocation
+   inside wrap cannot be injected through the public API (fc_mem_alloc(NULL)
+   uses the default allocator), so that path is covered by an external
+   malloc-failure harness; these cases pin the owned parse-failure path. */
+static void test_open_file_owned_parse_failure_no_leak(void)
+{
+    static const uint8_t garbage[16] = {0xDEu, 0xADu, 0xBEu, 0xEFu, 0x00u, 0x01u, 0x02u, 0x03u,
+                                        0x04u, 0x05u, 0x06u, 0x07u, 0x08u, 0x09u, 0x0Au, 0x0Bu};
+    /* RIFF/AVI magic only: sniffed as AVI, then the parser fails (no hdrl). */
+    static const uint8_t truncated_avi[12] = {'R', 'I', 'F', 'F', 0x04u, 0x00u,
+                                              0x00u, 0x00u, 'A', 'V', 'I', ' '};
+    const char *paths[3] = {"/tmp/fc_video_core_owned_garbage.bin",
+                            "/tmp/fc_video_core_owned_trunc.avi", "/tmp/fc_video_core_owned_empty.bin"};
+    const uint8_t *blobs[3] = {garbage, truncated_avi, garbage};
+    const size_t lens[3] = {sizeof(garbage), sizeof(truncated_avi), 0u};
+    int k = 0;
+
+    for (k = 0; k < 3; k++) {
+        fc_mem_stats_t before;
+        fc_container_t *container = (fc_container_t *)(uintptr_t)0x1;
+        FILE *f = fopen(paths[k], "wb");
+
+        CHECK(f != NULL, "owned-failure fixture file created");
+        if (f == NULL) {
+            continue;
+        }
+        CHECK((lens[k] == 0u || fwrite(blobs[k], 1, lens[k], f) == lens[k]) && fclose(f) == 0,
+              "owned-failure fixture written");
+        fc_mem_get_stats(&before);
+        CHECK(fc_container_open_file(paths[k], &container) != FC_OK,
+              "open_file rejects unparseable file (owned path)");
+        CHECK(container == NULL, "rejected owned open_file sets *out to NULL");
+        CHECK(mem_balanced(&before), "owned parse-failure path leaves no allocations behind");
+        remove(paths[k]);
+    }
+}
+
 int main(void)
 {
     test_parsed_model();
@@ -338,6 +378,7 @@ int main(void)
     test_container_success_if_parser_accepts();
     test_container_rejects();
     test_open_file();
+    test_open_file_owned_parse_failure_no_leak();
     test_av_sync();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);

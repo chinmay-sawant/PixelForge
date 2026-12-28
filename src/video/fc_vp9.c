@@ -27,6 +27,9 @@ static fc_status_t fc_vp9_read_bits(fc_vp9_bit_reader_t *br, uint32_t nbits, uin
     if (nbits > 32u) {
         return FC_ERR_INVALID_ARG;
     }
+    if (br->len > SIZE_MAX / 8u) {
+        return FC_ERR_TRUNCATED; /* len * 8 would wrap on 32-bit size_t */
+    }
     if (br->bit_pos > br->len * 8u || (size_t)nbits > br->len * 8u - br->bit_pos) {
         return FC_ERR_TRUNCATED;
     }

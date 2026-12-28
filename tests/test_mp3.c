@@ -2906,6 +2906,15 @@ int main(void)
               "NULL out rejected");
         check(fc_mp3_probe(NULL, 0u, &info, NULL) == FC_ERR_INVALID_ARG,
               "probe NULL data rejected");
+        {
+            fc_audio_metadata_t meta;
+            memset(&meta, 0, sizeof(meta));
+            memset(&info, 0xFF, sizeof(info));
+            check(fc_mp3_probe(NULL, 200u, &info, &meta) == FC_ERR_INVALID_ARG &&
+                      info.sample_rate == 0u && info.channels == 0u &&
+                      info.frames == 0u,
+                  "probe NULL data len 200 with meta rejected");
+        }
         check(fc_mp3_probe(g_mono1_mp3, sizeof(g_mono1_mp3), NULL, NULL) ==
                   FC_ERR_INVALID_ARG,
               "probe NULL out rejected");
@@ -3008,6 +3017,52 @@ int main(void)
               name);
         if (buf != NULL) {
             fc_audio_destroy(buf);
+        }
+    }
+
+    /* Reservoir compaction: 100 concatenated copies of the mono fixture
+     * decode cleanly. The scanner flags only the very first Xing frame,
+     * so the Xing frames of copies 2..100 decode as audio (one MPEG-1
+     * frame, 1152 samples each) and the LAME gapless trim (2142 samples
+     * of delay+padding in this fixture) is applied once to the whole
+     * stream. Expected length is derived from the single-copy decode
+     * done here at runtime. */
+    {
+        const size_t copies = 100u;
+        const uint64_t trim_samples = 2142u;
+        size_t total = sizeof(g_mono1_mp3) * copies;
+        uint8_t *big = (uint8_t *)malloc(total);
+        fc_audio_buffer_t *single = NULL;
+        fc_audio_buffer_t *joined = NULL;
+        fc_status_t ss = FC_ERR_INTERNAL, sj = FC_ERR_INTERNAL;
+        uint64_t expected = 0;
+        if (big != NULL) {
+            size_t i;
+            for (i = 0; i < copies; i++) {
+                memcpy(big + i * sizeof(g_mono1_mp3), g_mono1_mp3,
+                       sizeof(g_mono1_mp3));
+            }
+            ss = fc_mp3_decode(g_mono1_mp3, sizeof(g_mono1_mp3), &single);
+            sj = fc_mp3_decode(big, total, &joined);
+            free(big);
+            if (single != NULL) {
+                expected = (uint64_t)copies * single->frames +
+                           (uint64_t)(copies - 1u) * (1152u + trim_samples);
+            }
+        }
+        snprintf(name, sizeof(name),
+                 "reservoir 100x concat decode (single=%d joined=%d frames=%llu "
+                 "expected=%llu)",
+                 (int)ss, (int)sj, joined ? (unsigned long long)joined->frames : 0ULL,
+                 (unsigned long long)expected);
+        check(ss == FC_OK && sj == FC_OK && single != NULL && joined != NULL &&
+                  joined->frames == expected,
+              name);
+        if (single != NULL) {
+            fc_audio_destroy(single);
+        }
+        if (joined != NULL) {
+            fc_audio_destroy(joined);
         }
     }
 

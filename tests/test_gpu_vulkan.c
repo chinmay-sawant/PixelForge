@@ -388,6 +388,431 @@ static void run_error_cases(const fc_image_t *src)
     }
 }
 
+/* ---- Wave 7 deep validation (appended cases; see
+ * docs/GPU_VULKAN_KERNELS.md, "Wave 7 deep validation"). Exposure is
+ * through the fc_accel_* public API only. Expected dispatch, read from
+ * src/gpu/fc_vulkan_compute.c and src/gpu/fc_accel.c: the Vulkan entry
+ * accepts bilinear (support <= 32) and bicubic (support <= 16), blur
+ * radius 1..8 (radius 0 -> FC_ERR_UNSUPPORTED), converts every other
+ * valid input format to RGBA32 internally via fc_image_convert, and
+ * returns FC_ERR_UNSUPPORTED past the caps, which fc_accel_* turns
+ * into the CPU fallback. Cases therefore assert disjunctively
+ * (backend_used == CPU -> bitwise, == Vulkan -> maxdiff <= 2, via
+ * verify_result) except over-cap / radius-0 cases, which must report
+ * CPU in every build/host configuration. Sizes stay <= 256x256 so the
+ * lavapipe run stays bounded. */
+
+static int g_wave7_cases = 0;
+static int g_wave7_cpu_used = 0;
+static int g_wave7_vulkan_used = 0;
+static int g_wave7_maxdiff_vulkan = 0;
+static int g_wave7_maxdiff_cpu = 0;
+
+static void wave7_verify_result(const char *op_name, fc_device_backend_t backend_used,
+                                const fc_image_t *expected, const fc_image_t *got,
+                                const char *detail, int expect_cpu)
+{
+    char label[320];
+    int diff = max_channel_diff(expected, got);
+
+    g_wave7_cases++;
+    if (backend_used == FC_DEVICE_VULKAN) {
+        g_wave7_vulkan_used++;
+        if (diff > g_wave7_maxdiff_vulkan) {
+            g_wave7_maxdiff_vulkan = diff;
+        }
+    } else if (backend_used == FC_DEVICE_CPU) {
+        g_wave7_cpu_used++;
+        if (diff > g_wave7_maxdiff_cpu) {
+            g_wave7_maxdiff_cpu = diff;
+        }
+    }
+    verify_result(op_name, FC_DEVICE_VULKAN, backend_used, expected, got, detail);
+    if (expect_cpu) {
+        snprintf(label, sizeof(label), "wave7 %s: over-cap reports backend_used=cpu (got %s)",
+                 detail, fc_device_backend_name(backend_used));
+        check(backend_used == FC_DEVICE_CPU, label);
+    } else {
+        snprintf(label, sizeof(label),
+                 "wave7 %s: backend_used is vulkan-or-cpu (got %s)", detail,
+                 fc_device_backend_name(backend_used));
+        check(backend_used == FC_DEVICE_VULKAN || backend_used == FC_DEVICE_CPU, label);
+    }
+}
+
+typedef fc_image_t *(*wave7_make_fn)(uint32_t width, uint32_t height);
+
+static fc_image_t *wave7_make_gradient_rgba(uint32_t width, uint32_t height)
+{
+    fc_image_t *image = NULL;
+    uint32_t x;
+    uint32_t y;
+
+    if (fc_image_create(width, height, FC_PIXFMT_RGBA32, &image) != FC_OK || image == NULL) {
+        fc_image_destroy(image);
+        return NULL;
+    }
+    for (y = 0; y < height; y++) {
+        for (x = 0; x < width; x++) {
+            if (fc_image_set_pixel(image, x, y, pattern_pixel(x, y)) != FC_OK) {
+                fc_image_destroy(image);
+                return NULL;
+            }
+        }
+    }
+    return image;
+}
+
+static fc_image_t *wave7_make_checker_rgb24(uint32_t width, uint32_t height)
+{
+    fc_image_t *image = NULL;
+    uint32_t x;
+    uint32_t y;
+
+    if (fc_image_create(width, height, FC_PIXFMT_RGB24, &image) != FC_OK || image == NULL ||
+        image->data == NULL) {
+        fc_image_destroy(image);
+        return NULL;
+    }
+    for (y = 0; y < height; y++) {
+        for (x = 0; x < width; x++) {
+            uint8_t *px = image->data + (size_t)y * image->stride + (size_t)x * 3u;
+            int light = (int)(((x / 8u) + (y / 8u)) & 1u);
+            px[0] = (uint8_t)(light ? 235 : 25);
+            px[1] = (uint8_t)(light ? 45 : 55);
+            px[2] = (uint8_t)(light ? 75 : 205);
+        }
+    }
+    return image;
+}
+
+static fc_image_t *wave7_make_generic(uint32_t width, uint32_t height, fc_pixel_format_t format)
+{
+    fc_image_t *image = NULL;
+    uint32_t x;
+    uint32_t y;
+    int bpp = fc_image_bits_per_pixel(format) / 8;
+
+    if (bpp <= 0) {
+        return NULL;
+    }
+    if (fc_image_create(width, height, format, &image) != FC_OK || image == NULL ||
+        image->data == NULL) {
+        fc_image_destroy(image);
+        return NULL;
+    }
+    for (y = 0; y < height; y++) {
+        for (x = 0; x < width; x++) {
+            uint8_t *px = image->data + (size_t)y * image->stride + (size_t)x * (size_t)bpp;
+            int c;
+            for (c = 0; c < bpp; c++) {
+                px[c] = (uint8_t)((x * 37u + y * 61u + (uint32_t)c * 101u + 13u) & 0xffu);
+            }
+        }
+    }
+    return image;
+}
+
+typedef struct {
+    const char *name;
+    wave7_make_fn make;
+} wave7_pattern_entry_t;
+
+typedef struct {
+    const char *label;
+    uint32_t sw;
+    uint32_t sh;
+    uint32_t dw;
+    uint32_t dh;
+} wave7_size_t;
+
+typedef struct {
+    const char *name;
+    fc_resize_filter_t filter;
+    double max_support;
+} wave7_filter_entry_t;
+
+static void run_wave7_resize_cases(void)
+{
+    static const wave7_pattern_entry_t patterns[] = {
+        {"gradientRGBA", wave7_make_gradient_rgba},
+        {"checkerRGB24", wave7_make_checker_rgb24},
+    };
+    static const wave7_size_t sizes[] = {
+        {"1x1->1x1", 1u, 1u, 1u, 1u},       {"1x1->7x5", 1u, 1u, 7u, 5u},
+        {"7x5->1x1", 7u, 5u, 1u, 1u},       {"255x3->3x255", 255u, 3u, 3u, 255u},
+        {"256x256->255x255", 256u, 256u, 255u, 255u},
+        {"64x64->63x65", 64u, 64u, 63u, 65u},
+    };
+    static const wave7_filter_entry_t filters[] = {
+        {"bilinear", FC_RESIZE_BILINEAR, 32.0},
+        {"bicubic", FC_RESIZE_BICUBIC, 16.0},
+    };
+    size_t p;
+    size_t s;
+    size_t f;
+
+    for (p = 0; p < sizeof(patterns) / sizeof(patterns[0]); p++) {
+        for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+            fc_image_t *src = patterns[p].make(sizes[s].sw, sizes[s].sh);
+            char label[256];
+
+            snprintf(label, sizeof(label), "wave7 create %s %ux%u source", patterns[p].name,
+                     (unsigned)sizes[s].sw, (unsigned)sizes[s].sh);
+            check(src != NULL, label);
+            if (src == NULL) {
+                continue;
+            }
+            for (f = 0; f < sizeof(filters) / sizeof(filters[0]); f++) {
+                fc_image_t *expected = NULL;
+                fc_image_t *got = NULL;
+                fc_device_backend_t used = kUnknownBackend;
+                fc_status_t plain_status;
+                fc_status_t accel_status;
+                char detail[192];
+                double scale_x = (double)sizes[s].sw / (double)sizes[s].dw;
+                double scale_y = (double)sizes[s].sh / (double)sizes[s].dh;
+                int expect_cpu;
+
+                if (scale_x < 1.0) {
+                    scale_x = 1.0;
+                }
+                if (scale_y < 1.0) {
+                    scale_y = 1.0;
+                }
+                expect_cpu = scale_x > filters[f].max_support || scale_y > filters[f].max_support;
+
+                snprintf(detail, sizeof(detail), "wave7 resize src=%s %s filter=%s expect=%s",
+                         patterns[p].name, sizes[s].label, filters[f].name,
+                         expect_cpu ? "cpu" : "vulkan-or-cpu");
+
+                plain_status =
+                    fc_image_resize(src, sizes[s].dw, sizes[s].dh, filters[f].filter, &expected);
+                snprintf(label, sizeof(label), "VULKAN resize %s: plain resize succeeds", detail);
+                check(plain_status == FC_OK && expected != NULL, label);
+                if (plain_status != FC_OK || expected == NULL) {
+                    fc_image_destroy(expected);
+                    continue;
+                }
+                accel_status = fc_accel_resize(src, sizes[s].dw, sizes[s].dh, filters[f].filter,
+                                               FC_DEVICE_VULKAN, &got, &used);
+                snprintf(label, sizeof(label), "VULKAN resize %s: accel resize succeeds", detail);
+                check(accel_status == FC_OK && got != NULL, label);
+                if (accel_status == FC_OK && got != NULL) {
+                    wave7_verify_result("resize", used, expected, got, detail, expect_cpu);
+                }
+                fc_image_destroy(expected);
+                fc_image_destroy(got);
+            }
+            fc_image_destroy(src);
+        }
+    }
+}
+
+static void run_wave7_blur_cases(void)
+{
+    static const uint32_t radii[] = {0u, 1u, 8u};
+    fc_image_t *src = wave7_make_gradient_rgba(100u, 100u);
+    size_t r;
+
+    check(src != NULL, "wave7 create gradientRGBA 100x100 blur source");
+    if (src == NULL) {
+        return;
+    }
+    for (r = 0; r < sizeof(radii) / sizeof(radii[0]); r++) {
+        fc_image_t *expected = NULL;
+        fc_image_t *got = NULL;
+        fc_device_backend_t used = kUnknownBackend;
+        fc_status_t plain_status;
+        fc_status_t accel_status;
+        char detail[160];
+        char label[256];
+        int expect_cpu = radii[r] == 0u;
+
+        snprintf(detail, sizeof(detail),
+                 "wave7 box_blur src=gradientRGBA 100x100 radius=%u expect=%s",
+                 (unsigned)radii[r], expect_cpu ? "cpu" : "vulkan-or-cpu");
+        plain_status = fc_image_box_blur(src, radii[r], &expected);
+        snprintf(label, sizeof(label), "VULKAN box_blur %s: plain blur succeeds", detail);
+        check(plain_status == FC_OK && expected != NULL, label);
+        if (plain_status != FC_OK || expected == NULL) {
+            fc_image_destroy(expected);
+            continue;
+        }
+        accel_status = fc_accel_box_blur(src, radii[r], FC_DEVICE_VULKAN, &got, &used);
+        snprintf(label, sizeof(label), "VULKAN box_blur %s: accel blur succeeds", detail);
+        check(accel_status == FC_OK && got != NULL, label);
+        if (accel_status == FC_OK && got != NULL) {
+            wave7_verify_result("box_blur", used, expected, got, detail, expect_cpu);
+        }
+        fc_image_destroy(expected);
+        fc_image_destroy(got);
+    }
+    fc_image_destroy(src);
+}
+
+static void run_wave7_format_cases(void)
+{
+    static const struct {
+        const char *label;
+        fc_pixel_format_t format;
+    } formats[] = {
+        {"GRAY8", FC_PIXFMT_GRAY8},
+        {"RGB24", FC_PIXFMT_RGB24},
+        {"BGRA32", FC_PIXFMT_BGRA32},
+        {"GRAY_ALPHA8", FC_PIXFMT_GRAY_ALPHA8},
+    };
+    size_t f;
+
+    for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+        fc_image_t *src = wave7_make_generic(31u, 17u, formats[f].format);
+        fc_image_t *expected = NULL;
+        fc_image_t *got = NULL;
+        fc_device_backend_t used = kUnknownBackend;
+        fc_status_t plain_status;
+        fc_status_t accel_status;
+        char detail[160];
+        char label[256];
+
+        check(src != NULL, "wave7 create format-sweep source");
+        if (src == NULL) {
+            continue;
+        }
+        snprintf(detail, sizeof(detail),
+                 "wave7 resize src=%s 31x17->13x9 filter=bilinear expect=vulkan-or-cpu",
+                 formats[f].label);
+        plain_status = fc_image_resize(src, 13u, 9u, FC_RESIZE_BILINEAR, &expected);
+        snprintf(label, sizeof(label), "VULKAN resize %s: plain resize succeeds", detail);
+        check(plain_status == FC_OK && expected != NULL, label);
+        if (plain_status == FC_OK && expected != NULL) {
+            accel_status = fc_accel_resize(src, 13u, 9u, FC_RESIZE_BILINEAR, FC_DEVICE_VULKAN,
+                                           &got, &used);
+            snprintf(label, sizeof(label), "VULKAN resize %s: accel resize succeeds", detail);
+            check(accel_status == FC_OK && got != NULL, label);
+            if (accel_status == FC_OK && got != NULL) {
+                wave7_verify_result("resize", used, expected, got, detail, 0);
+            }
+        }
+        fc_image_destroy(expected);
+        fc_image_destroy(got);
+        expected = NULL;
+        got = NULL;
+
+        snprintf(detail, sizeof(detail),
+                 "wave7 box_blur src=%s 31x17 radius=2 expect=vulkan-or-cpu", formats[f].label);
+        plain_status = fc_image_box_blur(src, 2u, &expected);
+        snprintf(label, sizeof(label), "VULKAN box_blur %s: plain blur succeeds", detail);
+        check(plain_status == FC_OK && expected != NULL, label);
+        if (plain_status == FC_OK && expected != NULL) {
+            used = kUnknownBackend;
+            accel_status = fc_accel_box_blur(src, 2u, FC_DEVICE_VULKAN, &got, &used);
+            snprintf(label, sizeof(label), "VULKAN box_blur %s: accel blur succeeds", detail);
+            check(accel_status == FC_OK && got != NULL, label);
+            if (accel_status == FC_OK && got != NULL) {
+                wave7_verify_result("box_blur", used, expected, got, detail, 0);
+            }
+        }
+        fc_image_destroy(expected);
+        fc_image_destroy(got);
+        fc_image_destroy(src);
+    }
+}
+
+static void run_wave7_error_cases(const fc_image_t *src)
+{
+    static const fc_device_backend_t requested_backends[] = {FC_DEVICE_CPU, FC_DEVICE_VULKAN};
+    size_t b;
+
+    for (b = 0; b < sizeof(requested_backends) / sizeof(requested_backends[0]); b++) {
+        fc_device_backend_t requested = requested_backends[b];
+        const char *who = requested_label(requested);
+        char label[192];
+        fc_image_t *out = NULL;
+        fc_device_backend_t used = FC_DEVICE_VAAPI;
+        fc_status_t plain_status;
+        fc_status_t accel_status;
+
+        out = kSentinel;
+        plain_status = fc_image_resize(src, 13u, 9u, (fc_resize_filter_t)99, &out);
+        out = kSentinel;
+        used = FC_DEVICE_VAAPI;
+        accel_status = fc_accel_resize(src, 13u, 9u, (fc_resize_filter_t)99, requested, &out,
+                                       &used);
+        snprintf(label, sizeof(label), "%s wave7 resize invalid filter 99", who);
+        check_error_case(label, plain_status, accel_status, out, used);
+        if (out != NULL && out != kSentinel) {
+            fc_image_destroy(out);
+        }
+
+        out = kSentinel;
+        plain_status = fc_image_resize(NULL, 13u, 9u, FC_RESIZE_BICUBIC, &out);
+        out = kSentinel;
+        used = FC_DEVICE_VAAPI;
+        accel_status =
+            fc_accel_resize(NULL, 13u, 9u, FC_RESIZE_BICUBIC, requested, &out, &used);
+        snprintf(label, sizeof(label), "%s wave7 resize NULL src bicubic", who);
+        check_error_case(label, plain_status, accel_status, out, used);
+        if (out != NULL && out != kSentinel) {
+            fc_image_destroy(out);
+        }
+
+        out = kSentinel;
+        plain_status = fc_image_resize(src, 0u, 9u, FC_RESIZE_BICUBIC, &out);
+        out = kSentinel;
+        used = FC_DEVICE_VAAPI;
+        accel_status =
+            fc_accel_resize(src, 0u, 9u, FC_RESIZE_BICUBIC, requested, &out, &used);
+        snprintf(label, sizeof(label), "%s wave7 resize zero width bicubic", who);
+        check_error_case(label, plain_status, accel_status, out, used);
+        if (out != NULL && out != kSentinel) {
+            fc_image_destroy(out);
+        }
+
+        out = kSentinel;
+        plain_status = fc_image_resize(src, 13u, 0u, FC_RESIZE_BICUBIC, &out);
+        out = kSentinel;
+        used = FC_DEVICE_VAAPI;
+        accel_status =
+            fc_accel_resize(src, 13u, 0u, FC_RESIZE_BICUBIC, requested, &out, &used);
+        snprintf(label, sizeof(label), "%s wave7 resize zero height bicubic", who);
+        check_error_case(label, plain_status, accel_status, out, used);
+        if (out != NULL && out != kSentinel) {
+            fc_image_destroy(out);
+        }
+
+        out = kSentinel;
+        plain_status = fc_image_box_blur(NULL, 8u, &out);
+        out = kSentinel;
+        used = FC_DEVICE_VAAPI;
+        accel_status = fc_accel_box_blur(NULL, 8u, requested, &out, &used);
+        snprintf(label, sizeof(label), "%s wave7 box_blur NULL src radius=8", who);
+        check_error_case(label, plain_status, accel_status, out, used);
+        if (out != NULL && out != kSentinel) {
+            fc_image_destroy(out);
+        }
+    }
+}
+
+static void run_wave7_cases(void)
+{
+    fc_image_t *src = NULL;
+
+    printf("\n== WAVE7 deep validation ==\n");
+    run_wave7_resize_cases();
+    run_wave7_blur_cases();
+    run_wave7_format_cases();
+    check(fc_image_create(8u, 8u, FC_PIXFMT_RGBA32, &src) == FC_OK && src != NULL,
+          "wave7 create source for error cases");
+    if (src != NULL) {
+        run_wave7_error_cases(src);
+        fc_image_destroy(src);
+    }
+    printf("WAVE7-SUMMARY cases=%d cpu_used=%d vulkan_used=%d maxdiff_vulkan=%d "
+           "maxdiff_cpu=%d\n",
+           g_wave7_cases, g_wave7_cpu_used, g_wave7_vulkan_used, g_wave7_maxdiff_vulkan,
+           g_wave7_maxdiff_cpu);
+}
+
 int main(void)
 {
     static const pattern_t patterns[] = {
@@ -459,6 +884,11 @@ int main(void)
             fc_image_destroy(src);
         }
     }
+
+    /* Wave 7 deep validation: edge sizes/aspect ratios, blur cap
+     * boundary, format sweep and invalid-filter error path. Runs before
+     * the pool shutdown / leak check below. */
+    run_wave7_cases();
 
     /* Consistency: a Vulkan result with no available Vulkan device in
      * the enumeration would mean backend_used does not describe reality. */

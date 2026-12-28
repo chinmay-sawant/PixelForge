@@ -257,6 +257,32 @@ fc_status_t fc_bmp_encode(const fc_image_t *image, fc_buffer_t *out)
         return FC_ERR_INVALID_ARG;
     }
 
+    /* The row loop below reads stride*(height-1)+row_bytes bytes; reject a
+     * hand-built image whose data_size cannot cover them before any read
+     * (including inside fc_image_convert). */
+    {
+        size_t packed_row = 0;
+        size_t tail = 0;
+        size_t needed = 0;
+        fc_status_t vst = fc_image_stride_for_width(image->width, image->format, &packed_row);
+        if (vst != FC_OK) {
+            return vst;
+        }
+        if (image->height > 0u) {
+            vst = fc_checked_mul_size(image->stride, (size_t)(image->height - 1u), &tail);
+            if (vst != FC_OK) {
+                return vst;
+            }
+            vst = fc_checked_add_size(tail, packed_row, &needed);
+            if (vst != FC_OK) {
+                return vst;
+            }
+            if (image->data_size < needed) {
+                return FC_ERR_INVALID_ARG;
+            }
+        }
+    }
+
     int has_alpha = (image->format == FC_PIXFMT_RGBA32 || image->format == FC_PIXFMT_BGRA32);
     fc_pixel_format_t target = has_alpha ? FC_PIXFMT_BGRA32 : FC_PIXFMT_BGR24;
     uint16_t bpp = has_alpha ? 32u : 24u;

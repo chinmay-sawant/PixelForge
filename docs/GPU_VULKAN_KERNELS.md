@@ -973,3 +973,72 @@ missing), explicit `(void *)` casts at the copy/free sites,
 the known-size memset/memcpy/fprintf calls, following the convention
 in `fc_vulkan.c`. A GPU-off compile of the file (`-Werror` with the
 project warning set) also passes.
+
+## Wave 7 deep validation
+
+Appended cases in `tests/test_gpu_vulkan.c` (public `fc_accel_*` API
+only; the wave-6 `verify_result` rule reused — `backend_used=cpu`
+requires bitwise equality with the plain API, `backend_used=vulkan`
+requires max per-channel diff <= 2 — plus a strict CPU expectation
+where the entry's caps make Vulkan impossible in any configuration:
+bilinear support > 32, bicubic support > 16, blur radius 0). All
+images are <= 256x256. 35 success cases and 10 error cases:
+
+- Resize, bilinear + bicubic (support read from
+  `fc_gpu_vulkan_resize`: `max(src/dst, 1)` per axis vs the 32/16
+  caps), on gradient RGBA32 and checkerboard RGB24 sources, sizes
+  1x1->1x1, 1x1->7x5, 7x5->1x1, 255x3->3x255, 256x256->255x255 and
+  64x64->63x65 (24 cases). The 255x3->3x255 case has scale_x = 85,
+  over both caps, so all four of its cases must (and do) report CPU.
+- Box blur on a 100x100 gradient RGBA32 source at radius 0, 1 and
+  8 — 8 is the unrolled tap cap (`FC_VKC_MAX_BLUR_RADIUS`); radius 0
+  must report CPU (3 cases).
+- Format sweep on 31x17 sources: GRAY8, RGB24, BGRA32 and
+  GRAY_ALPHA8, each with a bilinear resize to 13x9 and a box blur at
+  radius 2 (8 cases). The entry converts these to RGBA32 internally
+  (`fc_vkc_to_rgba32`/`fc_image_convert`), so the disjunctive
+  assertion applies.
+- Error paths (each requested as both CPU and Vulkan, 10 cases):
+  invalid filter `(fc_resize_filter_t)99`, NULL src with bicubic,
+  zero width / zero height with bicubic, and NULL src box blur at
+  radius 8. Each asserts the accel status equals the plain-API
+  status, `*out == NULL`, and `*backend_used` unchanged. (Reading
+  `fc_accel.c`/`fc_vulkan_compute.c`: for filter 99 the Vulkan entry
+  returns `FC_ERR_UNSUPPORTED` and dispatch falls through to the CPU
+  path, whose `FC_ERR_INVALID_ARG` is what both APIs return; for
+  NULL src / zero dims the entry's `FC_ERR_INVALID_ARG` propagates
+  directly — same code either way.)
+
+Results (correctness only, no timing; lavapipe `llvmpipe`, Vulkan
+available=1 in the GPU-ON build; `src/gpu/fc_vulkan_compute.c` mtime
+2026-12-28 02:27:17 IST, unchanged — stable >25 min — across both
+runs, so no wave-7 G1 edit raced the tests):
+
+- GPU-ON (`-DFC_ENABLE_GPU=ON`, target `fc_gpu_vulkan`, ~3 s wall):
+  exit 0, all checks pass, no leaks. Wave-7 summary:
+  cases=35, vulkan_used=30, cpu_used=5 (exactly the four over-cap
+  255x3->3x255 resizes plus blur radius 0), **maxdiff_vulkan=1**,
+  maxdiff_cpu=0. Per case: every 1x1, 1x1->7x5, 7x5->1x1, blur
+  (r=1, r=8) and format-sweep case ran on Vulkan with maxdiff 0.
+  The five maxdiff=1 cases (within the <=2 tolerance, not a defect)
+  are gradient RGBA32 256x256->255x255 bilinear and bicubic,
+  gradient RGBA32 64x64->63x65 bilinear and bicubic, and checkerboard
+  RGB24 256x256->255x255 bicubic; checkerboard 256x256->255x255
+  bilinear and both 64x64->63x65 checkerboard cases were maxdiff 0.
+  No failures.
+- GPU-OFF (`-DFC_ENABLE_GPU=OFF`, <1 s wall): exit 0, all checks
+  pass. All 35 wave-7 cases report CPU with maxdiff 0, exactly the
+  expected strictly-CPU cases plus disjunctive fallbacks; the error
+  cases match the plain API identically.
+
+Coverage gaps (unchanged by this wave): nearest and Lanczos remain
+CPU-only by design (the Vulkan resize entry accepts only bilinear
+and bicubic); bicubic support > 16 and bilinear support > 32 use
+the CPU path (the extreme-aspect case above exceeds both caps, so
+the 16 < support <= 32 bicubic-only band is not separately pinned);
+blur radius > 8 and the 2^26-pixel / 2^27-element caps are untested
+(sizes here are capped at 256x256 for lavapipe runtime); non-RGBA32
+formats are exercised only through the internal RGBA32 conversion,
+not native-format kernels; and all results remain lavapipe-only —
+real-GPU (discrete/integrated ICD) validation is still pending, as
+is any performance claim.

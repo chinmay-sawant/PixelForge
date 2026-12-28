@@ -1,0 +1,500 @@
+{
+  "date": "2026-12-28",
+  "host": {
+    "cpu_model": "13th Gen Intel(R) Core(TM) i7-13700HX",
+    "compiler": "11.4.0",
+    "git": "5058e92"
+  },
+  "results": [
+    {
+      "program": "fc_bench_simd",
+      "op": "convert_rgb_to_rgba",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 1933.01,
+      "checksum": 174631548632519238,
+      "fnv": 58210516210839746,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "convert_to_gray",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 1093.108,
+      "checksum": 14595080162271483201,
+      "fnv": 4865026720757161067,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "grayscale",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 1916.062,
+      "checksum": 14595080162271483201,
+      "fnv": 4865026720757161067,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "box_blur_r2",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 19550.819,
+      "checksum": 14434074380772683590,
+      "fnv": 17109187509397262274,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "box_blur_r8",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 18466.07,
+      "checksum": 7246626075834533811,
+      "fnv": 2415542025278177937,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "gaussian_sigma2",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 27899.701,
+      "checksum": 10513837124819221699,
+      "fnv": 15802441757412774977,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "sharpen",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 22901.989,
+      "checksum": 14434074380772683590,
+      "fnv": 17109187509397262274,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "edge_detect",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 4218.229,
+      "checksum": 14408628500829267913,
+      "fnv": 17100705549416123715,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "resize_bilinear_512to128",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 3130.426,
+      "checksum": 2660131630432767855,
+      "fnv": 886710543477589285,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "resize_lanczos_512to128",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 32237.501,
+      "checksum": 2660131630432767855,
+      "fnv": 886710543477589285,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "resize_nearest_512to1024",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 7723.003,
+      "checksum": 382418357767828491,
+      "fnv": 127472785922609497,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "brightness_contrast",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 3249.744,
+      "checksum": 5421856501525194306,
+      "fnv": 1807285500508398102,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "saturation",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 2614.419,
+      "checksum": 13085566378046792305,
+      "fnv": 16659684841821965179,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "alpha_composite",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 4013.534,
+      "checksum": 18072579952132348413,
+      "fnv": 6024193317377449471,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "jpeg_encode_q90",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 7829.867,
+      "checksum": 2828255066236775226,
+      "fnv": 942751688745591742,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "jpeg_decode",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 13067.309,
+      "checksum": 15361166528811108159,
+      "fnv": 5120388842937036053,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "png_encode",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 14525.667,
+      "checksum": 537068668901359130,
+      "fnv": 6327937580870303582,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "png_decode",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 13764.913,
+      "checksum": 14434074380772683590,
+      "fnv": 17109187509397262274,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "crc32_1mib",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 533.101,
+      "checksum": 3834874434,
+      "fnv": 1278291478,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "zlib_compress_256kib",
+      "backend": "scalar",
+      "iterations": 3,
+      "us_per_op": 4866.896,
+      "checksum": 10390554049913830839,
+      "fnv": 3463518016637943613,
+      "note": "effective=scalar; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "convert_rgb_to_rgba",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 1938.606,
+      "checksum": 174631548632519238,
+      "fnv": 58210516210839746,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "convert_to_gray",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 1176.661,
+      "checksum": 14595080162271483201,
+      "fnv": 4865026720757161067,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "grayscale",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 2266.622,
+      "checksum": 14595080162271483201,
+      "fnv": 4865026720757161067,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "box_blur_r2",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 18543.026,
+      "checksum": 14434074380772683590,
+      "fnv": 17109187509397262274,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "box_blur_r8",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 17449.44,
+      "checksum": 7246626075834533811,
+      "fnv": 2415542025278177937,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "gaussian_sigma2",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 16846.14,
+      "checksum": 10513837124819221699,
+      "fnv": 15802441757412774977,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "sharpen",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 21500.168,
+      "checksum": 14434074380772683590,
+      "fnv": 17109187509397262274,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "edge_detect",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 3383.569,
+      "checksum": 14408628500829267913,
+      "fnv": 17100705549416123715,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "resize_bilinear_512to128",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 3391.654,
+      "checksum": 2660131630432767855,
+      "fnv": 886710543477589285,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "resize_lanczos_512to128",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 18156.958,
+      "checksum": 2660131630432767855,
+      "fnv": 886710543477589285,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "resize_nearest_512to1024",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 5738.502,
+      "checksum": 382418357767828491,
+      "fnv": 127472785922609497,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "brightness_contrast",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 2634.552,
+      "checksum": 5421856501525194306,
+      "fnv": 1807285500508398102,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "saturation",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 1952.794,
+      "checksum": 13085566378046792305,
+      "fnv": 16659684841821965179,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "alpha_composite",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 3568.451,
+      "checksum": 18072579952132348413,
+      "fnv": 6024193317377449471,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "jpeg_encode_q90",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 6795.103,
+      "checksum": 2828255066236775226,
+      "fnv": 942751688745591742,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "jpeg_decode",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 12928.919,
+      "checksum": 2226482283370017575,
+      "fnv": 6891075452359856397,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "png_encode",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 13574.61,
+      "checksum": 537068668901359130,
+      "fnv": 6327937580870303582,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "png_decode",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 12053.072,
+      "checksum": 14434074380772683590,
+      "fnv": 17109187509397262274,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "crc32_1mib",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 456.678,
+      "checksum": 3834874434,
+      "fnv": 1278291478,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench_simd",
+      "op": "zlib_compress_256kib",
+      "backend": "auto",
+      "iterations": 3,
+      "us_per_op": 2990.091,
+      "checksum": 10390554049913830839,
+      "fnv": 3463518016637943613,
+      "note": "effective=avx2; median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "png_encode",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 18805.036,
+      "checksum": 537068668901359130,
+      "fnv": 6327937580870303582,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "png_decode",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 16906.702,
+      "checksum": 14434074380772683590,
+      "fnv": 17109187509397262274,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "jpeg_encode",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 5907.993,
+      "checksum": 2828255066236775226,
+      "fnv": 942751688745591742,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "jpeg_decode",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 13102.9,
+      "checksum": 2226482283370017575,
+      "fnv": 6891075452359856397,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "resize_bilinear",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 3288.292,
+      "checksum": 2660131630432767855,
+      "fnv": 886710543477589285,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "resize_lanczos",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 16521.59,
+      "checksum": 2660131630432767855,
+      "fnv": 886710543477589285,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "gaussian_blur",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 19281.904,
+      "checksum": 10513837124819221699,
+      "fnv": 15802441757412774977,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "box_blur",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 21693.314,
+      "checksum": 15970412191330946262,
+      "fnv": 5323470730443648754,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    },
+    {
+      "program": "fc_bench",
+      "op": "grayscale",
+      "backend": "avx2",
+      "iterations": 3,
+      "us_per_op": 2417.525,
+      "checksum": 14595080162271483201,
+      "fnv": 4865026720757161067,
+      "note": "effective=avx2 (not forced by fc_bench); median of 3 repeats"
+    }
+  ]
+}

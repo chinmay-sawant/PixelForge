@@ -13,7 +13,7 @@
  *
  * Platform gate: the real implementation exists only when FC_GPU_ENABLED
  * is defined and the target is Linux/Android (POSIX dlopen) or Windows
- * (LoadLibraryA shim, mirroring fc_vulkan.c). Everywhere else the
+ * (LoadLibraryExW System32 shim, mirroring fc_vulkan.c). Everywhere else the
  * exported symbols are stubs returning FC_ERR_UNSUPPORTED, so callers
  * never need weak symbols and the CPU fallback in fc_accel.c takes
  * over. See docs/GPU_VULKAN_KERNELS.md.
@@ -31,8 +31,9 @@
  * before dispatch and the RGBA32 result is converted back afterwards.
  *
  * No vulkan.h is used (none is installed on the build host). The loader
- * is dlopen'd (Linux/Android) or LoadLibraryA'd (Windows) and every
- * entry point is resolved with local typedefs.
+ * is dlopen'd (Linux/Android) or loaded from System32 with
+ * LoadLibraryExW (Windows), and every entry point is resolved with
+ * local typedefs.
  * Structs model only the leading fields this file sets or reads; where
  * the driver writes back a large struct (physical device properties,
  * memory properties, memory requirements, device features) the caller
@@ -12698,12 +12699,41 @@ static fc_status_t fc_vkc_map_result(fc_vkc_result_t result)
     return FC_ERR_INTERNAL;
 }
 
-/* Loader shim, mirroring fc_vulkan.c: LoadLibraryA/GetProcAddress/
-   FreeLibrary on Windows, dlopen/dlsym/dlclose on POSIX. */
+/* Loader shim, mirroring fc_vulkan.c: LoadLibraryExW with
+   LOAD_LIBRARY_SEARCH_SYSTEM32/GetProcAddress/FreeLibrary on Windows,
+   dlopen/dlsym/dlclose on POSIX. vulkan-1.dll is an inbox DLL in
+   System32 on Windows 10 and later, so the flag finds it there and
+   nowhere else and blocks DLL search-order hijacking from the
+   application directory or PATH. Names longer than the buffer,
+   non-ASCII names, and names carrying a path separator or drive
+   colon are rejected. */
+#if defined(_WIN32)
+static HMODULE fc_vkc_load_system32(const char *ascii_name)
+{
+    WCHAR wide[MAX_PATH];
+    size_t i = 0;
+
+    if (ascii_name == NULL) {
+        return NULL;
+    }
+    for (i = 0; ascii_name[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)ascii_name[i];
+
+        if (i >= (size_t)MAX_PATH - 1u || c > 127u || c == (unsigned char)'\\' ||
+            c == (unsigned char)'/' || c == (unsigned char)':') {
+            return NULL;
+        }
+        wide[i] = (WCHAR)c;
+    }
+    wide[i] = L'\0';
+    return LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+#endif
+
 static void *fc_vkc_dlopen(const char *path)
 {
 #if defined(_WIN32)
-    return (void *)LoadLibraryA(path);
+    return (void *)fc_vkc_load_system32(path);
 #else
     return dlopen(path, RTLD_NOW | RTLD_LOCAL);
 #endif

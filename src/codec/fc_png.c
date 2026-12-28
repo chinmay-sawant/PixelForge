@@ -281,9 +281,45 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
         goto fail;
     }
 
-    status = fc_zlib_decompress(idat.data, idat.len, &raw);
-    if (status != FC_OK) {
-        goto fail;
+    {
+        /* Expected inflated size from the validated IHDR, computed
+         * before any IDAT byte is decompressed. Inflate is bounded by
+         * it, so a tiny IDAT cannot expand into a huge allocation that
+         * is only rejected afterwards for size mismatch. */
+        size_t bits_per_pixel = (size_t)channels * (size_t)bit_depth;
+        size_t tmp = 0;
+        size_t row_bytes = 0;
+        size_t row_total = 0;
+        size_t expected_raw = 0;
+
+        status = fc_checked_mul_size((size_t)width, bits_per_pixel, &tmp);
+        if (status != FC_OK) {
+            goto fail;
+        }
+        status = fc_checked_add_size(tmp, 7u, &tmp);
+        if (status != FC_OK) {
+            goto fail;
+        }
+        row_bytes = tmp / 8u;
+        status = fc_checked_add_size(row_bytes, 1u, &row_total);
+        if (status != FC_OK) {
+            goto fail;
+        }
+        status = fc_checked_mul_size(row_total, (size_t)height, &expected_raw);
+        if (status != FC_OK) {
+            goto fail;
+        }
+
+        status = fc_zlib_decompress_bounded(idat.data, idat.len, expected_raw, &raw);
+        if (status == FC_ERR_OVERFLOW) {
+            /* Output beyond expected_raw is excess data: report it as
+             * invalid format, matching the exact-size check below
+             * (excess -> invalid format, shortfall -> truncated). */
+            status = FC_ERR_INVALID_FORMAT;
+        }
+        if (status != FC_OK) {
+            goto fail;
+        }
     }
 
     {
@@ -488,6 +524,7 @@ fc_status_t fc_png_encode(const fc_image_t *image, fc_buffer_t *out)
     uint8_t color_type = 0;
     fc_status_t status = FC_OK;
     uint32_t y;
+    size_t packed_row_bytes = 0;
     uint8_t ihdr[13];
 
     fc_buffer_init(&raw);
@@ -504,8 +541,26 @@ fc_status_t fc_png_encode(const fc_image_t *image, fc_buffer_t *out)
         return status;
     }
     {
+        /* Canonical usable-image bound (as in fc_image's own checks):
+         * every row but the last occupies a full stride, the last row
+         * only its packed bytes. Requiring stride*height here would
+         * reject padded sources whose allocation ends at the last
+         * packed row. */
+        size_t packed = 0;
+        size_t last_row = 0;
         size_t needed = 0;
-        status = fc_checked_mul_size(image->stride, (size_t)image->height, &needed);
+        status = fc_image_stride_for_width(image->width, image->format, &packed);
+        if (status != FC_OK) {
+            return status;
+        }
+        if (image->stride < packed) {
+            return FC_ERR_INVALID_ARG;
+        }
+        status = fc_checked_mul_size(image->stride, (size_t)(image->height - 1u), &last_row);
+        if (status != FC_OK) {
+            return status;
+        }
+        status = fc_checked_add_size(last_row, packed, &needed);
         if (status != FC_OK) {
             return status;
         }
@@ -548,13 +603,46 @@ fc_status_t fc_png_encode(const fc_image_t *image, fc_buffer_t *out)
         goto done;
     }
 
+    {
+        /* Validate the image actually being encoded (post-conversion)
+         * the same way, and remember its packed row width: only
+         * width*channels bytes per row may be copied out. Copying the
+         * full stride would leak row padding into the PNG and read
+         * past the last row's packed data when stride is padded. */
+        size_t last_row = 0;
+        size_t needed = 0;
+
+        status = fc_image_stride_for_width(effective->width, effective->format,
+                                           &packed_row_bytes);
+        if (status != FC_OK) {
+            goto done;
+        }
+        if (effective->stride < packed_row_bytes) {
+            status = FC_ERR_INVALID_ARG;
+            goto done;
+        }
+        status = fc_checked_mul_size(effective->stride, (size_t)(effective->height - 1u),
+                                     &last_row);
+        if (status != FC_OK) {
+            goto done;
+        }
+        status = fc_checked_add_size(last_row, packed_row_bytes, &needed);
+        if (status != FC_OK) {
+            goto done;
+        }
+        if (effective->data_size < needed) {
+            status = FC_ERR_INVALID_ARG;
+            goto done;
+        }
+    }
+
     for (y = 0; y < effective->height; y++) {
         status = fc_buffer_append_u8(&raw, 0u); /* filter: None */
         if (status != FC_OK) {
             goto done;
         }
         status = fc_buffer_append(&raw, effective->data + (size_t)y * effective->stride,
-                                  effective->stride);
+                                  packed_row_bytes);
         if (status != FC_OK) {
             goto done;
         }

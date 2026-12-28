@@ -15,13 +15,16 @@
  * missing the function returns FC_ERR_UNSUPPORTED and the caller uses
  * its CPU path. The AMediaCodec_getOutputImage/AImage symbols are
  * optional (API 28+): when they do not resolve, output is read
- * through the byte buffer path instead. This code has not been
- * compiled or run on Android yet. It is written to be checked in an
- * Android NDK CI job first.
+ * through the byte buffer path instead. Wave 7 audit note:
+ * AMediaCodec_getOutputImage is not declared in the master
+ * NdkMediaCodec.h (it is a Java MediaCodec method), so that probe is
+ * expected to fail on a stock libmediandk.so and the byte buffer path
+ * is the operative one; see the AImage comment below. This code has
+ * not been compiled or run on Android yet. It is written to be
+ * checked in an Android NDK CI job first.
  */
 
 #include <dlfcn.h>
-#include <sched.h>
 
 #include "framecore/fc_alloc.h"
 
@@ -30,9 +33,19 @@ typedef struct fc_mc_format fc_mc_format_t;
 typedef struct fc_mc_image fc_mc_image_t;
 typedef int32_t fc_mc_status_t;
 
+/* Mirror of AMediaCodecBufferInfo in NdkMediaCodec.h:
+   { int32_t offset; int32_t size; int64_t presentationTimeUs;
+     uint32_t flags; }. Wave 6 used (long, size_t), which is a
+   different layout on LP64 Android and would merge offset+size into
+   one 64-bit read of `offset`. Only offset is read below; size,
+   presentation_time_us and flags are never read. They are kept, in
+   the NDK order and types, purely so the struct handed to
+   AMediaCodec_dequeueOutputBuffer has the exact ABI layout (native
+   padding included). cppcheck unusedStructMember warnings for the
+   three unread fields are expected and intentional. */
 typedef struct {
-    long offset;
-    size_t size;
+    int32_t offset;
+    int32_t size;
     int64_t presentation_time_us;
     uint32_t flags;
 } fc_mc_buffer_info_t;
@@ -61,51 +74,77 @@ typedef fc_mc_status_t (*fc_mc_release_fn)(fc_mc_codec_t *codec,
 typedef fc_mc_format_t *(*fc_mc_get_output_format_fn)(fc_mc_codec_t *codec);
 typedef fc_mc_format_t *(*fc_mc_format_new_fn)(void);
 typedef void (*fc_mc_format_delete_fn)(fc_mc_format_t *format);
-typedef fc_mc_status_t (*fc_mc_format_set_string_fn)(fc_mc_format_t *format,
-                                                     const char *key,
-                                                     const char *value);
-typedef fc_mc_status_t (*fc_mc_format_set_int32_fn)(fc_mc_format_t *format,
-                                                    const char *key,
-                                                    int32_t value);
-typedef fc_mc_status_t (*fc_mc_format_set_buffer_fn)(fc_mc_format_t *format,
-                                                     const char *key,
-                                                     const void *data,
-                                                     size_t size);
+/* NdkMediaFormat.h declares all three setters as returning void.
+   Wave 6 typed them as returning a status and tested the result,
+   which read a register the callee never sets. There is no failure
+   value to check; a failed configure() below is the authority. */
+typedef void (*fc_mc_format_set_string_fn)(fc_mc_format_t *format,
+                                           const char *key,
+                                           const char *value);
+typedef void (*fc_mc_format_set_int32_fn)(fc_mc_format_t *format,
+                                          const char *key, int32_t value);
+typedef void (*fc_mc_format_set_buffer_fn)(fc_mc_format_t *format,
+                                           const char *key,
+                                           const void *data, size_t size);
 /* The NDK returns bool here. Reading it through int works on the
    Android ABIs because the result comes back in the low bits of the
    same return register. */
 typedef int (*fc_mc_format_get_int32_fn)(const fc_mc_format_t *format,
                                          const char *key, int32_t *out);
-/* Optional API 28+ output-image path. All of these are resolved
-   best-effort in fc_mc_load(); if any of getOutputImage, getFormat,
-   getPlane or delete is missing the AImage path stays disabled and
-   the byte buffer path is used. getNumberOfPlanes is optional on its
-   own: when it is missing the three plane reads are the check. */
+/* Optional output-image path. All of these are resolved best-effort
+   in fc_mc_load(); if any required symbol is missing the AImage path
+   stays disabled and the byte buffer path is used.
+   getNumberOfPlanes is optional on its own: when it is missing the
+   three plane reads are the check.
+   Wave 7 audit: the master NdkMediaCodec.h declares no
+   AMediaCodec_getOutputImage (getOutputImage is a Java MediaCodec
+   method), so that name is expected never to resolve on a stock
+   libmediandk.so and this path stays disabled there. NDK AImage
+   output needs an AImageReader surface as the decoder output, which
+   is a larger restructure and is not done here. The typedef is kept
+   as a harmless probe only.
+   Wave 6 invented a combined AImage_getPlane call; no such symbol
+   exists. NdkImage.h provides three separate calls, typed below:
+   AImage_getPlaneData(image, idx, uint8_t **data, int *dataLength),
+   AImage_getPlaneRowStride(image, idx, int32_t *rowStride) and
+   AImage_getPlanePixelStride(image, idx, int32_t *pixelStride). The
+   row/pixel stride calls share one signature shape. */
 typedef fc_mc_status_t (*fc_mc_get_output_image_fn)(fc_mc_codec_t *codec,
                                                     size_t index,
                                                     fc_mc_image_t **image);
+/* AImage_getFormat(const AImage *, int32_t *) in NdkImage.h. The
+   wave-7 brief suggested an AHardwareBuffer_Format (uint64_t) out
+   type; that conflates this call with AHardwareBuffer_Desc, whose
+   format field is uint32_t and whose usage field is the uint64_t.
+   Neither applies here, so the int32_t out type below (already in
+   wave 6) is correct and unchanged. */
 typedef fc_mc_status_t (*fc_mc_aimage_get_format_fn)(const fc_mc_image_t *image,
                                                      int32_t *out_format);
 typedef fc_mc_status_t (*fc_mc_aimage_get_num_planes_fn)(
     const fc_mc_image_t *image, int32_t *out_count);
-typedef fc_mc_status_t (*fc_mc_aimage_get_plane_fn)(const fc_mc_image_t *image,
-                                                    int plane_index,
-                                                    uint8_t **out_data,
-                                                    int32_t *out_row_stride,
-                                                    int32_t *out_pixel_stride);
+typedef fc_mc_status_t (*fc_mc_aimage_get_plane_data_fn)(
+    const fc_mc_image_t *image, int plane_index, uint8_t **out_data,
+    int *out_length);
+typedef fc_mc_status_t (*fc_mc_aimage_get_plane_stride_fn)(
+    const fc_mc_image_t *image, int plane_index, int32_t *out_stride);
 typedef void (*fc_mc_aimage_delete_fn)(fc_mc_image_t *image);
 
-/* AHARDWAREBUFFER_FORMAT_YCBCR_420_P value expected from
-   AImage_getFormat for planar 4:2:0 output. Provenance risk: this
-   file includes no NDK headers, so the constant (35, 0x23) comes from
-   the <media/NdkImageFormat.h> / AHardwareBuffer format numbering as
-   recorded for this wave, not from a header checked on this host.
-   Acceptance is therefore gated on more than the number: all three
-   planes must resolve, every pixel stride must be 1, and the row
-   strides must cover the picture. If the real planar format value
-   differs, the AImage path simply never triggers and the byte buffer
-   fallback below handles the frame. */
-#define FC_MC_FORMAT_YCBCR_420_P 35
+/* Format value expected from AImage_getFormat. Provenance, checked
+   for wave 7 against AOSP masters (still no NDK header on this
+   host): AIMAGE_FORMAT_YUV_420_888 = 0x23 in NdkImage.h, and the
+   same numeric value under the names
+   AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 = 0x23 in the current
+   android/hardware_buffer.h and HAL_PIXEL_FORMAT_YCBCR_420_888 = 35
+   (wave 6 called it YCBCR_420_P; the number is what matters).
+   35 alone does NOT mean planar: these headers describe 0x23 as the
+   flexible YUV 420 format, which may be planar or semiplanar. The
+   NdkImage.h text guarantees the Y pixel stride is 1, but the U/V
+   planes may share one interleaved buffer with pixel stride 2.
+   Acceptance here therefore also requires three planes, every pixel
+   stride == 1, row strides covering the picture, and plane data
+   lengths covering the rows read. Semiplanar images are rejected
+   and fall through to the byte buffer path / CPU fallback. */
+#define FC_MC_FORMAT_YUV_420_888 35
 
 typedef struct {
     void *handle;
@@ -130,7 +169,9 @@ typedef struct {
     fc_mc_get_output_image_fn get_output_image;
     fc_mc_aimage_get_format_fn aimage_get_format;
     fc_mc_aimage_get_num_planes_fn aimage_get_num_planes;
-    fc_mc_aimage_get_plane_fn aimage_get_plane;
+    fc_mc_aimage_get_plane_data_fn aimage_get_plane_data;
+    fc_mc_aimage_get_plane_stride_fn aimage_get_plane_row_stride;
+    fc_mc_aimage_get_plane_stride_fn aimage_get_plane_pixel_stride;
     fc_mc_aimage_delete_fn aimage_delete;
 } fc_mc_api_t;
 
@@ -189,19 +230,27 @@ static int fc_mc_load(fc_mc_api_t *api)
         memset(api, 0, sizeof(*api));
         return 0;
     }
-    /* Optional AImage path (API 28+). Failure here only disables the
-       path; the byte buffer calls above are the required set. */
+    /* Optional AImage path. Failure here only disables the path; the
+       byte buffer calls above are the required set. The three real
+       NdkImage.h plane calls are required (wave 7). */
     if (fc_mc_resolve(handle, "AMediaCodec_getOutputImage",
                       &api->get_output_image) &&
         fc_mc_resolve(handle, "AImage_getFormat", &api->aimage_get_format) &&
-        fc_mc_resolve(handle, "AImage_getPlane", &api->aimage_get_plane) &&
+        fc_mc_resolve(handle, "AImage_getPlaneData",
+                      &api->aimage_get_plane_data) &&
+        fc_mc_resolve(handle, "AImage_getPlaneRowStride",
+                      &api->aimage_get_plane_row_stride) &&
+        fc_mc_resolve(handle, "AImage_getPlanePixelStride",
+                      &api->aimage_get_plane_pixel_stride) &&
         fc_mc_resolve(handle, "AImage_delete", &api->aimage_delete)) {
         (void)fc_mc_resolve(handle, "AImage_getNumberOfPlanes",
                             &api->aimage_get_num_planes);
     } else {
         api->get_output_image = NULL;
         api->aimage_get_format = NULL;
-        api->aimage_get_plane = NULL;
+        api->aimage_get_plane_data = NULL;
+        api->aimage_get_plane_row_stride = NULL;
+        api->aimage_get_plane_pixel_stride = NULL;
         api->aimage_delete = NULL;
         api->aimage_get_num_planes = NULL;
     }
@@ -212,7 +261,9 @@ static int fc_mc_load(fc_mc_api_t *api)
    Only matrix_coeffs and full_range drive the conversion below
    (1 -> BT.709, 0 -> BT.601, anything else -> BT.601; full_range 1 ->
    full range, anything else -> limited). Primaries and transfer are
-   recorded for completeness and for device-side debugging. */
+   captured but never read by the converter; they are retained for
+   device-side debugging and any future primaries/transfer handling,
+   so unusedStructMember tidy warnings for them are intentional. */
 typedef struct {
     int primaries;
     int transfer;
@@ -422,6 +473,11 @@ static int fc_mc_sps_dims(const uint8_t *nal, size_t len, uint32_t *width_out,
 
     *width_out = 0u;
     *height_out = 0u;
+    /* Mirror the HEVC reader: unspecified until a VUI field is
+       actually captured, even if this reader is called directly. */
+    if (colour != NULL) {
+        fc_mc_colour_init(colour);
+    }
     if (nal == NULL || len == 0u || len > ((size_t)-1) / 8u) {
         return 0;
     }
@@ -1541,17 +1597,28 @@ static fc_status_t fc_mc_build_csd(const uint8_t *nal, size_t len,
     return FC_OK;
 }
 
-/* HEVC csd-0 carries the VPS followed by the SPS, each in Annex B
-   form; csd-1 is the PPS alone (fc_mc_build_csd). */
-static fc_status_t fc_mc_build_csd_hevc0(const fc_mc_params_t *params,
-                                         uint8_t **out, size_t *out_len)
+/* HEVC csd-0 carries VPS, then SPS, then PPS, each in Annex B form
+   (00 00 00 01 start code included), concatenated in one buffer;
+   csd-1 and csd-2 are "Not Used" for HEVC. That is the codec
+   specific data table in the Android MediaCodec reference (checked
+   for wave 7). Wave 6 instead put the PPS alone in csd-1, mirroring
+   the H.264 layout; that was wrong against the table and is
+   corrected here. Residual uncertainty: the table is the documented
+   contract, but no device run has confirmed that every OEM HEVC
+   decoder accepts only this shape (some may also tolerate a split),
+   and no claim is made beyond following the documented layout. */
+static fc_status_t fc_mc_build_csd_hevc(const fc_mc_params_t *params,
+                                        uint8_t **out, size_t *out_len)
 {
     size_t total = 4u + params->vps_len +
                    (size_t)(params->vps_has_header ? 0
                                                     : sizeof(fc_mc_hdr_vps_hevc)) +
                    4u + params->sps_len +
                    (size_t)(params->sps_has_header ? 0
-                                                    : sizeof(fc_mc_hdr_sps_hevc));
+                                                    : sizeof(fc_mc_hdr_sps_hevc)) +
+                   4u + params->pps_len +
+                   (size_t)(params->pps_has_header ? 0
+                                                    : sizeof(fc_mc_hdr_pps_hevc));
     uint8_t *buffer = NULL;
     size_t offset = 0u;
 
@@ -1567,6 +1634,9 @@ static fc_status_t fc_mc_build_csd_hevc0(const fc_mc_params_t *params,
     fc_mc_append_annexb(buffer, &offset, params->sps, params->sps_len,
                         params->sps_has_header, fc_mc_hdr_sps_hevc,
                         sizeof(fc_mc_hdr_sps_hevc));
+    fc_mc_append_annexb(buffer, &offset, params->pps, params->pps_len,
+                        params->pps_has_header, fc_mc_hdr_pps_hevc,
+                        sizeof(fc_mc_hdr_pps_hevc));
     *out = buffer;
     *out_len = offset;
     return FC_OK;
@@ -1574,10 +1644,10 @@ static fc_status_t fc_mc_build_csd_hevc0(const fc_mc_params_t *params,
 
 /* ------------------------------------------------------------------ */
 /* Output copy. The AImage path (when it resolves) hands over three   */
-/* planes with individual row strides. MediaCodec byte buffers with   */
-/* a flexible colour format lay out planar YUV 4:2:0 planes with the  */
-/* stride and slice height from the output format. Semiplanar        */
-/* output is rejected on the buffer path.                             */
+/* planes with individual row strides. On the byte buffer path only   */
+/* an explicitly planar colour format (see fc_mc_copy_yuv) is read,   */
+/* laid out with the stride and slice height from the output format.  */
+/* Flexible/semiplanar output is rejected there.                      */
 /* ------------------------------------------------------------------ */
 
 static uint8_t fc_mc_clip8(int value)
@@ -1681,7 +1751,25 @@ static fc_status_t fc_mc_copy_yuv(const uint8_t *buf, size_t avail,
         (uint32_t)slice_height_value < height) {
         return FC_ERR_UNSUPPORTED;
     }
-    if (color_format == 21 || color_format == 2130706434) {
+    /* Byte-buffer colour format whitelist (wave 7). The output
+       format's "color-format" key uses the Android MediaCodec
+       COLOR_Format values (MediaCodecConstants.h): 19 is
+       COLOR_FormatYUV420Planar. 6 is accepted alongside it as the
+       OMX_COLOR_FormatYUV420Planar value some stacks surface; note
+       6 also means COLOR_Format16bitRGB565 in the Android namespace,
+       an ambiguity only a device run can settle, and accepting it
+       is the documented wave-7 choice. Everything else is rejected
+       here rather than guessed at as planar: flexible
+       COLOR_FormatYUV420Flexible (0x7F420888, may be semiplanar),
+       semiplanar 21 / packed-semiplanar 39 and the QCOM/TI
+       semiplanar vendor values, packed-planar 20 (its plane offsets
+       are not stride-derived), 4:2:2/4:4:4 formats, and the -1
+       "key absent" sentinel from the caller. Wave 6 only rejected
+       21 and one vendor RGB value, silently treating every other
+       layout as planar. The AImage path is where a flexible format
+       can be accepted, because per-plane pixel strides prove (or
+       disprove) planarity there. */
+    if (color_format != 6 && color_format != 19) {
         return FC_ERR_UNSUPPORTED;
     }
     stride = (size_t)stride_value;
@@ -1701,12 +1789,29 @@ static fc_status_t fc_mc_copy_yuv(const uint8_t *buf, size_t avail,
     return FC_OK;
 }
 
-static long fc_mc_dequeue_input(const fc_mc_api_t *api, fc_mc_codec_t *codec)
+/* Blocking dequeue timeout (wave 7). Wave 6 passed timeoutUs = 0
+   and busy-yielded up to 100 (input) / 1000 (output) times.
+   AMediaCodec_dequeue needs no yield loop: each call now blocks up
+   to 10 ms inside the codec. Total attempts stay bounded so a
+   stream that never produces input/output cannot spin forever:
+   input uses FC_MC_INPUT_TRIES attempts (~100 ms), the best-effort
+   end-of-stream probe uses 1, and output uses FC_MC_OUTPUT_TRIES
+   attempts (~1 s). Exhaustion returns a negative index here and
+   FC_ERR_UNSUPPORTED at the call sites. -1 from either dequeue is
+   AMEDIACODEC_INFO_TRY_AGAIN_LATER; any other negative input result
+   is fatal, while output -2 (FORMAT_CHANGED) and -3
+   (BUFFERS_CHANGED) are retryable at the call site loop. */
+#define FC_MC_DEQUEUE_TIMEOUT_US 10000
+#define FC_MC_INPUT_TRIES 10
+#define FC_MC_OUTPUT_TRIES 100
+
+static long fc_mc_dequeue_input(const fc_mc_api_t *api, fc_mc_codec_t *codec,
+                                int max_tries)
 {
     int tries;
 
-    for (tries = 0; tries < 100; tries++) {
-        long index = api->dequeue_input(codec, 0);
+    for (tries = 0; tries < max_tries; tries++) {
+        long index = api->dequeue_input(codec, FC_MC_DEQUEUE_TIMEOUT_US);
 
         if (index >= 0) {
             return index;
@@ -1714,7 +1819,6 @@ static long fc_mc_dequeue_input(const fc_mc_api_t *api, fc_mc_codec_t *codec)
         if (index != -1) {
             return -1;
         }
-        (void)sched_yield();
     }
     return -1;
 }
@@ -1755,7 +1859,7 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
     size_t output_offset = 0u;
     int32_t stride_value = 0;
     int32_t slice_height_value = 0;
-    int32_t color_format = 19;
+    int32_t color_format = -1;
 
     memset(&api, 0, sizeof(api));
     memset(&info, 0, sizeof(info));
@@ -1811,14 +1915,8 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
         goto done;
     }
     if (params.is_hevc) {
-        status = fc_mc_build_csd_hevc0(&params, &csd0, &csd0_len);
-        if (status == FC_OK) {
-            status = fc_mc_build_csd(params.pps, params.pps_len,
-                                     params.pps_has_header,
-                                     fc_mc_hdr_pps_hevc,
-                                     sizeof(fc_mc_hdr_pps_hevc), &csd1,
-                                     &csd1_len);
-        }
+        /* Documented HEVC layout: csd-0 = VPS+SPS+PPS, no csd-1. */
+        status = fc_mc_build_csd_hevc(&params, &csd0, &csd0_len);
     } else {
         status = fc_mc_build_csd(params.sps, params.sps_len,
                                  params.sps_has_header, fc_mc_hdr_sps_h264,
@@ -1834,13 +1932,16 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
     if (status != FC_OK) {
         goto done;
     }
-    if (api.format_set_string(format, "mime", mime) != 0 ||
-        api.format_set_int32(format, "width", (int32_t)width) != 0 ||
-        api.format_set_int32(format, "height", (int32_t)height) != 0 ||
-        api.format_set_buffer(format, "csd-0", csd0, csd0_len) != 0 ||
-        api.format_set_buffer(format, "csd-1", csd1, csd1_len) != 0) {
-        status = FC_ERR_UNSUPPORTED;
-        goto done;
+    /* The AMediaFormat setters return void in the NDK (wave 7), so
+       there is no per-key failure to test here; configure() below
+       rejects a format it cannot use. csd-1 is set for H.264 only:
+       for HEVC the PPS already sits inside csd-0. */
+    api.format_set_string(format, "mime", mime);
+    api.format_set_int32(format, "width", (int32_t)width);
+    api.format_set_int32(format, "height", (int32_t)height);
+    api.format_set_buffer(format, "csd-0", csd0, csd0_len);
+    if (!params.is_hevc) {
+        api.format_set_buffer(format, "csd-1", csd1, csd1_len);
     }
     if (api.configure(codec, format, NULL, NULL, 0u) != 0) {
         status = FC_ERR_UNSUPPORTED;
@@ -1852,7 +1953,7 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
     }
     started = 1;
 
-    input_index = fc_mc_dequeue_input(&api, codec);
+    input_index = fc_mc_dequeue_input(&api, codec, FC_MC_INPUT_TRIES);
     if (input_index < 0) {
         status = FC_ERR_UNSUPPORTED;
         goto done;
@@ -1868,7 +1969,8 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
         status = FC_ERR_UNSUPPORTED;
         goto done;
     }
-    input_index = fc_mc_dequeue_input(&api, codec);
+    /* One blocking 10 ms probe for the best-effort EOS buffer. */
+    input_index = fc_mc_dequeue_input(&api, codec, 1);
     if (input_index >= 0) {
         /* Best effort end of stream marker so a decoder that waits
            for flush still produces the frame. Failure is ignored. */
@@ -1876,35 +1978,44 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
         input_index = -1;
     }
 
-    for (tries = 0; tries < 1000; tries++) {
+    /* Bounded blocking polls: at most FC_MC_OUTPUT_TRIES x 10 ms.
+       FORMAT_CHANGED (-2) and BUFFERS_CHANGED (-3) only mean "ask
+       again", TRY_AGAIN_LATER (-1) is the timeout case; anything
+       else is fatal. Exhaustion leaves output_index < 0 and becomes
+       FC_ERR_UNSUPPORTED just below. */
+    for (tries = 0; tries < FC_MC_OUTPUT_TRIES; tries++) {
         long result;
 
         memset(&info, 0, sizeof(info));
-        result = api.dequeue_output(codec, &info, 0);
+        result = api.dequeue_output(codec, &info, FC_MC_DEQUEUE_TIMEOUT_US);
         if (result >= 0) {
             output_index = result;
             break;
         }
-        if (result != -1 && result != -2) {
+        if (result != -1 && result != -2 && result != -3) {
             break;
         }
-        (void)sched_yield();
     }
     if (output_index < 0) {
         status = FC_ERR_UNSUPPORTED;
         goto done;
     }
-    /* Preferred output path: AMediaCodec_getOutputImage (API 28+)
-       when the symbols resolved. Only planar YCBCR_420_P with three
-       planes at pixel stride 1 is accepted; anything else (missing
-       symbol, failed call, other format, semiplanar planes) falls
-       back to the byte buffer path below with the image released
-       first. The AImage is deleted right after its planes are copied
-       (or rejected), before the output buffer is released. */
+    /* Preferred output path: AMediaCodec_getOutputImage when the
+       symbols resolved (expected never on a stock NDK library; see
+       the typedef audit). Only flexible-YUV-420 images (value 35,
+       FC_MC_FORMAT_YUV_420_888) presenting as three planes at pixel
+       stride 1 are accepted; anything else (missing symbol, failed
+       call, other format, semiplanar planes) falls back to the byte
+       buffer path below. The AImage is deleted right after its
+       planes are copied (or rejected), before the output buffer is
+       released. Plane access uses the three real NdkImage.h calls
+       (data, row stride, pixel stride), not the combined call wave
+       6 assumed. */
     if (api.get_output_image != NULL &&
         api.get_output_image(codec, (size_t)output_index, &aimage) == 0 &&
         aimage != NULL) {
         uint8_t *plane_data[3] = {NULL, NULL, NULL};
+        int plane_lengths[3] = {0, 0, 0};
         int32_t row_strides[3] = {0, 0, 0};
         int32_t pixel_strides[3] = {0, 0, 0};
         int32_t image_format = 0;
@@ -1921,13 +2032,16 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
         }
         if (planes_ok &&
             (api.aimage_get_format(aimage, &image_format) != 0 ||
-             image_format != FC_MC_FORMAT_YCBCR_420_P)) {
+             image_format != FC_MC_FORMAT_YUV_420_888)) {
             planes_ok = 0;
         }
         for (plane = 0; planes_ok && plane < 3; plane++) {
-            if (api.aimage_get_plane(aimage, plane, &plane_data[plane],
-                                     &row_strides[plane],
-                                     &pixel_strides[plane]) != 0) {
+            if (api.aimage_get_plane_data(aimage, plane, &plane_data[plane],
+                                          &plane_lengths[plane]) != 0 ||
+                api.aimage_get_plane_row_stride(aimage, plane,
+                                                &row_strides[plane]) != 0 ||
+                api.aimage_get_plane_pixel_stride(aimage, plane,
+                                                  &pixel_strides[plane]) != 0) {
                 planes_ok = 0;
             }
         }
@@ -1939,6 +2053,25 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
              row_strides[1] < (int32_t)((width + 1u) / 2u) ||
              row_strides[2] < (int32_t)((width + 1u) / 2u))) {
             planes_ok = 0;
+        }
+        if (planes_ok) {
+            /* The converter reads (rows-1)*row_stride + cols bytes of
+               each plane; reject a plane whose reported data length
+               is shorter than that instead of reading past it. */
+            int64_t y_needed = (int64_t)row_strides[0] * (int64_t)(height - 1u) +
+                               (int64_t)width;
+            int64_t uv_needed =
+                (int64_t)row_strides[1] * (int64_t)((height + 1u) / 2u - 1u) +
+                (int64_t)((width + 1u) / 2u);
+            int64_t v_needed =
+                (int64_t)row_strides[2] * (int64_t)((height + 1u) / 2u - 1u) +
+                (int64_t)((width + 1u) / 2u);
+
+            if ((int64_t)plane_lengths[0] < y_needed ||
+                (int64_t)plane_lengths[1] < uv_needed ||
+                (int64_t)plane_lengths[2] < v_needed) {
+                planes_ok = 0;
+            }
         }
         if (planes_ok) {
             status = fc_image_create(width, height, FC_PIXFMT_RGB24, &image);
@@ -1963,19 +2096,37 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
             goto done;
         }
         output_offset = (size_t)info.offset;
+        /* Output-format keys, with SPS-dimension fallbacks (wave 7).
+           Defaults are pre-loaded before each getInt32 so an absent
+           key keeps the fallback: stride = picture width,
+           slice-height = picture height, color-format = -1
+           (unknown). Wave 6 required "stride" and defaulted an
+           absent colour format to planar 19. Known risk, accepted
+           and documented here: on a device whose real stride/slice
+           height exceed the picture size but which omits a key, the
+           packed fallback reads rows at the wrong pitch (wrong
+           pixels, but the needed-bytes check in fc_mc_copy_yuv
+           still bounds the reads to the buffer). An absent
+           colour-format is NOT fallen back to planar: -1 fails the
+           whitelist in fc_mc_copy_yuv and returns
+           FC_ERR_UNSUPPORTED. */
+        stride_value = (int32_t)width;
+        slice_height_value = (int32_t)height;
+        color_format = -1;
         output_format = api.get_output_format(codec);
-        if (output_format == NULL ||
-            !api.format_get_int32(output_format, "stride", &stride_value)) {
-            status = FC_ERR_UNSUPPORTED;
-            goto done;
-        }
-        if (!api.format_get_int32(output_format, "slice-height",
-                                  &slice_height_value)) {
-            slice_height_value = (int32_t)height;
-        }
-        if (!api.format_get_int32(output_format, "color-format",
-                                  &color_format)) {
-            color_format = 19;
+        if (output_format != NULL) {
+            if (api.format_get_int32(output_format, "stride",
+                                     &stride_value)) {
+                /* reported stride wins over the SPS-width fallback */
+            }
+            if (api.format_get_int32(output_format, "slice-height",
+                                     &slice_height_value)) {
+                /* reported slice height wins over the fallback */
+            }
+            if (api.format_get_int32(output_format, "color-format",
+                                     &color_format)) {
+                /* reported colour format wins; still whitelisted */
+            }
         }
         status = fc_image_create(width, height, FC_PIXFMT_RGB24, &image);
         if (status != FC_OK) {

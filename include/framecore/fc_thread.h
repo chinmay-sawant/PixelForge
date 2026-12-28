@@ -34,7 +34,9 @@ typedef void (*fc_task_fn)(void *arg);
 fc_status_t fc_tpool_create(size_t workers, fc_tpool_t **out); /* workers 0 = hardware concurrency */
 fc_status_t fc_tpool_submit(fc_tpool_t *pool, fc_task_fn fn, void *arg);
 void fc_tpool_wait(fc_tpool_t *pool); /* returns when the queue is empty and no task is running */
-void fc_tpool_destroy(fc_tpool_t *pool); /* drains queued work first, then stops workers; NULL-safe */
+void fc_tpool_destroy(fc_tpool_t *pool); /* drains queued work first, then stops
+    workers; releases threads already blocked in submit (FC_ERR_CANCELED) or
+    wait before freeing pool storage; NULL-safe */
 size_t fc_tpool_workers(const fc_tpool_t *pool);
 
 /* Bounded pool: fc_tpool_submit blocks while `capacity` tasks are already
