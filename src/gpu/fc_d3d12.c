@@ -590,6 +590,24 @@ static int fc_d3d12_cache_get(fc_d3d12_cache_t *out)
     return ready;
 }
 
+int fc_gpu_d3d12_probe_device(char *name_out, size_t name_cap)
+{
+    fc_d3d12_cache_t cache;
+    if (!fc_d3d12_cache_get(&cache)) {
+        return 0;
+    }
+    if (name_out != NULL && name_cap > 0u) {
+        const char *label = "Direct3D 12";
+        size_t i = 0u;
+        while (label[i] != '\0' && i + 1u < name_cap) {
+            name_out[i] = label[i];
+            i++;
+        }
+        name_out[i] = '\0';
+    }
+    return 1;
+}
+
 /* Borrowed per-kernel pipeline: the caller must not release it. A
    build failure latches per kernel, so one kernel that fails to
    compile never blocks the other. Building under the cache lock
@@ -1378,6 +1396,13 @@ fc_status_t fc_gpu_d3d12_box_blur(const fc_image_t *src, uint32_t radius, fc_ima
         *out = NULL;
     }
     return FC_ERR_UNSUPPORTED;
+}
+
+int fc_gpu_d3d12_probe_device(char *name_out, size_t name_cap)
+{
+    (void)name_out;
+    (void)name_cap;
+    return 0;
 }
 
 #endif /* defined(FC_GPU_ENABLED) && defined(_WIN32) */

@@ -21,6 +21,10 @@ fc_status_t fc_gpu_d3d12_resize(const fc_image_t *src, uint32_t width, uint32_t 
                                 fc_resize_filter_t filter, fc_image_t **out);
 fc_status_t fc_gpu_d3d12_box_blur(const fc_image_t *src, uint32_t radius,
                                   fc_image_t **out);
+/* Real device-creation probes for fc_device_enumerate: return 1 and
+   copy a display name when a device can be created, else 0. */
+int fc_gpu_d3d12_probe_device(char *name_out, size_t name_cap);
+int fc_gpu_d3d11va_probe_device(char *name_out, size_t name_cap);
 
 /* Hardware video decode entry points (single frame, codec bitstream in). */
 fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len,

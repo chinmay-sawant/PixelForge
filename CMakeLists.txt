@@ -172,7 +172,16 @@ function(fc_apply_hardening target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /GS)
     elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        if(FC_HAS_STACK_PROTECTOR_STRONG)
+        # MinGW runtimes do not consistently provide __stack_chk_fail or
+        # the __*_chk fortified functions the compile probes accept, so
+        # stack-protector/FORTIFY would fail at link time there. Skip
+        # those two on Windows/non-MSVC; clash protection needs no
+        # runtime symbols and stays.
+        set(_fc_hardening_runtime_ok TRUE)
+        if(WIN32 AND NOT MSVC)
+            set(_fc_hardening_runtime_ok FALSE)
+        endif()
+        if(_fc_hardening_runtime_ok AND FC_HAS_STACK_PROTECTOR_STRONG)
             target_compile_options(${target} PRIVATE -fstack-protector-strong)
         endif()
         if(FC_HAS_STACK_CLASH_PROTECTION)
@@ -182,9 +191,11 @@ function(fc_apply_hardening target)
         # configs. This also covers multi-config generators where
         # CMAKE_BUILD_TYPE is empty. -U first clears any fortify level
         # the compiler spec may inject by default (some distros use 3).
-        target_compile_options(${target} PRIVATE
-            "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE>"
-            "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-D_FORTIFY_SOURCE=2>")
+        if(_fc_hardening_runtime_ok)
+            target_compile_options(${target} PRIVATE
+                "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE>"
+                "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-D_FORTIFY_SOURCE=2>")
+        endif()
     endif()
 endfunction()
 
@@ -245,6 +256,11 @@ if(FC_ENABLE_GPU)
 endif()
 if(UNIX AND FC_ENABLE_GPU)
     target_link_libraries(framecore PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(WIN32 AND FC_ENABLE_GPU)
+    # fc_d3d11va.c calls D3D11CreateDevice directly (unlike the
+    # dlopen-based backends), so executables need the import libs.
+    target_link_libraries(framecore PUBLIC d3d11 dxgi dxguid)
 endif()
 
 find_package(Threads REQUIRED)

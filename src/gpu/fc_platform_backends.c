@@ -22,6 +22,7 @@ typedef struct {
 #endif
 
 #include "framecore/fc_device.h"
+#include "fc_accel_internal.h"
 
 #if defined(FC_GPU_ENABLED) && defined(__linux__)
 #include <dlfcn.h>
@@ -135,9 +136,20 @@ void fc_gpu_probe_platform(fc_device_backend_t backend,
     }
 #endif
 #if defined(_WIN32)
-    /* TODO: D3D12/D3D11VA probe needs DXGI enumeration via COM (dxgi.h);
-       not available/compiled here, so honest stub. */
+    /* Real device-creation probes (fc_d3d12.c / fc_d3d11va.c): each
+       attempts an actual device (and video-device QI for D3D11VA)
+       and reports present only on success. */
     if (backend == FC_DEVICE_D3D12 || backend == FC_DEVICE_D3D11VA) {
+        char dev_name[64];
+        int ok;
+        dev_name[0] = '\0';
+        ok = (backend == FC_DEVICE_D3D12)
+                 ? fc_gpu_d3d12_probe_device(dev_name, sizeof(dev_name))
+                 : fc_gpu_d3d11va_probe_device(dev_name, sizeof(dev_name));
+        if (ok) {
+            fc_platform_set_result(out, 1, dev_name[0] != '\0' ? dev_name : name);
+            return;
+        }
         present = 0;
     }
 #endif

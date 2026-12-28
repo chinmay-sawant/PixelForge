@@ -110,12 +110,31 @@ static void fill_entry(fc_device_info_t *entry, fc_device_backend_t backend)
            signals absence. */
         copy_name(entry->name, default_device_name(backend));
     }
-    /* No accelerated kernels yet: present AND implemented is false for
-       every accelerated backend this wave. See the semantics note at
+    /* Implemented kernels exist for Vulkan/Metal/D3D12 compute and for
+       VA-API/D3D11VA/VideoToolbox/MediaCodec video decode; those flags
+       now reflect present && implemented per backend. Encode has no
+       accelerated implementation anywhere. See the semantics note at
        the top of this file. */
-    entry->supports_compute = entry->available && implemented;
-    entry->supports_video_decode = entry->available && implemented;
-    entry->supports_video_encode = entry->available && implemented;
+    entry->supports_compute = 0;
+    entry->supports_video_decode = 0;
+    entry->supports_video_encode = 0;
+    switch (backend) {
+    case FC_DEVICE_VULKAN:
+    case FC_DEVICE_METAL:
+    case FC_DEVICE_D3D12:
+        implemented = 1;
+        entry->supports_compute = entry->available && implemented;
+        break;
+    case FC_DEVICE_VAAPI:
+    case FC_DEVICE_D3D11VA:
+    case FC_DEVICE_VIDEOTOOLBOX:
+    case FC_DEVICE_MEDIACODEC:
+        implemented = 1;
+        entry->supports_video_decode = entry->available && implemented;
+        break;
+    default:
+        break;
+    }
 }
 
 const char *fc_device_backend_name(fc_device_backend_t backend)
@@ -171,9 +190,9 @@ fc_device_backend_t fc_device_best_video_decode_backend(void)
      * implemented: VideoToolbox (Apple), MediaCodec (Android),
      * D3D11VA (Windows), VA-API (Linux), and finally the CPU software
      * path, which always exists. A backend is only chosen when it is
-     * available AND supports_video_decode AND implemented; today no
-     * accelerated path is implemented, so this always returns
-     * FC_DEVICE_CPU, which is the honest answer.
+     * available AND supports_video_decode; returns the first match,
+     * or FC_DEVICE_CPU when no accelerated decode probe succeeded
+     * (the honest answer on hosts without the relevant device).
      */
     static const fc_device_backend_t preference[] = {
         FC_DEVICE_VIDEOTOOLBOX,

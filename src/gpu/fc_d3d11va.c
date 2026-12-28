@@ -118,6 +118,14 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+/* Emit the GUID definitions (IID_ID3D11VideoDevice/Context,
+ * DXVA2_ModeH264_E, ...) in this TU instead of depending on
+ * dxguid.lib/dxva2.lib import data symbols at link time. This is
+ * the only TU that needs them, and static-archive consumers only
+ * pull this object when they use the D3D11VA entry point. */
+#ifndef INITGUID
+#define INITGUID
+#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -2326,6 +2334,46 @@ done:
 }
 
 #endif /* defined(FC_GPU_ENABLED) && defined(_WIN32) */
+
+int fc_gpu_d3d11va_probe_device(char *name_out, size_t name_cap)
+{
+#if defined(FC_GPU_ENABLED) && defined(_WIN32)
+    ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    ID3D11VideoDevice *video_device = NULL;
+    int ok = 0;
+
+    if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0u, NULL, 0u,
+                                 D3D11_SDK_VERSION, &device, NULL, &context)) ||
+        device == NULL) {
+        return 0;
+    }
+    if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_ID3D11VideoDevice,
+                                              (void **)&video_device)) &&
+        video_device != NULL) {
+        ID3D11VideoDevice_Release(video_device);
+        ok = 1;
+    }
+    if (context != NULL) {
+        ID3D11DeviceContext_Release(context);
+    }
+    ID3D11Device_Release(device);
+    if (ok && name_out != NULL && name_cap > 0u) {
+        const char *label = "Direct3D 11 Video Acceleration";
+        size_t i = 0u;
+        while (label[i] != '\0' && i + 1u < name_cap) {
+            name_out[i] = label[i];
+            i++;
+        }
+        name_out[i] = '\0';
+    }
+    return ok;
+#else
+    (void)name_out;
+    (void)name_cap;
+    return 0;
+#endif
+}
 
 fc_status_t fc_gpu_d3d11va_decode_frame(const uint8_t *data, size_t len,
                                         const uint8_t *codec_private, size_t cp_len,
