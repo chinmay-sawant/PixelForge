@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <threads.h>
 
 #define FC_MAXBITS 15
 #define FC_MAX_OUTPUT ((size_t)512 * (size_t)1024 * (size_t)1024)
@@ -145,20 +146,27 @@ static fc_status_t fc_out_append_bytes(fc_buffer_t *out, const uint8_t *data, si
 
 /* ------------------------------------------------------------- Huffman */
 
-/* lut holds 512 entries indexed by the bit-reversed next 9 stream bits.
- * Entry 0 means no code of length <= 9 matches (slow walk decides).
- * Otherwise entry is (code_len << 9) | (symbol + 1); symbol + 1 fits in
- * 9 bits because there are at most 288 symbols in any table here. */
+/* lut holds 1 << lut_bits entries indexed by the bit-reversed next
+ * lut_bits stream bits. Entry 0 means no code of length <= lut_bits
+ * matches (slow walk decides). Otherwise entry is
+ * (code_len << 9) | (symbol + 1); symbol + 1 fits in 9 bits because
+ * there are at most 288 symbols in any table here, and code_len <= 11
+ * fits the remaining bits of the uint16_t entry. Tables built by
+ * fc_huff_build with a larger lut_bits cover longer codes; codes
+ * longer than lut_bits keep entry 0 and take the slow walk. */
+#define FC_HUFF_LUT_BITS_MAX 11
+#define FC_HUFF_LUT_MAX (1 << FC_HUFF_LUT_BITS_MAX)
 typedef struct {
     uint16_t count[FC_MAXBITS + 1];
     uint16_t symbol[FC_LITLEN_SYMBOLS];
-    uint16_t lut[512];
+    int lut_bits;
+    uint16_t lut[FC_HUFF_LUT_MAX];
 } fc_huffman_t;
 
 /* allow_single_incomplete: dist (and CL) trees may have a single 1-bit code.
  * allow_empty: a dist tree may have no codes at all if never used. */
 static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
-                                 int allow_single_incomplete, int allow_empty)
+                                 int allow_single_incomplete, int allow_empty, int lut_bits)
 {
     int symbol;
     int len;
@@ -168,6 +176,10 @@ static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
 
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
     memset(h, 0, sizeof(*h));
+    if (lut_bits < 1 || lut_bits > FC_HUFF_LUT_BITS_MAX) {
+        return FC_ERR_INVALID_FORMAT;
+    }
+    h->lut_bits = lut_bits;
     for (symbol = 0; symbol < n; symbol++) {
         int l = lengths[symbol];
         if (l > FC_MAXBITS) {
@@ -202,14 +214,14 @@ static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
             offs[l]++;
         }
     }
-    /* Primary 9-bit lookup table, built from the same canonical codes
-     * the slow walk decodes. next[len] is the first code of that length
+    /* Primary lookup table, built from the same canonical codes the
+     * slow walk decodes. next[len] is the first code of that length
      * (RFC 1951 section 3.2.2). A code of length L occupies the top L
      * bits of the reversed peek (see fc_huff_decode), so it fills
-     * lut[code << (9 - L) .. (code + 1) << (9 - L)). Codes longer than
-     * 9 bits keep entry 0 in their range and take the slow walk. The
-     * table was zeroed with the rest of *h above; a validated prefix
-     * code assigns each entry at most once. */
+     * lut[code << (lut_bits - L) .. (code + 1) << (lut_bits - L)).
+     * Codes longer than lut_bits keep entry 0 in their range and take
+     * the slow walk. The table was zeroed with the rest of *h above;
+     * a validated prefix code assigns each entry at most once. */
     {
         uint32_t next[FC_MAXBITS + 1];
         int bits;
@@ -225,9 +237,9 @@ static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
             }
             code = next[l];
             next[l]++;
-            if (l <= 9) {
-                uint32_t base = code << (unsigned)(9 - l);
-                uint32_t span = 1u << (unsigned)(9 - l);
+            if (l <= lut_bits) {
+                uint32_t base = code << (unsigned)(lut_bits - l);
+                uint32_t span = 1u << (unsigned)(lut_bits - l);
                 uint32_t j;
                 for (j = 0; j < span; j++) {
                     h->lut[base + j] = (uint16_t)(((uint16_t)l << 9) | (uint16_t)(symbol + 1));
@@ -240,21 +252,22 @@ static fc_status_t fc_huff_build(fc_huffman_t *h, const uint8_t *lengths, int n,
 
 static fc_status_t fc_huff_decode(fc_bit_reader_t *br, const fc_huffman_t *h, int *out)
 {
-    /* Fast path: with at least 9 real bits buffered, peek them without
-     * consuming. Stream bits arrive MSB-of-code first, so reversing the
-     * 9-bit peek puts the code in the top bits, which is how fc_huff_build
-     * laid out the table. The bitcnt guard keeps zero padding past the
-     * end of input from ever matching: with fewer than 9 real bits the
-     * slow walk below decides (and reports truncation) exactly as before.
-     * A table miss also falls through to the slow walk unchanged, so
-     * codes longer than 9 bits and invalid inputs keep their old errors. */
+    /* Fast path: with at least lut_bits real bits buffered, peek them
+     * without consuming. Stream bits arrive MSB-of-code first, so
+     * reversing the lut_bits-bit peek puts the code in the top bits,
+     * which is how fc_huff_build laid out the table. The bitcnt guard
+     * keeps zero padding past the end of input from ever matching:
+     * with fewer than lut_bits real bits the slow walk below decides
+     * (and reports truncation) exactly as before. A table miss also
+     * falls through to the slow walk unchanged, so codes longer than
+     * lut_bits and invalid inputs keep their old errors. */
     fc_br_fill(br);
-    if (br->bitcnt >= 9) {
-        uint32_t peek = (uint32_t)br->bitbuf & 0x1FFu;
+    if (br->bitcnt >= h->lut_bits) {
+        uint32_t peek = (uint32_t)br->bitbuf & ((1u << (unsigned)h->lut_bits) - 1u);
         uint32_t rev = 0;
         uint16_t entry;
         int i;
-        for (i = 0; i < 9; i++) {
+        for (i = 0; i < h->lut_bits; i++) {
             rev = (rev << 1) | ((peek >> (unsigned)i) & 1u);
         }
         entry = h->lut[rev];
@@ -434,6 +447,38 @@ static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
                 memcpy(out->data + out->len, out->data + (out->len - (size_t)distance),
                        (size_t)length);
                 out->len += (size_t)length;
+            } else if (length >= 8u && distance >= 8u) {
+                /* Overlapping match (distance < length) with a wide
+                 * period: the byte loop defines out[start + k] as
+                 * out[start + k - distance], so the produced bytes are
+                 * the distance-byte pattern already at the source,
+                 * repeated. Copy that pattern in chunks of at most
+                 * distance bytes: after the first distance bytes, each
+                 * chunk source ends at or before its destination, so
+                 * memcpy never overlaps and writes exactly the bytes
+                 * the repeating-pattern recurrence defines. Reserve
+                 * first, then take pointers, since reserve may realloc.
+                 * Distance < 8 keeps the byte loop below. */
+                uint32_t done = 0;
+                uint8_t *dst;
+                st = fc_buffer_reserve(out, (size_t)length);
+                if (st != FC_OK) {
+                    return st;
+                }
+                dst = out->data + out->len;
+                while (done < length) {
+                    uint32_t chunk = length - done;
+                    const uint8_t *src;
+                    if (chunk > distance) {
+                        chunk = distance;
+                    }
+                    src = (done < distance) ? (dst - (size_t)distance)
+                                            : (dst + (size_t)done - (size_t)distance);
+                    // NOLINTNEXTLINE
+                    memcpy(dst + (size_t)done, src, (size_t)chunk);
+                    done += chunk;
+                }
+                out->len += (size_t)length;
             } else {
                 for (k = 0; k < length; k++) {
                     size_t src = out->len - (size_t)distance;
@@ -448,13 +493,25 @@ static fc_status_t fc_inflate_compressed(fc_bit_reader_t *br, fc_buffer_t *out,
     }
 }
 
-static fc_status_t fc_inflate_fixed_block(fc_bit_reader_t *br, fc_buffer_t *out, size_t start_len,
-                                          size_t limit)
+/* Fixed litlen/dist tables, built once for the process. call_once
+ * publishes the finished tables before any caller reads them, and
+ * fc_inflate_compressed only reads a table, so concurrent streams may
+ * share these read-only tables without per-stream copies. The fixed
+ * litlen lengths are 7, 8 and 9 bits and the fixed dist lengths are
+ * 5 bits, so a 9-bit table already covers every fixed code: widening
+ * these two tables would add no hits, only build cost and a wider
+ * tail guard. The 11-bit and 10-bit widths are used for dynamic
+ * litlen and dist tables below, where codes longer than 9 bits occur. */
+static fc_huffman_t fc_fixed_lit;
+static fc_huffman_t fc_fixed_dist;
+static fc_status_t fc_fixed_build_status;
+// NOLINTNEXTLINE(misc-include-cleaner)
+static once_flag fc_fixed_once = ONCE_FLAG_INIT;
+
+static void fc_build_fixed_tables(void)
 {
     uint8_t lit_lengths[FC_LITLEN_SYMBOLS];
     uint8_t dist_lengths[FC_DIST_SYMBOLS];
-    fc_huffman_t lit;
-    fc_huffman_t dist;
     int i;
     fc_status_t st;
 
@@ -473,15 +530,21 @@ static fc_status_t fc_inflate_fixed_block(fc_bit_reader_t *br, fc_buffer_t *out,
     for (i = 0; i < FC_DIST_SYMBOLS; i++) {
         dist_lengths[i] = 5;
     }
-    st = fc_huff_build(&lit, lit_lengths, FC_LITLEN_SYMBOLS, 0, 0);
-    if (st != FC_OK) {
-        return st;
+    st = fc_huff_build(&fc_fixed_lit, lit_lengths, FC_LITLEN_SYMBOLS, 0, 0, 9);
+    if (st == FC_OK) {
+        st = fc_huff_build(&fc_fixed_dist, dist_lengths, FC_DIST_SYMBOLS, 0, 0, 9);
     }
-    st = fc_huff_build(&dist, dist_lengths, FC_DIST_SYMBOLS, 0, 0);
-    if (st != FC_OK) {
-        return st;
+    fc_fixed_build_status = st;
+}
+
+static fc_status_t fc_inflate_fixed_block(fc_bit_reader_t *br, fc_buffer_t *out, size_t start_len,
+                                          size_t limit)
+{
+    call_once(&fc_fixed_once, fc_build_fixed_tables);
+    if (fc_fixed_build_status != FC_OK) {
+        return fc_fixed_build_status;
     }
-    return fc_inflate_compressed(br, out, &lit, &dist, start_len, limit);
+    return fc_inflate_compressed(br, out, &fc_fixed_lit, &fc_fixed_dist, start_len, limit);
 }
 
 static fc_status_t fc_inflate_dynamic_block(fc_bit_reader_t *br, fc_buffer_t *out, size_t start_len,
@@ -534,7 +597,7 @@ static fc_status_t fc_inflate_dynamic_block(fc_bit_reader_t *br, fc_buffer_t *ou
         }
         cl_lengths[order[i]] = (uint8_t)v;
     }
-    st = fc_huff_build(&clh, cl_lengths, 19, 1, 0);
+    st = fc_huff_build(&clh, cl_lengths, 19, 1, 0, 9);
     if (st != FC_OK) {
         return st;
     }
@@ -608,11 +671,18 @@ static fc_status_t fc_inflate_dynamic_block(fc_bit_reader_t *br, fc_buffer_t *ou
     if (lengths[256] == 0) {
         return FC_ERR_INVALID_FORMAT;
     }
-    st = fc_huff_build(&lit, lengths, nlit, 0, 0);
+    /* Dynamic litlen codes may run to 15 bits, so the lit table gets
+     * an 11-bit primary table; the dist table gets 10 bits. Codes
+     * longer than the table width keep lut entry 0 and take the slow
+     * walk in fc_huff_decode, so wider tables change only which
+     * symbols take the fast path, never the symbol or bit count a
+     * hit consumes. Both tables are rebuilt per dynamic block, as
+     * before; only the fixed tables above are process-wide. */
+    st = fc_huff_build(&lit, lengths, nlit, 0, 0, 11);
     if (st != FC_OK) {
         return st;
     }
-    st = fc_huff_build(&dist, lengths + nlit, ndist, 1, 1);
+    st = fc_huff_build(&dist, lengths + nlit, ndist, 1, 1, 10);
     if (st != FC_OK) {
         return st;
     }
@@ -756,7 +826,10 @@ fc_status_t fc_zlib_decompress_bounded(const uint8_t *in, size_t in_len, size_t 
  * (RFC 1951 section 3.2.6). Input is split into 65535-byte blocks; per
  * block the exact fixed-block bit cost is compared against the stored
  * cost and the cheaper encoding is emitted, so incompressible data
- * never expands by more than the stored-block overhead. */
+ * never expands by more than the stored-block overhead. A dynamic
+ * Huffman block is also a candidate when its exact bit cost beats
+ * both, subject to the inflate-and-compare self-check at
+ * fc_cmp_dynamic_verified; see that section. */
 #define FC_CMP_HASH_BITS 15
 #define FC_CMP_HASH_SIZE (1 << FC_CMP_HASH_BITS)
 #define FC_CMP_WINDOW_SIZE 32768
@@ -1183,6 +1256,512 @@ static fc_status_t fc_cmp_emit_fixed_block(fc_cmp_bw_t *bw, const fc_cmp_fixed_t
     return fc_cmp_bw_put_huff(bw, fixed->lit_code[256], fixed->lit_len[256]);
 }
 
+/* ------------------------------------------------ Dynamic Huffman (opt-in)
+ *
+ * A dynamic block (BTYPE=10) is a candidate only when its exact bit
+ * cost is strictly below both the fixed and stored costs for the same
+ * tokens. Before emitting it to the caller's stream it is emitted to
+ * a temporary buffer as a standalone final block and inflated back
+ * with fc_deflate_decompress; the bytes produced must equal the block
+ * input exactly. If building, emitting, inflating or comparing fails
+ * for any reason, the block falls back to the fixed/stored choice, so
+ * a builder bug cannot leave the claimed smaller stream in the
+ * output. The verified bit sequence after the first (BFINAL) bit is
+ * the same however the block is embedded, so verification with
+ * BFINAL=1 also covers a non-final embedding. Cost on a block that
+ * passes: the dynamic block is emitted twice (temporary, then the
+ * real stream) plus one inflate of the block. */
+
+typedef struct {
+    uint8_t sym;    /* code-length symbol 0..18 */
+    uint16_t rep;   /* repeat count for 16/17/18, else 1 */
+} fc_cmp_rle_t;
+
+typedef struct {
+    uint16_t lit_code[FC_LITLEN_SYMBOLS];
+    uint8_t lit_len[FC_LITLEN_SYMBOLS];
+    uint16_t dist_code[FC_DIST_SYMBOLS];
+    uint8_t dist_len[FC_DIST_SYMBOLS];
+    uint16_t cl_code[19];
+    uint8_t cl_len[19];
+    int nlit;
+    int ndist;
+    int nclen;
+    size_t nrle;
+    fc_cmp_rle_t rle[FC_LITLEN_SYMBOLS + FC_DIST_SYMBOLS];
+} fc_cmp_dynamic_t;
+
+static const uint8_t fc_cmp_cl_order[19] = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
+                                           11, 4,  12, 3, 13, 2, 14, 1, 15};
+
+static int fc_cmp_huff_pick_root(const uint32_t *node_freq, const int *node_depth,
+                                 const int *node_parent, int node_count, int exclude)
+{
+    int best = -1;
+    int i;
+    for (i = 0; i < node_count; i++) {
+        if (i == exclude || node_parent[i] >= 0) {
+            continue;
+        }
+        if (best < 0 || node_freq[i] < node_freq[best] ||
+            (node_freq[i] == node_freq[best] && node_depth[i] < node_depth[best])) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* Code lengths from a plain Huffman tree over the nonzero
+ * frequencies; the shallow-on-ties pick keeps depths down. Returns 0
+ * (caller falls back) when there is no symbol, when the deepest leaf
+ * exceeds max_bits, or when the Kraft sum is not exactly 1 for two or
+ * more symbols. A single symbol gets length 1; callers that need a
+ * complete tree add a dummy symbol's frequency first (see the dist
+ * and code-length handling in fc_cmp_build_dynamic). */
+static int fc_cmp_compute_huff_lengths(const uint32_t *freq, int n, int max_bits, uint8_t *lens)
+{
+    uint32_t node_freq[2 * FC_LITLEN_SYMBOLS];
+    int node_parent[2 * FC_LITLEN_SYMBOLS];
+    int node_depth[2 * FC_LITLEN_SYMBOLS];
+    int node_symbol[2 * FC_LITLEN_SYMBOLS];
+    int node_count = 0;
+    int nonzero = 0;
+    int only = -1;
+    int sym;
+    uint32_t kraft = 0;
+    int i;
+
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(lens, 0, (size_t)n);
+    for (sym = 0; sym < n; sym++) {
+        if (freq[sym] == 0) {
+            continue;
+        }
+        nonzero++;
+        only = sym;
+        node_freq[node_count] = freq[sym];
+        node_parent[node_count] = -1;
+        node_depth[node_count] = 0;
+        node_symbol[node_count] = sym;
+        node_count++;
+    }
+    if (nonzero == 0) {
+        return 0;
+    }
+    if (nonzero == 1) {
+        lens[only] = 1;
+        return 1;
+    }
+    for (;;) {
+        int roots = 0;
+        int a;
+        int b;
+        for (i = 0; i < node_count; i++) {
+            if (node_parent[i] < 0) {
+                roots++;
+            }
+        }
+        if (roots <= 1) {
+            break;
+        }
+        a = fc_cmp_huff_pick_root(node_freq, node_depth, node_parent, node_count, -1);
+        b = fc_cmp_huff_pick_root(node_freq, node_depth, node_parent, node_count, a);
+        if (a < 0 || b < 0 || a == b || node_count >= 2 * FC_LITLEN_SYMBOLS) {
+            return 0;
+        }
+        node_freq[node_count] = node_freq[a] + node_freq[b];
+        node_depth[node_count] =
+            (node_depth[a] > node_depth[b] ? node_depth[a] : node_depth[b]) + 1;
+        node_symbol[node_count] = -1;
+        node_parent[node_count] = -1;
+        node_parent[a] = node_count;
+        node_parent[b] = node_count;
+        node_count++;
+    }
+    for (i = 0; i < node_count; i++) {
+        int depth = 0;
+        int p = i;
+        if (node_symbol[i] < 0) {
+            continue;
+        }
+        while (node_parent[p] >= 0) {
+            depth++;
+            p = node_parent[p];
+            if (depth > max_bits) {
+                return 0;
+            }
+        }
+        if (depth == 0 || depth > max_bits) {
+            return 0;
+        }
+        lens[node_symbol[i]] = (uint8_t)depth;
+        kraft += 1u << (unsigned)(max_bits - depth);
+    }
+    return kraft == (1u << (unsigned)max_bits);
+}
+
+static int fc_cmp_rle_push(fc_cmp_dynamic_t *dyn, uint8_t sym, uint16_t rep)
+{
+    if (dyn->nrle >= sizeof(dyn->rle) / sizeof(dyn->rle[0])) {
+        return 0;
+    }
+    dyn->rle[dyn->nrle].sym = sym;
+    dyn->rle[dyn->nrle].rep = rep;
+    dyn->nrle++;
+    return 1;
+}
+
+static int fc_cmp_rle_extra_bits(int sym)
+{
+    if (sym == 16) {
+        return 2;
+    }
+    if (sym == 17) {
+        return 3;
+    }
+    if (sym == 18) {
+        return 7;
+    }
+    return 0;
+}
+
+/* Builds dynamic litlen/dist/code-length tables for these tokens and
+ * their exact bit cost (3-bit header, counts, code-length table,
+ * RLE tokens, payload, end-of-block). Returns 0 when no usable
+ * dynamic table exists, in which case the caller emits fixed/stored. */
+static int fc_cmp_build_dynamic(const fc_cmp_token_t *toks, size_t count,
+                                fc_cmp_dynamic_t *dyn, size_t *out_bits)
+{
+    uint32_t lit_freq[FC_LITLEN_SYMBOLS];
+    uint32_t dist_freq[FC_DIST_SYMBOLS];
+    uint32_t cl_freq[19];
+    uint8_t seq[FC_LITLEN_SYMBOLS + FC_DIST_SYMBOLS];
+    size_t bits;
+    size_t i;
+    int s;
+
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(dyn, 0, sizeof(*dyn));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(lit_freq, 0, sizeof(lit_freq));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(dist_freq, 0, sizeof(dist_freq));
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
+    memset(cl_freq, 0, sizeof(cl_freq));
+
+    for (i = 0; i < count; i++) {
+        if (toks[i].len == 0) {
+            lit_freq[toks[i].lit]++;
+        } else {
+            int li = fc_cmp_length_index(toks[i].len);
+            int ds = fc_cmp_dist_index(toks[i].dist);
+            lit_freq[257 + li]++;
+            dist_freq[ds]++;
+        }
+    }
+    lit_freq[256]++;
+
+    if (!fc_cmp_compute_huff_lengths(lit_freq, FC_LITLEN_SYMBOLS, FC_MAXBITS, dyn->lit_len)) {
+        return 0;
+    }
+    dyn->nlit = 257;
+    for (s = FC_LITLEN_SYMBOLS - 1; s >= 0; s--) {
+        if (dyn->lit_len[s] != 0) {
+            dyn->nlit = s + 1;
+            break;
+        }
+    }
+    if (dyn->nlit < 257) {
+        dyn->nlit = 257;
+    }
+
+    /* Distances: at most one real symbol gets a dummy partner so the
+     * tree is complete (two 1-bit codes) instead of a lone 1-bit code
+     * some inflaters reject. */
+    {
+        int used_count = 0;
+        int used_sym = -1;
+        for (s = 0; s < FC_DIST_SYMBOLS; s++) {
+            if (dist_freq[s] != 0) {
+                used_count++;
+                used_sym = s;
+            }
+        }
+        if (used_count == 1) {
+            dist_freq[used_sym == 0 ? 1 : 0] = 1u;
+        } else if (used_count == 0) {
+            dist_freq[0] = 1u;
+            dist_freq[1] = 1u;
+        }
+    }
+    if (!fc_cmp_compute_huff_lengths(dist_freq, FC_DIST_SYMBOLS, FC_MAXBITS, dyn->dist_len)) {
+        return 0;
+    }
+    dyn->ndist = 1;
+    for (s = FC_DIST_SYMBOLS - 1; s >= 0; s--) {
+        if (dyn->dist_len[s] != 0) {
+            dyn->ndist = s + 1;
+            break;
+        }
+    }
+
+    for (s = 0; s < dyn->nlit; s++) {
+        seq[s] = dyn->lit_len[s];
+    }
+    for (s = 0; s < dyn->ndist; s++) {
+        seq[dyn->nlit + s] = dyn->dist_len[s];
+    }
+
+    /* RLE of the concatenated lengths (RFC 1951 section 3.2.7):
+     * literal lengths, 16 repeats the previous length 3-6 times,
+     * 17 and 18 repeat a zero length 3-10 and 11-138 times. Runs of
+     * one or two that a chunk leaves behind become literal symbols. */
+    {
+        size_t total = (size_t)dyn->nlit + (size_t)dyn->ndist;
+        size_t idx = 0;
+        while (idx < total) {
+            uint8_t val = seq[idx];
+            size_t run = 1;
+            size_t rem;
+            while (idx + run < total && seq[idx + run] == val) {
+                run++;
+            }
+            if (val == 0) {
+                rem = run;
+                while (rem > 0) {
+                    uint16_t take;
+                    if (rem >= 11u) {
+                        take = (uint16_t)(rem < 138u ? rem : 138u);
+                        if (!fc_cmp_rle_push(dyn, 18u, take)) {
+                            return 0;
+                        }
+                    } else if (rem >= 3u) {
+                        take = (uint16_t)(rem < 10u ? rem : 10u);
+                        if (!fc_cmp_rle_push(dyn, 17u, take)) {
+                            return 0;
+                        }
+                    } else {
+                        take = 1u;
+                        if (!fc_cmp_rle_push(dyn, 0u, take)) {
+                            return 0;
+                        }
+                    }
+                    rem -= (size_t)take;
+                }
+            } else {
+                if (!fc_cmp_rle_push(dyn, val, 1u)) {
+                    return 0;
+                }
+                rem = run - 1u;
+                while (rem > 0) {
+                    uint16_t take;
+                    if (rem >= 3u) {
+                        take = (uint16_t)(rem < 6u ? rem : 6u);
+                        if (!fc_cmp_rle_push(dyn, 16u, take)) {
+                            return 0;
+                        }
+                    } else {
+                        take = 1u;
+                        if (!fc_cmp_rle_push(dyn, val, take)) {
+                            return 0;
+                        }
+                    }
+                    rem -= (size_t)take;
+                }
+            }
+            idx += run;
+        }
+    }
+
+    for (i = 0; i < dyn->nrle; i++) {
+        cl_freq[dyn->rle[i].sym]++;
+    }
+    {
+        int used_count = 0;
+        int used_sym = -1;
+        for (s = 0; s < 19; s++) {
+            if (cl_freq[s] != 0) {
+                used_count++;
+                used_sym = s;
+            }
+        }
+        if (used_count == 1) {
+            cl_freq[used_sym == 0 ? 1 : 0] = 1u;
+        } else if (used_count == 0) {
+            cl_freq[0] = 1u;
+            cl_freq[1] = 1u;
+        }
+    }
+    /* Code-length code lengths are at most 7 bits (3-bit header
+     * fields); a deeper tree makes this block fixed/stored instead. */
+    if (!fc_cmp_compute_huff_lengths(cl_freq, 19, 7, dyn->cl_len)) {
+        return 0;
+    }
+    dyn->nclen = 4;
+    for (s = 18; s >= 0; s--) {
+        if (dyn->cl_len[fc_cmp_cl_order[s]] != 0) {
+            dyn->nclen = s + 1;
+            break;
+        }
+    }
+    if (dyn->nclen < 4) {
+        dyn->nclen = 4;
+    }
+
+    fc_cmp_build_codes(dyn->lit_len, dyn->nlit, dyn->lit_code);
+    fc_cmp_build_codes(dyn->dist_len, dyn->ndist, dyn->dist_code);
+    fc_cmp_build_codes(dyn->cl_len, 19, dyn->cl_code);
+
+    bits = 3u + 5u + 5u + 4u + (size_t)dyn->nclen * 3u;
+    for (i = 0; i < dyn->nrle; i++) {
+        bits += (size_t)dyn->cl_len[dyn->rle[i].sym] +
+                (size_t)fc_cmp_rle_extra_bits(dyn->rle[i].sym);
+    }
+    if (dyn->lit_len[256] == 0) {
+        return 0;
+    }
+    bits += (size_t)dyn->lit_len[256];
+    for (i = 0; i < count; i++) {
+        if (toks[i].len == 0) {
+            if (dyn->lit_len[toks[i].lit] == 0) {
+                return 0;
+            }
+            bits += (size_t)dyn->lit_len[toks[i].lit];
+        } else {
+            int li = fc_cmp_length_index(toks[i].len);
+            int ds = fc_cmp_dist_index(toks[i].dist);
+            if (dyn->lit_len[257 + li] == 0 || dyn->dist_len[ds] == 0) {
+                return 0;
+            }
+            bits += (size_t)dyn->lit_len[257 + li] + (size_t)fc_length_extra[li] +
+                    (size_t)dyn->dist_len[ds] + (size_t)fc_dist_extra[ds];
+        }
+    }
+    *out_bits = bits;
+    return 1;
+}
+
+static fc_status_t fc_cmp_emit_dynamic_token(fc_cmp_bw_t *bw, const fc_cmp_dynamic_t *dyn,
+                                             const fc_cmp_token_t *tok)
+{
+    fc_status_t st;
+    int li;
+    int ds;
+
+    if (tok->len == 0) {
+        return fc_cmp_bw_put_huff(bw, dyn->lit_code[tok->lit], dyn->lit_len[tok->lit]);
+    }
+    li = fc_cmp_length_index(tok->len);
+    st = fc_cmp_bw_put_huff(bw, dyn->lit_code[257 + li], dyn->lit_len[257 + li]);
+    if (st != FC_OK) {
+        return st;
+    }
+    st = fc_cmp_bw_put(bw, (uint32_t)(tok->len - (int)fc_length_base[li]),
+                       fc_length_extra[li]);
+    if (st != FC_OK) {
+        return st;
+    }
+    ds = fc_cmp_dist_index(tok->dist);
+    st = fc_cmp_bw_put_huff(bw, dyn->dist_code[ds], dyn->dist_len[ds]);
+    if (st != FC_OK) {
+        return st;
+    }
+    return fc_cmp_bw_put(bw, (uint32_t)(tok->dist - (int)fc_dist_base[ds]),
+                         fc_dist_extra[ds]);
+}
+
+static fc_status_t fc_cmp_emit_dynamic_block(fc_cmp_bw_t *bw, const fc_cmp_dynamic_t *dyn,
+                                             const fc_cmp_token_t *toks, size_t count, int last)
+{
+    fc_status_t st = fc_cmp_bw_put(bw, last ? 1u : 0u, 1); /* BFINAL */
+    size_t i;
+    int j;
+
+    if (st != FC_OK) {
+        return st;
+    }
+    st = fc_cmp_bw_put(bw, 2u, 2); /* BTYPE = 10 (dynamic Huffman) */
+    if (st != FC_OK) {
+        return st;
+    }
+    st = fc_cmp_bw_put(bw, (uint32_t)(dyn->nlit - 257), 5); /* HLIT */
+    if (st != FC_OK) {
+        return st;
+    }
+    st = fc_cmp_bw_put(bw, (uint32_t)(dyn->ndist - 1), 5); /* HDIST */
+    if (st != FC_OK) {
+        return st;
+    }
+    st = fc_cmp_bw_put(bw, (uint32_t)(dyn->nclen - 4), 4); /* HCLEN */
+    if (st != FC_OK) {
+        return st;
+    }
+    for (j = 0; j < dyn->nclen; j++) {
+        st = fc_cmp_bw_put(bw, (uint32_t)dyn->cl_len[fc_cmp_cl_order[j]], 3);
+        if (st != FC_OK) {
+            return st;
+        }
+    }
+    for (i = 0; i < dyn->nrle; i++) {
+        int sym = dyn->rle[i].sym;
+        uint32_t rep = dyn->rle[i].rep;
+        st = fc_cmp_bw_put_huff(bw, dyn->cl_code[sym], dyn->cl_len[sym]);
+        if (st != FC_OK) {
+            return st;
+        }
+        if (sym == 16) {
+            st = fc_cmp_bw_put(bw, rep - 3u, 2);
+        } else if (sym == 17) {
+            st = fc_cmp_bw_put(bw, rep - 3u, 3);
+        } else if (sym == 18) {
+            st = fc_cmp_bw_put(bw, rep - 11u, 7);
+        }
+        if (st != FC_OK) {
+            return st;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        st = fc_cmp_emit_dynamic_token(bw, dyn, &toks[i]);
+        if (st != FC_OK) {
+            return st;
+        }
+    }
+    return fc_cmp_bw_put_huff(bw, dyn->lit_code[256], dyn->lit_len[256]);
+}
+
+/* Self-check described above: inflate the temporary standalone block
+ * and compare byte-for-byte with the block input. Any failure,
+ * including allocation failure, returns 0 and the caller falls back. */
+static int fc_cmp_dynamic_verified(const fc_cmp_dynamic_t *dyn, const fc_cmp_token_t *toks,
+                                   size_t count, const uint8_t *input, size_t input_len)
+{
+    fc_buffer_t tmp;
+    fc_buffer_t verify;
+    fc_cmp_bw_t bw;
+    fc_status_t st;
+    int ok = 0;
+
+    fc_buffer_init(&tmp);
+    fc_buffer_init(&verify);
+    bw.out = &tmp;
+    bw.bitbuf = 0;
+    bw.bitcnt = 0;
+    st = fc_cmp_emit_dynamic_block(&bw, dyn, toks, count, 1);
+    if (st == FC_OK) {
+        st = fc_cmp_bw_align(&bw);
+    }
+    if (st == FC_OK) {
+        st = fc_deflate_decompress(tmp.data, tmp.len, &verify);
+    }
+    if (st == FC_OK && verify.len == input_len &&
+        (input_len == 0 || memcmp(verify.data, input, input_len) == 0)) {
+        ok = 1;
+    }
+    fc_buffer_free(&tmp);
+    fc_buffer_free(&verify);
+    return ok;
+}
+
 /* len must be <= 65535. */
 static fc_status_t fc_cmp_emit_stored_block(fc_cmp_bw_t *bw, const uint8_t *data, size_t len,
                                             int last)
@@ -1311,10 +1890,24 @@ fc_status_t fc_deflate_compress(const uint8_t *in, size_t in_len, fc_buffer_t *o
             used = (size_t)((bw.bitcnt + 3) % 8);
             pad = used == 0 ? 0 : 8 - used;
             stored_bits = 3 + pad + 32 + chunk * 8;
-            if (fixed_bits <= stored_bits) {
-                st = fc_cmp_emit_fixed_block(&bw, &fixed, toks, ntok, last);
-            } else {
-                st = fc_cmp_emit_stored_block(&bw, in + offset, chunk, last);
+            {
+                /* Dynamic candidate: only a strictly smallest exact
+                 * bit cost, then only after the self-check inflates a
+                 * temporary copy back to this block's input bytes. */
+                fc_cmp_dynamic_t dyn;
+                size_t dyn_bits = 0;
+                int use_dynamic = 0;
+                if (fc_cmp_build_dynamic(toks, ntok, &dyn, &dyn_bits) &&
+                    dyn_bits < fixed_bits && dyn_bits < stored_bits) {
+                    use_dynamic = fc_cmp_dynamic_verified(&dyn, toks, ntok, in + offset, chunk);
+                }
+                if (use_dynamic) {
+                    st = fc_cmp_emit_dynamic_block(&bw, &dyn, toks, ntok, last);
+                } else if (fixed_bits <= stored_bits) {
+                    st = fc_cmp_emit_fixed_block(&bw, &fixed, toks, ntok, last);
+                } else {
+                    st = fc_cmp_emit_stored_block(&bw, in + offset, chunk, last);
+                }
             }
             if (st != FC_OK) {
                 fc_mem_free(NULL, toks);

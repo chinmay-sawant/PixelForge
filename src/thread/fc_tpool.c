@@ -14,14 +14,18 @@
      from a task deadlocks by construction (the caller is itself counted
      as running work).
    - All pool-internal fc_mem_alloc/fc_mem_free calls for queue nodes
-     happen under the pool mutex (submit allocates under it, completed
-     nodes are retired to a list and reaped under it, destroy frees the
-     remainder after joining), so pool bookkeeping never races itself.
-     The fc_mem statistics counters are atomic (see fc_alloc.c), so
-     concurrent fc_mem_* calls from several producer threads are safe
-     as well. */
+     happen under the pool mutex (submit takes a node from the bounded
+     cache or allocates under it, finished and cancelled nodes go back
+     to the cache under it, destroy frees the remainder after
+     joining), so pool bookkeeping never races itself. The fc_mem
+     statistics counters are atomic (see fc_alloc.c), so concurrent
+     fc_mem_* calls from several producer threads are safe as well. */
 
 #define FC_TPOOL_MAX_WORKERS ((size_t)256)
+/* Cap on recycled queue nodes kept per pool. A finished or cancelled
+ * node goes on the cache only below this count; past it the node is
+ * freed instead, so a burst of submissions cannot pin memory. */
+#define FC_TPOOL_NODE_CACHE_MAX ((size_t)256)
 
 typedef struct fc_task_node {
     fc_task_fn fn;
@@ -36,7 +40,8 @@ struct fc_tpool {
     fc_cond_t *not_full_cond;
     fc_task_node_t *head;
     fc_task_node_t *tail;
-    fc_task_node_t *retired;
+    fc_task_node_t *free_nodes; /* bounded cache of reusable nodes */
+    size_t free_count;          /* nodes currently in free_nodes */
     fc_thread_t **workers;
     size_t worker_count;
     size_t pending; /* queued + running */
@@ -53,18 +58,50 @@ static size_t fc_ceil_div(size_t value, size_t divisor)
     return value / divisor + ((value % divisor) != 0 ? (size_t)1 : (size_t)0);
 }
 
-/* Requires pool->mutex held. */
-static void fc_tpool_reap_retired_locked(fc_tpool_t *pool)
+/* Requires pool->mutex held. Sends a finished or cancelled node back
+ * to the bounded cache for the next submit, or frees it when the
+ * cache is full. A node enters the cache only when no task can still
+ * be executing from it: workers copy fn and arg out under the mutex
+ * before running the task and recycle the node only after the task
+ * returns and the mutex is held again, and cancel_pending touches
+ * queued nodes only. Every cache access sits under pool->mutex, and
+ * destroy frees the cache after all workers are joined, so a cached
+ * node is never read or written concurrently. */
+static void fc_tpool_recycle_node_locked(fc_tpool_t *pool, fc_task_node_t *node)
 {
-    fc_task_node_t *node = pool->retired;
-
-    pool->retired = NULL;
-    while (node != NULL) {
-        fc_task_node_t *next = node->next;
-
+    if (pool->free_count < FC_TPOOL_NODE_CACHE_MAX) {
+        node->next = pool->free_nodes;
+        pool->free_nodes = node;
+        pool->free_count += 1;
+    } else {
         fc_mem_free(NULL, node);
-        node = next;
     }
+}
+
+/* Requires pool->mutex held. */
+static void fc_tpool_recycle_list_locked(fc_tpool_t *pool, fc_task_node_t *head)
+{
+    while (head != NULL) {
+        fc_task_node_t *next = head->next;
+
+        fc_tpool_recycle_node_locked(pool, head);
+        head = next;
+    }
+}
+
+/* Requires pool->mutex held. Pops a cached node when one is free,
+ * otherwise allocates. The next reuse overwrites fn, arg, and next
+ * before the node is queued, so stale fields never survive. */
+static fc_task_node_t *fc_tpool_take_node_locked(fc_tpool_t *pool)
+{
+    fc_task_node_t *node = pool->free_nodes;
+
+    if (node != NULL) {
+        pool->free_nodes = node->next;
+        pool->free_count -= 1;
+        return node;
+    }
+    return (fc_task_node_t *)fc_mem_alloc(NULL, sizeof(*node));
 }
 
 static void fc_tpool_free_node_list(fc_task_node_t *head)
@@ -81,7 +118,7 @@ static void fc_tpool_free_node_list(fc_task_node_t *head)
 static void fc_tpool_release_storage(fc_tpool_t *pool)
 {
     fc_tpool_free_node_list(pool->head);
-    fc_tpool_free_node_list(pool->retired);
+    fc_tpool_free_node_list(pool->free_nodes);
     fc_cond_destroy(pool->work_cond);
     fc_cond_destroy(pool->done_cond);
     fc_cond_destroy(pool->not_full_cond);
@@ -151,8 +188,7 @@ static int fc_tpool_worker_main(void *arg)
         fc_mutex_unlock(pool->mutex);
         fn(task_arg);
         fc_mutex_lock(pool->mutex);
-        node->next = pool->retired;
-        pool->retired = node;
+        fc_tpool_recycle_node_locked(pool, node);
         pool->pending -= 1;
         if (pool->pending == 0) {
             /* Broadcast, not signal: several threads may wait in
@@ -277,7 +313,7 @@ static fc_status_t fc_tpool_submit_common(fc_tpool_t *pool, fc_task_fn fn, void 
             return FC_ERR_CANCELED;
         }
     }
-    node = (fc_task_node_t *)fc_mem_alloc(NULL, sizeof(*node));
+    node = fc_tpool_take_node_locked(pool);
     if (node == NULL) {
         fc_mutex_unlock(pool->mutex);
         return FC_ERR_OOM;
@@ -293,7 +329,6 @@ static fc_status_t fc_tpool_submit_common(fc_tpool_t *pool, fc_task_fn fn, void 
     pool->tail = node;
     pool->pending += 1;
     pool->queued_count += 1;
-    fc_tpool_reap_retired_locked(pool);
     /* One signal per queued task: a worker that wakes to find the task
        already taken by another worker simply re-waits, and a worker
        that finishes a task rechecks head under the mutex before
@@ -337,7 +372,7 @@ size_t fc_tpool_cancel_pending(fc_tpool_t *pool)
        wake them; running tasks are unaffected. Future submitters
        capture the new generation and are unaffected. */
     pool->cancel_generation += 1;
-    fc_tpool_free_node_list(dropped);
+    fc_tpool_recycle_list_locked(pool, dropped);
     if (pool->pending == 0) {
         /* Broadcast as in worker_main: every waiter must wake. */
         (void)fc_cond_broadcast(pool->done_cond);
@@ -360,7 +395,6 @@ void fc_tpool_wait(fc_tpool_t *pool)
     while (pool->pending > 0) {
         (void)fc_cond_wait(pool->done_cond, pool->mutex);
     }
-    fc_tpool_reap_retired_locked(pool);
     pool->waiters -= 1;
     if (pool->waiters == 0 && pool->blocked_submitters == 0) {
         /* Release a destroyer waiting for the counts to drain. */

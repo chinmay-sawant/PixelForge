@@ -1652,7 +1652,9 @@ static int fc_d3d_fence(ID3D11Device *device, ID3D11DeviceContext *context)
         if (hr != S_FALSE) {
             break;
         }
-        Sleep(2u);
+        if (iter + 1 < FC_D3D_FENCE_MAX_ATTEMPTS) {
+            Sleep(2u);
+        }
     }
     fc_d3d_release(query);
     return signalled;
@@ -1743,8 +1745,10 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
     /* VP source-rect units are luma samples and the NV12 input is
      * 2x2 chroma-subsampled, so crop origins must be even. The SPS
      * parser stores crops already multiplied by the 2-sample crop
-     * unit, making this unreachable today; keep it as the guard that
-     * documents the alignment the rect at the blit relies on. */
+     * unit (cl/cr/ct/cb * 2), so every value reaching this guard is
+     * even by construction and a valid stream is never rejected
+     * here. Keep it as the guard that documents the alignment the
+     * rect at the blit relies on, in case the parser ever changes. */
     if ((sps->crop_left | sps->crop_right | sps->crop_top | sps->crop_bottom) & 1u) {
         goto done;
     }
@@ -1921,14 +1925,23 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
         UINT needed = 0u;
         BOOL format_supported = FALSE;
         int profile_found = 0;
+        GUID decoder_profile;
         UINT pi;
 
+        memset(&decoder_profile, 0, sizeof(decoder_profile));
         profile_count = ID3D11VideoDevice_GetVideoDecoderProfileCount(video_device);
         for (pi = 0u; pi < profile_count; pi++) {
             GUID profile;
             memset(&profile, 0, sizeof(profile));
             if (SUCCEEDED(ID3D11VideoDevice_GetVideoDecoderProfile(video_device, pi, &profile)) &&
                 memcmp(&profile, &DXVA2_ModeH264_VLD_NoFGT, sizeof(profile)) == 0) {
+                /* Keep the GUID the device enumerated at index pi.
+                 * No later D3D11VA call takes a profile index (the
+                 * decoder desc, format check and output view all take
+                 * the GUID), so the enumerated GUID, verified equal
+                 * to the macro above, is what creation below uses.
+                 * Index 0 is never assumed. */
+                decoder_profile = profile;
                 profile_found = 1;
                 break;
             }
@@ -1937,7 +1950,7 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
             goto done;
         }
         memset(&decoder_desc, 0, sizeof(decoder_desc));
-        decoder_desc.Guid = DXVA2_ModeH264_VLD_NoFGT;
+        decoder_desc.Guid = decoder_profile;
         decoder_desc.SampleWidth = coded_width;
         decoder_desc.SampleHeight = coded_height;
         decoder_desc.OutputFormat = DXGI_FORMAT_NV12;
@@ -2006,7 +2019,7 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
                 goto done;
             }
             memset(&view_desc, 0, sizeof(view_desc));
-            view_desc.DecodeProfile = DXVA2_ModeH264_VLD_NoFGT;
+            view_desc.DecodeProfile = decoder_profile;
             view_desc.ViewDimension = D3D11_VDOV_DIMENSION_TEXTURE2D;
             view_desc.Texture2D.ArraySlice = 0u;
             if (FAILED(ID3D11VideoDevice_CreateVideoDecoderOutputView(
@@ -2063,6 +2076,11 @@ static fc_status_t fc_d3d11va_windows_decode(const uint8_t *data, size_t len,
                                                         0u, NULL))) {
             goto done;
         }
+        /* A successful BeginFrame must be paired with EndFrame even
+         * when SubmitDecoderBuffers fails, so EndFrame runs
+         * unconditionally next and there is no return path between
+         * the two calls. A failed BeginFrame opened no frame, so
+         * the goto above correctly skips EndFrame. */
         hr_submit = ID3D11VideoContext_SubmitDecoderBuffers(video_context, decoder, 4u, descs);
         hr_end = ID3D11VideoContext_DecoderEndFrame(video_context, decoder);
         if (FAILED(hr_submit) || FAILED(hr_end)) {

@@ -141,13 +141,24 @@ static const huff_spec_t kHuffSpecs[4] = {
 };
 /* clang-format on */
 
+/* Round to nearest (the same v + 0.5 double as floor(v + 0.5)
+   before), then clamp, without a floor() call per sample. The
+   tests run on the already-rounded sum r, so they match the old
+   floor form at every boundary, including r values that round up
+   to exactly 1.0 or 255.0: r < 1.0 means floor(r) <= 0 and clamps
+   to 0, r >= 255.0 means floor(r) >= 255 and clamps to 255, and in
+   between 1.0 <= r < 255.0 truncation toward zero equals floor for
+   a positive r, giving the same byte. +/-inf take the two clamp
+   branches as before; NaN falls through to the cast exactly as it
+   did through the old comparisons (unreachable for the bounded
+   inputs here). */
 static inline uint8_t clamp_round_255(double v)
 {
-    double r = floor(v + 0.5);
-    if (r < 0.0) {
+    double r = v + 0.5;
+    if (r < 1.0) {
         return 0;
     }
-    if (r > 255.0) {
+    if (r >= 255.0) {
         return 255;
     }
     return (uint8_t)r;
@@ -172,10 +183,11 @@ static void quantize_fdct(const float fdct[64], const uint8_t qt[64], int32_t co
 
 /* ------------------------------- decoder ------------------------------- */
 
-/* 9-bit primary Huffman lookup, built at SOS from the canonical
-   codes already in huff_table_t (wave 10). Codes longer than 9 bits
-   have no entry and fall back to the original bit-by-bit walk. */
-#define FC_JPEG_HUFF_LUT_BITS 9u
+/* 10-bit primary Huffman lookup, built at SOS from the canonical
+   codes already in huff_table_t (9-bit in wave 10, widened in
+   wave 11). Codes longer than 10 bits have no entry and fall back
+   to the bit-by-bit walk below. */
+#define FC_JPEG_HUFF_LUT_BITS 10u
 #define FC_JPEG_HUFF_LUT_SIZE (1u << FC_JPEG_HUFF_LUT_BITS)
 #define FC_JPEG_HUFF_LUT_HISTORY 16u
 
@@ -225,6 +237,17 @@ typedef struct {
     int defined;
     huff_lut_entry_t lut[FC_JPEG_HUFF_LUT_SIZE];
     int lut_valid; /* cleared on (re)definition, set by SOS build */
+    /* Per-length canonical ranges for the slow walk (wave 11):
+       symbols of one length occupy the contiguous index range
+       [len_first_idx[len], +len_count[len]) with consecutive codes
+       starting at len_first_code[len], so a code of that length
+       resolves arithmetically instead of by scanning every symbol
+       per bit. huff_build_lut verifies that contiguity and clears
+       range_valid if it does not hold, which keeps the old scan. */
+    uint16_t len_first_code[17];
+    uint16_t len_first_idx[17];
+    uint16_t len_count[17];
+    int range_valid; /* cleared on (re)definition, set by SOS build */
 } huff_table_t;
 
 typedef struct {
@@ -360,7 +383,7 @@ static fc_status_t br_load_byte(bit_reader_t *br)
        and avail_bits afterwards is at most 64. */
     br->acc |= ((uint64_t)b) << (unsigned)(56 - br->avail_bits);
     br->avail_bits += 8;
-    br->load_ends[br->nloads % FC_JPEG_HUFF_LUT_HISTORY] = br->pos;
+    br->load_ends[br->nloads & (FC_JPEG_HUFF_LUT_HISTORY - 1u)] = br->pos;
     br->nloads += 1u;
     return FC_OK;
 }
@@ -426,7 +449,7 @@ static fc_status_t br_expect_restart(bit_reader_t *br)
         if (full > 0) {
             int64_t target = (int64_t)br->nloads - (int64_t)full - 1;
             if (target >= 0) {
-                br->pos = br->load_ends[(size_t)target % FC_JPEG_HUFF_LUT_HISTORY];
+                br->pos = br->load_ends[(size_t)target & (FC_JPEG_HUFF_LUT_HISTORY - 1u)];
             } else {
                 br->pos = br->start_pos;
             }
@@ -459,16 +482,46 @@ static fc_status_t br_expect_restart(bit_reader_t *br)
     return FC_OK;
 }
 
-/* Build the 9-bit lookup from the canonical codes in tab (wave 10,
-   called at SOS). A code of length L <= 9 fills every index whose
-   top L bits equal the code, so one peek resolves it. Codes longer
-   than 9 bits get no entry and keep the slow walk below. Any
-   overlap or out-of-range code (impossible for the canonical
-   assignment the DHT parser builds, but checked anyway) clears
-   lut_valid, which disables the fast path entirely. */
+/* Build the 10-bit lookup from the canonical codes in tab (wave 10
+   at 9 bits, widened in wave 11; called at SOS). A code of length
+   L <= 10 fills every index whose top L bits equal the code, so one
+   peek resolves it. Codes longer than 10 bits get no entry and keep
+   the slow walk below. Any overlap or out-of-range code (impossible
+   for the canonical assignment the DHT parser builds, but checked
+   anyway) clears lut_valid, which disables the fast path entirely.
+   The per-length ranges for the slow walk are built and verified
+   first, independently of the lookup fill. */
 static void huff_build_lut(huff_table_t *tab)
 {
     int i;
+    int li;
+    for (li = 0; li <= 16; ++li) {
+        tab->len_first_code[li] = 0;
+        tab->len_first_idx[li] = 0;
+        tab->len_count[li] = 0;
+    }
+    tab->range_valid = 1;
+    for (i = 0; i < tab->nsyms; ++i) {
+        int len = (int)tab->lens[i];
+        if (len < 1 || len > 16) {
+            tab->range_valid = 0;
+            break;
+        }
+        if (tab->len_count[len] == 0) {
+            tab->len_first_code[len] = tab->codes[i];
+            tab->len_first_idx[len] = (uint16_t)i;
+        } else if ((uint32_t)tab->codes[i] !=
+                       (uint32_t)tab->len_first_code[len] + (uint32_t)tab->len_count[len] ||
+                   (uint32_t)i !=
+                       (uint32_t)tab->len_first_idx[len] + (uint32_t)tab->len_count[len]) {
+            /* Codes of this length are not consecutive, or their
+               symbols are not contiguous: the arithmetic lookup
+               would not match the old scan, so keep the scan. */
+            tab->range_valid = 0;
+            break;
+        }
+        tab->len_count[len] = (uint16_t)(tab->len_count[len] + 1u);
+    }
     for (i = 0; i < (int)FC_JPEG_HUFF_LUT_SIZE; ++i) {
         tab->lut[i].sym = 0;
         tab->lut[i].len = 0;
@@ -510,12 +563,12 @@ static fc_status_t huff_decode(bit_reader_t *br, const huff_table_t *tab, uint8_
     uint32_t code = 0;
     int len;
     int i;
-    /* Fast path (wave 10): peek 9 bits without consuming. An entry
-       is taken only when its length fits in the real bits loaded
-       (len <= avail_bits), so zero padding below avail_bits can
-       never manufacture a match the slow walk would not also find
-       after reading exactly len bits. On a miss nothing has been
-       consumed and the original walk below runs unchanged,
+    /* Fast path (wave 10, 10-bit since wave 11): peek without
+       consuming. An entry is taken only when its length fits in
+       the real bits loaded (len <= avail_bits), so zero padding
+       below avail_bits can never manufacture a match the slow walk
+       would not also find after reading exactly len bits. On a miss
+       nothing has been consumed and the walk below runs unchanged,
        including its error statuses at end of buffer or at a
        marker. */
     if (tab->lut_valid) {
@@ -537,10 +590,30 @@ static fc_status_t huff_decode(bit_reader_t *br, const huff_table_t *tab, uint8_
             return st;
         }
         code = (code << 1) | bit;
-        for (i = 0; i < tab->nsyms; ++i) {
-            if ((int)tab->lens[i] == len && (uint32_t)tab->codes[i] == code) {
-                *sym = tab->symbols[i];
+        if (tab->range_valid) {
+            /* Wave 11 arithmetic form of the scan below: with the
+               verified per-length ranges, a match at this length
+               exists exactly when code falls in
+               [first_code, first_code + count), and its symbol
+               index is first_idx + (code - first_code) -- the same
+               index the scan reaches, since codes within a length
+               are consecutive and their symbols contiguous (the
+               build checks both, and clears range_valid otherwise).
+               No match here means the scan would also find none at
+               this length, so the walk continues to the next bit
+               exactly as before. */
+            uint32_t first = (uint32_t)tab->len_first_code[len];
+            uint32_t count = (uint32_t)tab->len_count[len];
+            if (count != 0u && code >= first && code - first < count) {
+                *sym = tab->symbols[(size_t)tab->len_first_idx[len] + (code - first)];
                 return FC_OK;
+            }
+        } else {
+            for (i = 0; i < tab->nsyms; ++i) {
+                if ((int)tab->lens[i] == len && (uint32_t)tab->codes[i] == code) {
+                    *sym = tab->symbols[i];
+                    return FC_OK;
+                }
             }
         }
     }
@@ -856,6 +929,7 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 tab->nsyms = total;
                 tab->defined = 1;
                 tab->lut_valid = 0; /* codes replaced; SOS rebuilds */
+                tab->range_valid = 0;
                 for (li = 0; li < 16; ++li) {
                     int j;
                     for (j = 0; j < (int)counts[li]; ++j) {
@@ -953,7 +1027,6 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
             bit_reader_t br;
             uint32_t mcus_x;
             uint32_t mcus_y;
-            uint32_t mcu_idx;
             uint32_t per_mcu = 0;
             uint32_t comp_offset[3] = {0, 0, 0};
             size_t row_coeff_bytes = 0;
@@ -1027,8 +1100,8 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
             mcus_y =
                 (uint32_t)(((uint64_t)height + (uint64_t)(8u * vmax) - 1u) / (uint64_t)(8u * vmax));
             {
-                /* Total MCUs must fit the uint32_t index mcu_idx is
-                   computed in below. */
+                /* Total MCUs must fit in a uint32_t count (the bound
+                   the old per-MCU index check enforced). */
                 uint64_t tot = (uint64_t)mcus_x * (uint64_t)mcus_y;
                 if (tot > 0xFFFFFFFFull) {
                     status = FC_ERR_OVERFLOW;
@@ -1165,20 +1238,35 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 for (ci4 = 0; ci4 < ncomp; ++ci4) {
                     idct_ctx.comp_offset[ci4] = comp_offset[ci4];
                 }
+                /* MCUs decoded since the scan start or the last
+                   restart marker (wave 11 countdown in place of the
+                   per-MCU mcu_idx % restart_interval division). At
+                   the start of MCU k (0-based, in decode order) the
+                   count is k mod restart_interval for k == 0 and
+                   ((k - 1) mod restart_interval) + 1 afterwards, so
+                   it equals restart_interval exactly at the positive
+                   multiples of the interval -- the same MCUs the
+                   modulo test fired on. The count is incremented
+                   once per MCU, after the check, and reset by the
+                   check itself, so it never exceeds the interval
+                   (at most 65535 from DRI). */
+                uint32_t mcus_since_restart = 0;
                 for (my = 0; my < mcus_y; ++my) {
                     size_t dec_seq = 0;
                     uint32_t mx;
                     for (mx = 0; mx < mcus_x; ++mx) {
-                        mcu_idx = (uint32_t)((uint64_t)my * (uint64_t)mcus_x + (uint64_t)mx);
-                        if (restart_interval > 0u && mcu_idx > 0u &&
-                            (mcu_idx % restart_interval) == 0u) {
-                            status = br_expect_restart(&br);
-                            if (status != FC_OK) {
-                                goto done;
+                        if (restart_interval > 0u) {
+                            if (mcus_since_restart == restart_interval) {
+                                status = br_expect_restart(&br);
+                                if (status != FC_OK) {
+                                    goto done;
+                                }
+                                for (i = 0; i < ncomp; ++i) {
+                                    comps[i].dc_pred = 0;
+                                }
+                                mcus_since_restart = 0;
                             }
-                            for (i = 0; i < ncomp; ++i) {
-                                comps[i].dc_pred = 0;
-                            }
+                            mcus_since_restart += 1u;
                         }
                         for (i = 0; i < ncomp; ++i) {
                             uint32_t vv;
@@ -1222,39 +1310,86 @@ fc_status_t fc_jpeg_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 if (status != FC_OK) {
                     goto done;
                 }
-                for (y = 0; y < height; ++y) {
-                    uint32_t x;
-                    uint8_t *row = img->data + (size_t)y * img->stride;
-                    for (x = 0; x < width; ++x) {
-                        if (ncomp == 1) {
-                            uint32_t cx =
-                                (uint32_t)(((uint64_t)x * (uint64_t)comps[0].h) / (uint64_t)hmax);
-                            uint32_t cy =
-                                (uint32_t)(((uint64_t)y * (uint64_t)comps[0].v) / (uint64_t)vmax);
-                            row[x] =
-                                comps[0].plane[(size_t)cy * comps[0].plane_stride + (size_t)cx];
-                        } else {
-                            uint8_t cv[3];
-                            int ci3;
+                /* Sample coordinates hoisted (wave 11): the old loop
+                   recomputed cx and cy with a 64-bit division per
+                   component per axis for every pixel. With one
+                   component hmax/vmax are that component's own
+                   factors, and when every component samples at
+                   hmax/vmax the coordinates are cx == x, cy == y, so
+                   both cases walk the plane rows directly. Otherwise
+                   cy keeps its old expression but runs once per row,
+                   and cx advances incrementally: cx_i(x) is
+                   floor(x*h_i/hmax) with h_i <= hmax, kept via
+                   rem_i in [0, hmax) -- adding h_i per step crosses
+                   the threshold at most once and lands on exactly
+                   the divided value. The YCbCr expressions, their
+                   operand order, and the clamp are unchanged. */
+                if (ncomp == 1) {
+                    const uint8_t *plane = comps[0].plane;
+                    size_t pstride = comps[0].plane_stride;
+                    for (y = 0; y < height; ++y) {
+                        const uint8_t *srow = plane + (size_t)y * pstride;
+                        uint8_t *outrow = img->data + (size_t)y * img->stride;
+                        uint32_t x;
+                        for (x = 0; x < width; ++x) {
+                            *outrow++ = *srow++;
+                        }
+                    }
+                } else if (comps[0].h == hmax && comps[0].v == vmax && comps[1].h == hmax &&
+                           comps[1].v == vmax && comps[2].h == hmax && comps[2].v == vmax) {
+                    for (y = 0; y < height; ++y) {
+                        const uint8_t *yrow =
+                            comps[0].plane + (size_t)y * comps[0].plane_stride;
+                        const uint8_t *cbrow =
+                            comps[1].plane + (size_t)y * comps[1].plane_stride;
+                        const uint8_t *crrow =
+                            comps[2].plane + (size_t)y * comps[2].plane_stride;
+                        uint8_t *outrow = img->data + (size_t)y * img->stride;
+                        uint32_t x;
+                        for (x = 0; x < width; ++x) {
+                            double yy = (double)*yrow++;
+                            double cb = (double)*cbrow++ - 128.0;
+                            double cr = (double)*crrow++ - 128.0;
+                            *outrow++ = clamp_round_255(yy + 1.402 * cr);
+                            *outrow++ =
+                                clamp_round_255(yy - 0.344136286 * cb - 0.714136286 * cr);
+                            *outrow++ = clamp_round_255(yy + 1.772 * cb);
+                        }
+                    }
+                } else {
+                    for (y = 0; y < height; ++y) {
+                        const uint8_t *prow[3];
+                        uint32_t cxv[3] = {0u, 0u, 0u};
+                        uint32_t rem[3] = {0u, 0u, 0u};
+                        uint8_t *outrow = img->data + (size_t)y * img->stride;
+                        uint32_t x;
+                        int ci3;
+                        for (ci3 = 0; ci3 < 3; ++ci3) {
+                            uint32_t cy = (uint32_t)(((uint64_t)y * (uint64_t)comps[ci3].v) /
+                                                     (uint64_t)vmax);
+                            prow[ci3] =
+                                comps[ci3].plane + (size_t)cy * comps[ci3].plane_stride;
+                        }
+                        for (x = 0; x < width; ++x) {
                             double yy;
                             double cb;
                             double cr;
-                            for (ci3 = 0; ci3 < 3; ++ci3) {
-                                uint32_t cx = (uint32_t)(((uint64_t)x * (uint64_t)comps[ci3].h) /
-                                                         (uint64_t)hmax);
-                                uint32_t cy = (uint32_t)(((uint64_t)y * (uint64_t)comps[ci3].v) /
-                                                         (uint64_t)vmax);
-                                cv[ci3] =
-                                    comps[ci3]
-                                        .plane[(size_t)cy * comps[ci3].plane_stride + (size_t)cx];
+                            if (x != 0u) {
+                                for (ci3 = 0; ci3 < 3; ++ci3) {
+                                    rem[ci3] += (uint32_t)comps[ci3].h;
+                                    if (rem[ci3] >= hmax) {
+                                        cxv[ci3] += 1u;
+                                        rem[ci3] -= hmax;
+                                    }
+                                }
                             }
-                            yy = (double)cv[0];
-                            cb = (double)cv[1] - 128.0;
-                            cr = (double)cv[2] - 128.0;
-                            row[(size_t)x * 3u + 0u] = clamp_round_255(yy + 1.402 * cr);
-                            row[(size_t)x * 3u + 1u] =
+                            yy = (double)prow[0][(size_t)cxv[0]];
+                            cb = (double)prow[1][(size_t)cxv[1]] - 128.0;
+                            cr = (double)prow[2][(size_t)cxv[2]] - 128.0;
+                            *outrow++ = clamp_round_255(yy + 1.402 * cr);
+                            *outrow++ =
                                 clamp_round_255(yy - 0.344136286 * cb - 0.714136286 * cr);
-                            row[(size_t)x * 3u + 2u] = clamp_round_255(yy + 1.772 * cb);
+                            *outrow++ = clamp_round_255(yy + 1.772 * cb);
                         }
                     }
                 }
@@ -1546,11 +1681,17 @@ static void jpeg_fdct_range(void *vctx, size_t begin, size_t end)
                 int yy;
                 int xx;
                 int k2;
-                for (yy = 0; yy < 8; ++yy) {
-                    for (xx = 0; xx < 8; ++xx) {
-                        size_t idx = (size_t)(by + (uint32_t)yy) * (size_t)ctx->pw +
-                                     (size_t)(bx + (uint32_t)xx);
-                        in[yy * 8 + xx] = (float)ctx->planes[ci][idx] - 128.0f;
+                /* Row pointer hoisted (wave 11): same plane bytes in
+                   the same order, one multiply per gathered row
+                   instead of one per sample. */
+                {
+                    const uint8_t *plane = ctx->planes[ci];
+                    for (yy = 0; yy < 8; ++yy) {
+                        const uint8_t *srow =
+                            plane + (size_t)(by + (uint32_t)yy) * (size_t)ctx->pw + bx;
+                        for (xx = 0; xx < 8; ++xx) {
+                            in[yy * 8 + xx] = (float)srow[xx] - 128.0f;
+                        }
                     }
                 }
                 fc_k_fdct8x8(in, fdct);
@@ -1686,23 +1827,72 @@ fc_status_t fc_jpeg_encode(const fc_image_t *image, fc_buffer_t *out, int qualit
         }
     }
 
-    /* Fill padded planes by edge replication; RGB -> YCbCr (JFIF). */
+    /* Fill padded planes by edge replication; RGB -> YCbCr (JFIF).
+       Split by region (wave 11) instead of a per-pixel clamp of sx
+       and a per-pixel idx multiply: pw >= src->width by
+       construction, so the main span is exactly the old
+       x < src->width iterations (sx == x) walked by pointer bumps,
+       and the tail span is the old x >= src->width iterations with
+       sx == src->width - 1 fixed, whose converted bytes are
+       computed once and stored repeatedly (the same values). Rows
+       past the last source row clamped sy to src->height - 1, so
+       their bytes equal the previous plane row and copy it with
+       memcpy. The conversion expressions and their order are
+       unchanged. */
     for (y = 0; y < ph; ++y) {
-        uint32_t sy = (y < src->height) ? y : (src->height - 1u);
-        const uint8_t *srow = src->data + (size_t)sy * src->stride;
-        for (x = 0; x < pw; ++x) {
-            uint32_t sx = (x < src->width) ? x : (src->width - 1u);
-            size_t idx = (size_t)y * (size_t)pw + (size_t)x;
+        if (y >= src->height) {
+            int ci2;
+            int npl = gray ? 1 : 3;
+            for (ci2 = 0; ci2 < npl; ++ci2) {
+                memcpy(planes[ci2] + (size_t)y * (size_t)pw,
+                       planes[ci2] + (size_t)(y - 1u) * (size_t)pw, (size_t)pw);
+            }
+            continue;
+        }
+        {
+            const uint8_t *srow = src->data + (size_t)y * src->stride;
+            uint32_t tail = pw - src->width;
+            uint32_t t;
             if (gray) {
-                planes[0][idx] = srow[sx];
+                const uint8_t *spx = srow;
+                uint8_t *dpx = planes[0] + (size_t)y * (size_t)pw;
+                for (x = 0; x < src->width; ++x) {
+                    *dpx++ = *spx++;
+                }
+                if (tail != 0u) {
+                    uint8_t last = srow[(size_t)(src->width - 1u)];
+                    for (t = 0; t < tail; ++t) {
+                        *dpx++ = last;
+                    }
+                }
             } else {
-                const uint8_t *px = srow + (size_t)sx * 3u;
-                double r = (double)px[0];
-                double g = (double)px[1];
-                double b = (double)px[2];
-                planes[0][idx] = clamp_round_255(0.299 * r + 0.587 * g + 0.114 * b);
-                planes[1][idx] = clamp_round_255(128.0 - 0.16873589 * r - 0.33126411 * g + 0.5 * b);
-                planes[2][idx] = clamp_round_255(128.0 + 0.5 * r - 0.41868759 * g - 0.08131241 * b);
+                const uint8_t *spx = srow;
+                uint8_t *d0 = planes[0] + (size_t)y * (size_t)pw;
+                uint8_t *d1 = planes[1] + (size_t)y * (size_t)pw;
+                uint8_t *d2 = planes[2] + (size_t)y * (size_t)pw;
+                for (x = 0; x < src->width; ++x) {
+                    double r = (double)spx[0];
+                    double g = (double)spx[1];
+                    double b = (double)spx[2];
+                    *d0++ = clamp_round_255(0.299 * r + 0.587 * g + 0.114 * b);
+                    *d1++ = clamp_round_255(128.0 - 0.16873589 * r - 0.33126411 * g + 0.5 * b);
+                    *d2++ = clamp_round_255(128.0 + 0.5 * r - 0.41868759 * g - 0.08131241 * b);
+                    spx += 3;
+                }
+                if (tail != 0u) {
+                    const uint8_t *px = srow + (size_t)(src->width - 1u) * 3u;
+                    double r = (double)px[0];
+                    double g = (double)px[1];
+                    double b = (double)px[2];
+                    uint8_t yv = clamp_round_255(0.299 * r + 0.587 * g + 0.114 * b);
+                    uint8_t cbv = clamp_round_255(128.0 - 0.16873589 * r - 0.33126411 * g + 0.5 * b);
+                    uint8_t crv = clamp_round_255(128.0 + 0.5 * r - 0.41868759 * g - 0.08131241 * b);
+                    for (t = 0; t < tail; ++t) {
+                        *d0++ = yv;
+                        *d1++ = cbv;
+                        *d2++ = crv;
+                    }
+                }
             }
         }
     }

@@ -1,9 +1,40 @@
 #include "fc_k_resize.h"
 
+#include "framecore/fc_cpu.h"
+
 #include <stdint.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Table-based horizontal variants (wave 11). The table arrays are built
+ * once by fc_resize.c (raw double weights, clamped indices, per-dst sums
+ * and counts, nearest fallback index, and bilinear-lerp parameters) and
+ * reused for every row and channel; each backend below replays its own
+ * original arithmetic on the stored values, so its output is unchanged.
+ * fc_k_resize.h and the dispatch TU are outside this wave's file set, so
+ * the prototypes live here and in fc_resize.c, and the wrapper at the
+ * bottom of this file replicates the dispatch resolve logic. */
+void fc_k_resize_h_f32_table_scalar(const float *src, float *dst, size_t src_len, size_t dst_len,
+                                    int kind, const size_t *t_idx, const double *t_w,
+                                    const double *t_sum, const size_t *t_cnt,
+                                    const size_t *t_nearest, const size_t *t_l0,
+                                    const size_t *t_l1, const float *t_frac, size_t t_stride);
+void fc_k_resize_h_f32_table_sse2(const float *src, float *dst, size_t src_len, size_t dst_len,
+                                  int kind, const size_t *t_idx, const double *t_w,
+                                  const double *t_sum, const size_t *t_cnt,
+                                  const size_t *t_nearest, const size_t *t_l0, const size_t *t_l1,
+                                  const float *t_frac, size_t t_stride);
+void fc_k_resize_h_f32_table_avx2(const float *src, float *dst, size_t src_len, size_t dst_len,
+                                  int kind, const size_t *t_idx, const double *t_w,
+                                  const double *t_sum, const size_t *t_cnt,
+                                  const size_t *t_nearest, const size_t *t_l0, const size_t *t_l1,
+                                  const float *t_frac, size_t t_stride);
+void fc_k_resize_h_f32_table_avx512(const float *src, float *dst, size_t src_len, size_t dst_len,
+                                    int kind, const size_t *t_idx, const double *t_w,
+                                    const double *t_sum, const size_t *t_cnt,
+                                    const size_t *t_nearest, const size_t *t_l0,
+                                    const size_t *t_l1, const float *t_frac, size_t t_stride);
 
 /* Scalar reference backends: double accumulation, two-pass normalised
  * weights. Every SIMD backend must match these within +-1 byte unit. */
@@ -66,14 +97,140 @@ void fc_k_resize_h_f32_scalar(const float *src, float *dst, size_t src_len, size
                 dst[d] = src[fc_k_resize_nearest_index(d, src_len, dst_len)];
                 continue;
             }
-            double acc = 0.0;
+            /* Normalise the stored weights once per tap, then multiply:
+             * wbuf[t] / sum is the same double division the accumulation
+             * loop applied per tap, so every product is unchanged. */
             size_t t = 0;
             for (t = 0u; t < cnt; t++) {
-                acc += (wbuf[t] / sum) * (double)src[ibuf[t]];
+                wbuf[t] /= sum;
+            }
+            double acc = 0.0;
+            for (t = 0u; t < cnt; t++) {
+                acc += wbuf[t] * (double)src[ibuf[t]];
             }
             dst[d] = (float)acc;
         }
     }
+}
+
+/* Table-based scalar horizontal: the same single-evaluation tap loop as
+ * fc_k_resize_h_f32_scalar, with the stored raw weights, clamped indices
+ * and sums replayed instead of re-evaluated. The accumulation applies the
+ * same (w / sum) * src double operations in the same tap order, and the
+ * sum_abs < 1e-12 check uses the stored sum, so the result is identical.
+ * A NULL table pointer delegates to the non-table scalar kernel. */
+void fc_k_resize_h_f32_table_scalar(const float *src, float *dst, size_t src_len, size_t dst_len,
+                                    int kind, const size_t *t_idx, const double *t_w,
+                                    const double *t_sum, const size_t *t_cnt,
+                                    const size_t *t_nearest, const size_t *t_l0,
+                                    const size_t *t_l1, const float *t_frac, size_t t_stride)
+{
+    (void)t_l0;
+    (void)t_l1;
+    (void)t_frac;
+    if (src == NULL || dst == NULL || src_len == 0u || dst_len == 0u) {
+        return;
+    }
+    if (src_len == 1u) {
+        float v = src[0];
+        size_t d = 0;
+        for (d = 0u; d < dst_len; d++) {
+            dst[d] = v;
+        }
+        return;
+    }
+    if (t_idx == NULL || t_w == NULL || t_sum == NULL || t_cnt == NULL || t_nearest == NULL) {
+        fc_k_resize_h_f32_scalar(src, dst, src_len, dst_len, kind);
+        return;
+    }
+    {
+        size_t d = 0;
+        for (d = 0u; d < dst_len; d++) {
+            double sum = t_sum[d];
+            double sum_abs = sum < 0.0 ? -sum : sum;
+            if (sum_abs < 1e-12) {
+                dst[d] = src[t_nearest[d]];
+                continue;
+            }
+            const size_t *idx = t_idx + d * t_stride;
+            const double *w = t_w + d * t_stride;
+            double acc = 0.0;
+            size_t t = 0;
+            for (t = 0u; t < t_cnt[d]; t++) {
+                acc += (w[t] / sum) * (double)src[idx[t]];
+            }
+            dst[d] = (float)acc;
+        }
+    }
+}
+
+/* Table-based horizontal dispatch (wave 11): replicates the resolve
+ * logic in fc_k_resize_dispatch.c exactly (forced backend, then feature
+ * fallback AVX-512 -> AVX2 -> SSE2 -> scalar on x86; NEON keeps its
+ * non-table kernel on ARM) so the same backend runs as the plain
+ * fc_k_resize_h_f32 wrapper would select. A NULL t_cnt (no table built)
+ * delegates to the ordinary dispatched kernel. */
+void fc_k_resize_h_f32_table(const float *src, float *dst, size_t src_len, size_t dst_len,
+                             int kind, const size_t *t_idx, const double *t_w,
+                             const double *t_sum, const size_t *t_cnt, const size_t *t_nearest,
+                             const size_t *t_l0, const size_t *t_l1, const float *t_frac,
+                             size_t t_stride)
+{
+    if (t_cnt == NULL) {
+        fc_k_resize_h_f32(src, dst, src_len, dst_len, kind);
+        return;
+    }
+#if defined(__i386__) || defined(__x86_64__)
+    {
+        fc_simd_backend_t backend = fc_simd_current_backend();
+        const fc_cpu_features_t *features = fc_cpu_features();
+        fc_simd_backend_t resolved = FC_SIMD_SCALAR;
+        if (backend == FC_SIMD_SCALAR) {
+            resolved = FC_SIMD_SCALAR;
+        } else if (backend == FC_SIMD_AVX512 && features->avx512f && features->avx512bw) {
+            resolved = FC_SIMD_AVX512;
+        } else if ((backend == FC_SIMD_AVX512 || backend == FC_SIMD_AVX2 ||
+                    backend == FC_SIMD_NEON) &&
+                   features->avx2) {
+            resolved = FC_SIMD_AVX2;
+        } else if (backend != FC_SIMD_SCALAR && features->sse2) {
+            resolved = FC_SIMD_SSE2;
+        }
+        switch (resolved) {
+        case FC_SIMD_AVX512:
+            fc_k_resize_h_f32_table_avx512(src, dst, src_len, dst_len, kind, t_idx, t_w, t_sum,
+                                           t_cnt, t_nearest, t_l0, t_l1, t_frac, t_stride);
+            return;
+        case FC_SIMD_AVX2:
+            fc_k_resize_h_f32_table_avx2(src, dst, src_len, dst_len, kind, t_idx, t_w, t_sum,
+                                         t_cnt, t_nearest, t_l0, t_l1, t_frac, t_stride);
+            return;
+        case FC_SIMD_SSE2:
+        case FC_SIMD_SSSE3:
+            fc_k_resize_h_f32_table_sse2(src, dst, src_len, dst_len, kind, t_idx, t_w, t_sum,
+                                         t_cnt, t_nearest, t_l0, t_l1, t_frac, t_stride);
+            return;
+        default:
+            fc_k_resize_h_f32_table_scalar(src, dst, src_len, dst_len, kind, t_idx, t_w, t_sum,
+                                           t_cnt, t_nearest, t_l0, t_l1, t_frac, t_stride);
+            return;
+        }
+    }
+#elif (defined(__aarch64__) || defined(__arm__)) && defined(__ARM_NEON)
+    (void)t_idx;
+    (void)t_w;
+    (void)t_sum;
+    (void)t_cnt;
+    (void)t_nearest;
+    (void)t_l0;
+    (void)t_l1;
+    (void)t_frac;
+    (void)t_stride;
+    fc_k_resize_h_f32_neon(src, dst, src_len, dst_len, kind);
+#else
+    fc_k_resize_h_f32_table_scalar(src, dst, src_len, dst_len, kind, t_idx, t_w, t_sum, t_cnt,
+                                   t_nearest, t_l0, t_l1, t_frac, t_stride);
+#endif
 }
 
 /* One dst row in double with prebuilt merged taps (fallback path uses

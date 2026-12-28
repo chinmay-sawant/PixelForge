@@ -413,19 +413,28 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
             case 0: /* None: predictor 0, row already holds the bytes. */
                 break;
             case 1: { /* Sub */
-                /* Positions with the same index mod bpp_filter form a
-                 * chain whose predictor is the previous reconstructed
-                 * byte in that chain; chains never interact, so running
-                 * each chain front to back (restrict row_r) gives the
-                 * same bytes as one ascending pass. The first bpp_filter
-                 * bytes have predictor 0 and stay unchanged. */
+                /* One ascending pass: byte i adds the already
+                 * reconstructed byte bpp_filter back, so the four
+                 * statements of each unrolled group run in ascending
+                 * order and each reads the same value the scalar pass
+                 * read (a just-written value when bpp_filter is 1 to
+                 * 3, an earlier final value otherwise). The first
+                 * bpp_filter bytes have predictor 0 and stay unchanged.
+                 * The scalar tail handles the last row_bytes % 4 bytes. */
                 uint8_t *restrict row_r = row;
-                size_t r;
-                for (r = 0; r < bpp_filter; r++) {
-                    size_t i;
-                    for (i = r + bpp_filter; i < row_bytes; i += bpp_filter) {
-                        row_r[i] = (uint8_t)(row_r[i] + row_r[i - bpp_filter]);
-                    }
+                size_t i = bpp_filter;
+                while (i + 3u < row_bytes) {
+                    row_r[i] = (uint8_t)(row_r[i] + row_r[i - bpp_filter]);
+                    row_r[i + 1u] =
+                        (uint8_t)(row_r[i + 1u] + row_r[i + 1u - bpp_filter]);
+                    row_r[i + 2u] =
+                        (uint8_t)(row_r[i + 2u] + row_r[i + 2u - bpp_filter]);
+                    row_r[i + 3u] =
+                        (uint8_t)(row_r[i + 3u] + row_r[i + 3u - bpp_filter]);
+                    i += 4u;
+                }
+                for (; i < row_bytes; i++) {
+                    row_r[i] = (uint8_t)(row_r[i] + row_r[i - bpp_filter]);
                 }
                 break;
             }
@@ -441,17 +450,66 @@ fc_status_t fc_png_decode(const uint8_t *data, size_t len, fc_image_t **out)
                 break;
             }
             case 3: { /* Average */
+                /* The tail runs in ascending order and its four
+                 * unrolled statements keep that order, so each byte
+                 * reads the same reconstructed left byte the scalar
+                 * pass read. With no row above, b is 0 throughout:
+                 * head bytes have predictor 0 and stay unchanged, and
+                 * the tail predictor is a / 2. Splitting on prev once
+                 * per row removes the old per-byte NULL test; prev_r
+                 * is restrict because the row above and this row are
+                 * disjoint ranges of raw. */
                 uint8_t *restrict row_r = row;
                 size_t head = row_bytes < bpp_filter ? row_bytes : bpp_filter;
                 size_t i;
-                for (i = 0; i < head; i++) {
-                    int b = (prev != NULL) ? (int)prev[i] : 0;
-                    row_r[i] = (uint8_t)(((int)row_r[i] + b / 2) & 0xFF);
-                }
-                for (i = head; i < row_bytes; i++) {
-                    int a = (int)row_r[i - bpp_filter];
-                    int b = (prev != NULL) ? (int)prev[i] : 0;
-                    row_r[i] = (uint8_t)(((int)row_r[i] + (a + b) / 2) & 0xFF);
+                if (prev != NULL) {
+                    const uint8_t *restrict prev_r = prev;
+                    for (i = 0; i < head; i++) {
+                        int b = (int)prev_r[i];
+                        row_r[i] = (uint8_t)(((int)row_r[i] + b / 2) & 0xFF);
+                    }
+                    i = head;
+                    while (i + 3u < row_bytes) {
+                        /* Each a is read after the previous statement's
+                         * write, matching the scalar pass when
+                         * bpp_filter is 1 to 3 and the left byte is one
+                         * of the bytes just reconstructed. */
+                        int a0 = (int)row_r[i - bpp_filter];
+                        row_r[i] =
+                            (uint8_t)(((int)row_r[i] + (a0 + (int)prev_r[i]) / 2) & 0xFF);
+                        int a1 = (int)row_r[i + 1u - bpp_filter];
+                        row_r[i + 1u] = (uint8_t)(
+                            ((int)row_r[i + 1u] + (a1 + (int)prev_r[i + 1u]) / 2) & 0xFF);
+                        int a2 = (int)row_r[i + 2u - bpp_filter];
+                        row_r[i + 2u] = (uint8_t)(
+                            ((int)row_r[i + 2u] + (a2 + (int)prev_r[i + 2u]) / 2) & 0xFF);
+                        int a3 = (int)row_r[i + 3u - bpp_filter];
+                        row_r[i + 3u] = (uint8_t)(
+                            ((int)row_r[i + 3u] + (a3 + (int)prev_r[i + 3u]) / 2) & 0xFF);
+                        i += 4u;
+                    }
+                    for (; i < row_bytes; i++) {
+                        int a = (int)row_r[i - bpp_filter];
+                        int b = (int)prev_r[i];
+                        row_r[i] = (uint8_t)(((int)row_r[i] + (a + b) / 2) & 0xFF);
+                    }
+                } else {
+                    i = head;
+                    while (i + 3u < row_bytes) {
+                        int a0 = (int)row_r[i - bpp_filter];
+                        row_r[i] = (uint8_t)(((int)row_r[i] + a0 / 2) & 0xFF);
+                        int a1 = (int)row_r[i + 1u - bpp_filter];
+                        row_r[i + 1u] = (uint8_t)(((int)row_r[i + 1u] + a1 / 2) & 0xFF);
+                        int a2 = (int)row_r[i + 2u - bpp_filter];
+                        row_r[i + 2u] = (uint8_t)(((int)row_r[i + 2u] + a2 / 2) & 0xFF);
+                        int a3 = (int)row_r[i + 3u - bpp_filter];
+                        row_r[i + 3u] = (uint8_t)(((int)row_r[i + 3u] + a3 / 2) & 0xFF);
+                        i += 4u;
+                    }
+                    for (; i < row_bytes; i++) {
+                        int a = (int)row_r[i - bpp_filter];
+                        row_r[i] = (uint8_t)(((int)row_r[i] + a / 2) & 0xFF);
+                    }
                 }
                 break;
             }

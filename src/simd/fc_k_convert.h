@@ -59,6 +59,14 @@ void fc_k_rgba4_to_gray(const uint8_t *src, uint8_t *dst, size_t count, int bgr_
 void fc_k_grayalpha_to_gray(const uint8_t *src, uint8_t *dst,
                             size_t count); /* byte 0 of each pixel */
 void fc_k_gray_to_grayalpha(const uint8_t *src, uint8_t *dst, size_t count); /* alpha 255 */
+/* Alpha-preserving gray-alpha pairs. The luma kernel writes
+ * (BT.601 luma, source alpha) per pixel; bgr_order selects the colour
+ * byte order exactly as in fc_k_rgba4_to_gray. The expansion kernel
+ * writes (gray, gray, gray, alpha) per pixel, reading both bytes of
+ * the gray-alpha source; its bytes serve RGBA and BGRA targets alike
+ * because r = g = b. */
+void fc_k_rgba4_to_grayalpha(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order);
+void fc_k_grayalpha_to_rgba(const uint8_t *src, uint8_t *dst, size_t count);
 /* Broadcast pixel[0..channels-1] to every pixel; channels must be 1..4. */
 void fc_k_fill_pixels(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4]);
 
@@ -140,6 +148,18 @@ void fc_k_gray_to_grayalpha_sse2(const uint8_t *src, uint8_t *dst, size_t count)
 void fc_k_gray_to_grayalpha_avx2(const uint8_t *src, uint8_t *dst, size_t count);
 void fc_k_gray_to_grayalpha_avx512(const uint8_t *src, uint8_t *dst, size_t count);
 void fc_k_gray_to_grayalpha_neon(const uint8_t *src, uint8_t *dst, size_t count);
+
+void fc_k_rgba4_to_grayalpha_scalar(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order);
+void fc_k_rgba4_to_grayalpha_sse2(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order);
+void fc_k_rgba4_to_grayalpha_avx2(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order);
+void fc_k_rgba4_to_grayalpha_avx512(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order);
+void fc_k_rgba4_to_grayalpha_neon(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order);
+
+void fc_k_grayalpha_to_rgba_scalar(const uint8_t *src, uint8_t *dst, size_t count);
+void fc_k_grayalpha_to_rgba_sse2(const uint8_t *src, uint8_t *dst, size_t count);
+void fc_k_grayalpha_to_rgba_avx2(const uint8_t *src, uint8_t *dst, size_t count);
+void fc_k_grayalpha_to_rgba_avx512(const uint8_t *src, uint8_t *dst, size_t count);
+void fc_k_grayalpha_to_rgba_neon(const uint8_t *src, uint8_t *dst, size_t count);
 
 void fc_k_fill_pixels_scalar(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4]);
 void fc_k_fill_pixels_sse2(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4]);

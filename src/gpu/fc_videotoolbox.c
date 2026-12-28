@@ -91,6 +91,19 @@ _Static_assert(FC_VTB_PIXFMT_F420_PLANAR_FULL ==
 /* kCVPixelBufferLock_ReadOnly. */
 #define FC_VTB_PIXEL_LOCK_READONLY 1u
 
+/* VTDecodeFrameFlags passed to VTDecompressionSessionDecodeFrame-
+   WithOutputHandler (wave-11 audit). Bit 0, 1u << 0, is
+   kVTDecodeFrame_EnableAsynchronousDecompression; it is deliberately
+   NOT set here, so this call requests synchronous decode with
+   respect to handler delivery. The code does not rely on that
+   timing either way: VTDecompressionSessionWaitForAsynchronous-
+   Frames runs inside the handler block's scope before the result
+   struct is read or anything is torn down, and the acquire-load of
+   ctx->done fails closed if the handler never ran (e.g. a submit
+   error). The runner must confirm the actual delivery timing and
+   thread for flags == 0 on the handler-form API. */
+#define FC_VTB_DECODE_FLAGS_NONE 0u
+
 /* CMTime layout (value, timescale, flags, epoch). Wave-10 audit
    against CoreMedia CMTime.h: CMTimeValue is int64_t, CMTimeScale is
    uint32_t, CMTimeFlags is uint32_t, CMTimeEpoch is int64_t, in that
@@ -290,7 +303,12 @@ static uint8_t fc_vtb_clip8(int value)
    fc_h264.c. Used for 'y420' (planar, video/limited range) pixel
    buffers. This file has no SPS RBSP parser, so the SPS VUI
    colour/full-range flags are never captured; limited range is an
-   explicit assumption of both converters here (wave-7 audit). */
+   explicit assumption of both converters here (wave-7 audit).
+   Wave-11 stride audit: every stride here comes from
+   CVPixelBufferGetBytesPerRowOfPlane for that plane and may exceed
+   the minimum row width (alignment padding). Row advances use the
+   stride; intra-row reads are bounded by the width/chroma_width
+   checks below against the same strides, so padding is never read. */
 static fc_status_t fc_vtb_yuv420p_to_rgb24(uint32_t width, uint32_t height,
                                            const uint8_t *y_plane,
                                            size_t y_stride,
@@ -350,7 +368,17 @@ static fc_status_t fc_vtb_yuv420p_to_rgb24(uint32_t width, uint32_t height,
    resolution. Same BT.601 limited formula as the planar helper. The
    chroma stride is bytes per Cb/Cr row (>= 2*chroma_width, padding
    included) and the row is y/2; the deinterleave is the (x/2)*2 /
-   (x/2)*2+1 indexing in the loop below, audited wave 7. */
+   (x/2)*2+1 indexing in the loop below, audited wave 7.
+   Wave-11 stride audit, re-verified: plane 1 from
+   CVPixelBufferGetBaseAddressOfPlane(1) is that interleaved CbCr
+   plane, and CVPixelBufferGetBytesPerRowOfPlane(1) may exceed
+   ceil(width/2)*2 when the row is padded to an alignment boundary.
+   The check below requires cbcr_stride >= 2*ceil(width/2), the row
+   advance multiplies by cbcr_stride (not by the packed width), and
+   the largest intra-row offset, ((width-1)/2)*2+1, is < 2*chroma_
+   width for both even and odd widths, so padding bytes at the end
+   of each chroma row are never read. The y_stride handling is the
+   same shape (>= width, row advance by stride). */
 static fc_status_t fc_vtb_biplanar420_to_rgb24(uint32_t width, uint32_t height,
                                                const uint8_t *y_plane,
                                                size_t y_stride,
@@ -910,8 +938,6 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
     fc_vtb_sample_buffer_ref_t sample_buffer = NULL;
     fc_vtb_session_ref_t session = NULL;
     fc_vtb_pixel_buffer_ref_t image_buffer = NULL;
-    const uint8_t *param_ptrs[2];
-    size_t param_sizes[2];
     fc_vtb_cm_sample_timing_info_t timing;
     size_t sample_size;
     uint32_t info_flags = 0u;
@@ -989,20 +1015,29 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
        never gates the attempt. */
     hw_supported = api.is_hw_supported(FC_VTB_CODEC_TYPE_H264) != 0;
 
-    param_ptrs[0] = sps.ptr;
-    param_ptrs[1] = pps.ptr;
-    param_sizes[0] = sps.len;
-    param_sizes[1] = pps.len;
-    /* Wave-10 audit: CMFormatDescriptionCreateFromH264ParameterSets
-       copies the SPS/PPS bytes into the format description it
-       creates, so sps/pps views (into caller-owned data /
-       codec_private) and these stack pointer/size arrays only need
-       to live for this call; the views outlive the call anyway (see
-       the parameter-set search above). Failure mode, both branches:
-       a nonzero status or a NULL format_desc goes to teardown with
-       the result still FC_ERR_UNSUPPORTED, i.e. CPU fallback, and
-       format_desc stays NULL so nothing is released; a successful
-       create owns its copy of the parameter sets from here on. */
+    /* Wave-11 pointer audit: the arrays are declared with exactly
+       the real parameter types -- parameterSetCount 2 (SPS first,
+       PPS second), parameterSetPointers as const uint8_t *const *
+       (decayed from this const-pointer array), parameterSetSizes
+       as const size_t pairs matching each pointer -- so no
+       qualifier conversion is needed at the call. Both views keep
+       their NAL header byte (the avcC parser and the Annex B
+       iterator both start at the header), which is the form this
+       API expects, and NALUnitHeaderLength 4 matches the 4-byte
+       lengths fc_vtb_build_sample emits. */
+    const uint8_t *const param_ptrs[2] = {sps.ptr, pps.ptr};
+    const size_t param_sizes[2] = {sps.len, pps.len};
+    /* Wave-10 audit, retained: CMFormatDescriptionCreateFromH264-
+       ParameterSets copies the SPS/PPS bytes into the format
+       description it creates, so sps/pps views (into caller-owned
+       data / codec_private) and these stack pointer/size arrays
+       only need to live for this call; the views outlive the call
+       anyway (see the parameter-set search above). Failure mode,
+       both branches: a nonzero status or a NULL format_desc goes
+       to teardown with the result still FC_ERR_UNSUPPORTED, i.e.
+       CPU fallback, and format_desc stays NULL so nothing is
+       released; a successful create owns its copy of the parameter
+       sets from here on. */
     vt_status = api.format_desc_h264(NULL, 2u, param_ptrs, param_sizes, 4,
                                      &format_desc);
     if (vt_status != 0 || format_desc == NULL) {
@@ -1104,7 +1139,14 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
                 __atomic_store_n(&ctx->done, 1, __ATOMIC_RELEASE);
             };
 
-        vt_status = api.decode_with_handler(session, sample_buffer, 0u,
+        /* decodeFlags audit (wave 11, see FC_VTB_DECODE_FLAGS_NONE):
+           0 does not set kVTDecodeFrame_EnableAsynchronous-
+           Decompression (1u << 0), so the submit requests
+           synchronous delivery; the wait below runs regardless, so
+           a handler implementation that queues delivery anyway is
+           still drained before ctx is read. */
+        vt_status = api.decode_with_handler(session, sample_buffer,
+                                            FC_VTB_DECODE_FLAGS_NONE,
                                             &info_flags, output_handler);
         /* Always wait before reading ctx or tearing down, even when
            the submit call failed: the headers say the handler is not
@@ -1172,7 +1214,11 @@ fc_status_t fc_gpu_videotoolbox_decode_frame(const uint8_t *data, size_t len,
             size_t cbcr_stride =
                 api.pixel_get_plane_stride(image_buffer, 1u);
 
-            /* Same NULL-plane rule as the planar branch above. */
+            /* Same NULL-plane rule as the planar branch above.
+               cbcr_stride/y_stride are the plane row strides and
+               may exceed the packed row widths; the converter
+               advances by stride and validates the minimums
+               (wave-11 audit in fc_vtb_biplanar420_to_rgb24). */
             if (y_plane == NULL || cbcr_plane == NULL) {
                 /* unsupported: fall through to unlock */
             } else if (fc_vtb_biplanar420_to_rgb24((uint32_t)width_sz,
@@ -1200,7 +1246,19 @@ fc_vtb_decode_done:
        sample buffer, block buffer, format description, the malloc'd
        au copy (already copied into the block buffer, freed last for
        conservatism), then dlclose. decoder_spec was already released
-       immediately after session creation. */
+       immediately after session creation.
+       Wave-11 invalidation audit: this label is the single exit
+       after fc_vtb_api_load -- every failure goto from format
+       description creation through decode submit, the done/status/
+       image check, the dimension check, and the pixel lock lands
+       here, the success path falls through here, and there is no
+       return between VTDecompressionSessionCreate and this label.
+       The session is invalidated immediately before its CFRelease,
+       exactly once, on every post-create exit; exits before a
+       successful create have session == NULL and skip both calls.
+       A failed api_load also lands here with all handles NULL (the
+       load failure path already dlclosed them), so the unload
+       guard below does not double-close. */
     if (image_buffer != NULL) {
         api.cf_release(image_buffer);
     } else if (decode_ctx.image != NULL) {

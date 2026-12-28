@@ -155,6 +155,157 @@ static float *fc_resize_scratch_claim(fc_resize_scratch_pool_t *pool)
     return pool->block + i * pool->elems_per_slot;
 }
 
+/* ---- prebuilt horizontal tap table (wave 11) ---- */
+
+/* Horizontal tap weights depend only on the dst index, not on the row
+ * or channel, but the H kernels were called once per row per channel
+ * and re-evaluated every tap (two sin() calls per tap for lanczos) on
+ * each call. This table evaluates them once per dst position for the
+ * whole resize and is reused read-only by every worker. It stores the
+ * raw double weights, clamped indices, weight sums, tap counts and
+ * nearest-fallback indices the kernels already computed per call, plus
+ * the bilinear lerp parameters the upscale fast paths use, so each
+ * backend replays its own arithmetic on identical values and its
+ * output does not change. The dispatched table wrapper lives in
+ * fc_k_resize_scalar.c (the dispatch TU and fc_k_resize.h are outside
+ * this wave's file set); it selects the same backend the plain
+ * fc_k_resize_h_f32 wrapper would. Past an entry cap, or on allocation
+ * failure, valid stays 0 and the per-row kernels run as before. */
+typedef struct {
+    size_t *idx;
+    double *weights;
+    double *sums;
+    size_t *cnt;
+    size_t *nearest;
+    size_t *l0;
+    size_t *l1;
+    float *frac;
+    size_t stride;
+    int valid;
+} fc_resize_h_table_t;
+
+void fc_k_resize_h_f32_table(const float *src, float *dst, size_t src_len, size_t dst_len,
+                             int kind, const size_t *t_idx, const double *t_w,
+                             const double *t_sum, const size_t *t_cnt, const size_t *t_nearest,
+                             const size_t *t_l0, const size_t *t_l1, const float *t_frac,
+                             size_t t_stride);
+
+static void fc_resize_h_table_free(fc_resize_h_table_t *table)
+{
+    fc_mem_free(NULL, table->idx);
+    fc_mem_free(NULL, table->weights);
+    fc_mem_free(NULL, table->sums);
+    fc_mem_free(NULL, table->cnt);
+    fc_mem_free(NULL, table->nearest);
+    fc_mem_free(NULL, table->l0);
+    fc_mem_free(NULL, table->l1);
+    fc_mem_free(NULL, table->frac);
+    memset(table, 0, sizeof(*table));
+}
+
+static void fc_resize_h_table_build(size_t src_len, size_t dst_len, int kind,
+                                    fc_resize_h_table_t *table)
+{
+    memset(table, 0, sizeof(*table));
+    if (src_len <= 1u || dst_len == 0u) {
+        return;
+    }
+    fc_k_tap_params_t params = fc_k_resize_tap_params(src_len, dst_len, kind);
+    size_t stride = 0u;
+    if (2.0 * params.radius + 3.0 <= 9007199254740992.0) {
+        /* Same +4 slack as the vertical tables: taps per dst position
+         * are at most ceil(2r)+1 in exact arithmetic, and the extra
+         * absorbs endpoint rounding in the tap range. */
+        stride = (size_t)ceil(2.0 * params.radius) + 4u;
+    }
+    if (stride == 0u || stride > ((size_t)1u << 20) || dst_len > (((size_t)1u << 20) / stride)) {
+        return;
+    }
+    size_t total = dst_len * stride;
+    size_t bytes = 0u;
+    int lerp_needed = (kind == FC_K_RESIZE_BILINEAR && src_len <= dst_len);
+    if (fc_resize_mul_size(total, sizeof(size_t), &bytes) != FC_OK) {
+        return;
+    }
+    table->idx = (size_t *)fc_mem_alloc(NULL, bytes);
+    if (fc_resize_mul_size(total, sizeof(double), &bytes) == FC_OK) {
+        table->weights = (double *)fc_mem_alloc(NULL, bytes);
+    }
+    if (fc_resize_mul_size(dst_len, sizeof(double), &bytes) == FC_OK) {
+        table->sums = (double *)fc_mem_alloc(NULL, bytes);
+    }
+    if (fc_resize_mul_size(dst_len, sizeof(size_t), &bytes) == FC_OK) {
+        table->cnt = (size_t *)fc_mem_alloc(NULL, bytes);
+    }
+    if (fc_resize_mul_size(dst_len, sizeof(size_t), &bytes) == FC_OK) {
+        table->nearest = (size_t *)fc_mem_alloc(NULL, bytes);
+    }
+    if (fc_resize_mul_size(dst_len, sizeof(size_t), &bytes) == FC_OK) {
+        table->l0 = (size_t *)fc_mem_alloc(NULL, bytes);
+    }
+    if (fc_resize_mul_size(dst_len, sizeof(size_t), &bytes) == FC_OK) {
+        table->l1 = (size_t *)fc_mem_alloc(NULL, bytes);
+    }
+    if (fc_resize_mul_size(dst_len, sizeof(float), &bytes) == FC_OK) {
+        table->frac = (float *)fc_mem_alloc(NULL, bytes);
+    }
+    table->stride = stride;
+    if (table->idx == NULL || table->weights == NULL || table->sums == NULL ||
+        table->cnt == NULL || table->nearest == NULL || table->l0 == NULL || table->l1 == NULL ||
+        table->frac == NULL) {
+        fc_resize_h_table_free(table);
+        return;
+    }
+    size_t d = 0u;
+    for (; d < dst_len; d++) {
+        table->nearest[d] = fc_k_resize_nearest_index(d, src_len, dst_len);
+        if (lerp_needed) {
+            fc_k_resize_bilinear_lerp(d, src_len, dst_len, &table->l0[d], &table->l1[d],
+                                      &table->frac[d]);
+        }
+        double center = fc_k_resize_center(d, params.scale);
+        int64_t first = 0;
+        int64_t last = 0;
+        fc_k_resize_tap_range(center, params.radius, &first, &last);
+        double sum = 0.0;
+        size_t cnt = 0u;
+        int64_t s = 0;
+        size_t *row_idx = table->idx + d * stride;
+        double *row_w = table->weights + d * stride;
+        for (s = first; s <= last; s++) {
+            double w = fc_k_resize_kernel_eval(kind, ((double)s - center) / params.support);
+            if (w == 0.0) {
+                continue;
+            }
+            if (cnt >= stride) {
+                /* Cannot happen by the stride bound; fall back to the
+                 * per-row kernels rather than write past the table. */
+                fc_resize_h_table_free(table);
+                return;
+            }
+            sum += w;
+            row_w[cnt] = w;
+            row_idx[cnt] = fc_k_resize_clamp_index(s, src_len);
+            cnt++;
+        }
+        table->sums[d] = sum;
+        table->cnt[d] = cnt;
+    }
+    table->valid = 1;
+}
+
+static void fc_resize_h_apply(const float *src, float *dst, size_t src_len, size_t dst_len,
+                              int kind, const fc_resize_h_table_t *table)
+{
+    if (table != NULL && table->valid) {
+        fc_k_resize_h_f32_table(src, dst, src_len, dst_len, kind, table->idx, table->weights,
+                                table->sums, table->cnt, table->nearest, table->l0, table->l1,
+                                table->frac, table->stride);
+    } else {
+        fc_k_resize_h_f32(src, dst, src_len, dst_len, kind);
+    }
+}
+
 /* ---- horizontal bytes -> float plane (horizontal-first pass 1) ---- */
 
 typedef struct {
@@ -164,6 +315,7 @@ typedef struct {
     size_t plane_elems;
     int channels;
     int kind;
+    const fc_resize_h_table_t *htable;
     fc_resize_scratch_pool_t *pool;
 } fc_resize_hb_ctx_t;
 
@@ -221,8 +373,8 @@ static void fc_resize_hb_range(void *ctx_ptr, size_t begin, size_t end)
                 for (; sp < se; sp += step) {
                     *dp++ = (float)*sp;
                 }
-                fc_k_resize_h_f32(scratch, plane_row, (size_t)ctx->src->width, ctx->tmp_width,
-                                  ctx->kind);
+                fc_resize_h_apply(scratch, plane_row, (size_t)ctx->src->width, ctx->tmp_width,
+                                  ctx->kind, ctx->htable);
             } else {
                 size_t dx = 0;
                 for (dx = 0u; dx < ctx->tmp_width; dx++) {
@@ -262,6 +414,7 @@ typedef struct {
     fc_image_t *dst;
     int channels;
     int kind;
+    const fc_resize_h_table_t *htable;
     fc_resize_scratch_pool_t *pool;
 } fc_resize_hf_ctx_t;
 
@@ -276,8 +429,8 @@ static void fc_resize_hf_range(void *ctx_ptr, size_t begin, size_t end)
         for (c = 0; c < ctx->channels; c++) {
             const float *tmp_row = ctx->tmp + (size_t)c * ctx->plane_elems + y * ctx->tmp_width;
             if (scratch != NULL) {
-                fc_k_resize_h_f32(tmp_row, scratch, ctx->tmp_width, (size_t)ctx->dst->width,
-                                  ctx->kind);
+                fc_resize_h_apply(tmp_row, scratch, ctx->tmp_width, (size_t)ctx->dst->width,
+                                  ctx->kind, ctx->htable);
                 /* Same values in the same order; stepped pointer replaces
                  * the per-sample multiply (step 1 == contiguous). */
                 uint8_t *dp = dst_row + (size_t)c;
@@ -405,6 +558,13 @@ fc_status_t fc_image_resize(const fc_image_t *src, uint32_t width, uint32_t heig
 
     float *tmp = NULL;
     float *plane = NULL;
+    fc_resize_h_table_t htable;
+    memset(&htable, 0, sizeof(htable));
+    /* Build the shared horizontal tap table once for this geometry;
+     * both pass orders resample src->width -> width horizontally.
+     * Build failure (cap or OOM) leaves valid==0 and the per-row
+     * kernels run unchanged. */
+    fc_resize_h_table_build((size_t)src->width, (size_t)width, kind, &htable);
     size_t plane_elems = 0u;
     size_t tmp_bytes = 0u;
     size_t count = 0u;
@@ -430,6 +590,7 @@ fc_status_t fc_image_resize(const fc_image_t *src, uint32_t width, uint32_t heig
         hb.plane_elems = plane_elems;
         hb.channels = channels;
         hb.kind = kind;
+        hb.htable = &htable;
         fc_resize_scratch_pool_t hb_pool;
         status = fc_resize_scratch_pool_init(&hb_pool, (size_t)src->height, (size_t)src->width);
         if (status == FC_OK) {
@@ -523,6 +684,7 @@ fc_status_t fc_image_resize(const fc_image_t *src, uint32_t width, uint32_t heig
             hf.dst = dst;
             hf.channels = channels;
             hf.kind = kind;
+            hf.htable = &htable;
             fc_resize_scratch_pool_t hf_pool;
             status = fc_resize_scratch_pool_init(&hf_pool, (size_t)height, (size_t)width);
             if (status == FC_OK) {
@@ -533,6 +695,7 @@ fc_status_t fc_image_resize(const fc_image_t *src, uint32_t width, uint32_t heig
         }
     }
 
+    fc_resize_h_table_free(&htable);
     fc_mem_free(NULL, plane);
     fc_mem_free(NULL, tmp);
     if (status == FC_OK) {

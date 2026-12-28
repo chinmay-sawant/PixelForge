@@ -289,7 +289,11 @@ static HRESULT fc_d3d12_acquire_device(fc_d3d12_create_dxgi_factory1_fn create_f
 }
 
 /* Compile one embedded HLSL source with cs_5_0 and entry point main.
-   The error blob is released on every path; the shader blob is only
+   Entry point and target are fixed here because both embedded
+   sources declare exactly one compute entry, `void main(...)`, and
+   use SM5-only constructs (StructuredBuffer, RWStructuredBuffer,
+   [numthreads]), so cs_5_0 is the lowest target both accept. The
+   error blob is released on every path; the shader blob is only
    handed out on success. */
 static HRESULT fc_d3d12_compile_shader(pD3DCompile compile, const char *source,
                                        ID3DBlob **shader_out)
@@ -321,7 +325,11 @@ static HRESULT fc_d3d12_compile_shader(pD3DCompile compile, const char *source,
 /* Root signature shared by both kernels: SRV table (t0), UAV table
    (u0), five 32-bit root constants (b0). The ranges and the constant
    count are the whole contract with the HLSL below, so they live in
-   exactly one place here. */
+   exactly one place here. The ranges use the v1
+   D3D12_DESCRIPTOR_RANGE form that root signature version 1.0 takes:
+   that struct has no Flags member (Flags exists only on
+   D3D12_DESCRIPTOR_RANGE1 for the 1.1 form), so the memset below
+   zeroes every field and each field is then set explicitly. */
 static HRESULT fc_d3d12_create_root_signature(ID3D12Device *device,
                                               fc_d3d12_serialize_root_signature_fn serialize_root,
                                               ID3D12RootSignature **signature_out)
@@ -966,7 +974,13 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
            one descriptor each per the ranges in
            fc_d3d12_create_root_signature. Root parameter 2 is five
            32-bit constants (b0), which live in the command stream,
-           not in this heap, so they add no descriptors. */
+           not in this heap, so they add no descriptors. The heap
+           stays per call even though the device is cached:
+           concurrent calls each need their own shader-visible heap,
+           and a shared heap would force a lock held from view
+           creation until the fence wait. It is released in done:
+           only with submitted clear, which on the success path is
+           after the fence wait completes. */
         heap_desc.NumDescriptors = 2u;
         heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         heap_desc.NodeMask = 0u;
@@ -1011,9 +1025,15 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
        device-removed gate runs first: if the cached device died
        since it was built, fail here (still nothing submitted, so
        cleanup releases safely) rather than mapping an upload buffer
-       on a dead device. The Map HRESULT is checked regardless. */
+       on a dead device. The Map HRESULT is checked regardless. The
+       Map read range is NULL, which means the whole resource (and
+       for an upload heap the range does not narrow CPU visibility).
+       The Unmap range is explicit instead of NULL: the packed rows
+       cover the whole buffer, so the written range is
+       [0, src_bytes), which states exactly what the CPU touched. */
     {
         void *mapped = NULL;
+        D3D12_RANGE written_range;
 
         if (fc_d3d12_device_removed(cache.device)) {
             goto done;
@@ -1026,7 +1046,9 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
             (void)memcpy((uint8_t *)mapped + (size_t)y * src_packed_row,
                          src->data + (size_t)y * src->stride, src_packed_row);
         }
-        ID3D12Resource_Unmap(upload, 0u, NULL);
+        written_range.Begin = (SIZE_T)0;
+        written_range.End = (SIZE_T)src_bytes;
+        ID3D12Resource_Unmap(upload, 0u, &written_range);
     }
 
     /* Freshly created lists may be open or closed depending on the
@@ -1161,7 +1183,12 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
 
     {
         void *mapped = NULL;
+        D3D12_RANGE empty_range;
 
+        /* NULL read range again means the whole resource. The CPU
+           only reads from this mapping, so the Unmap written range
+           is the empty range [0, 0) rather than NULL, which would
+           claim the whole resource was written. */
         hr = ID3D12Resource_Map(readback, 0u, NULL, &mapped);
         if (FAILED(hr) || mapped == NULL) {
             goto done;
@@ -1170,7 +1197,9 @@ static fc_status_t fc_d3d12_run_rgba(const fc_image_t *src, fc_image_t *dst,
             (void)memcpy(dst->data + (size_t)y * dst->stride,
                          (const uint8_t *)mapped + (size_t)y * dst_packed_row, dst_packed_row);
         }
-        ID3D12Resource_Unmap(readback, 0u, NULL);
+        empty_range.Begin = (SIZE_T)0;
+        empty_range.End = (SIZE_T)0;
+        ID3D12Resource_Unmap(readback, 0u, &empty_range);
     }
     status = FC_OK;
 

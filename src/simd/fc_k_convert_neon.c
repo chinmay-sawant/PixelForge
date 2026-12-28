@@ -283,6 +283,20 @@ void fc_k_gray_to_grayalpha_neon(const uint8_t *src, uint8_t *dst, size_t count)
     fc_k_gray_to_grayalpha_scalar(src + i, dst + 2u * i, count - i);
 }
 
+/* The two alpha-preserving gray-alpha kernels delegate to scalar in
+ * this backend for now. Output is the scalar reference by
+ * construction; a NEON deinterleave version can replace this later
+ * without changing results. */
+void fc_k_rgba4_to_grayalpha_neon(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    fc_k_rgba4_to_grayalpha_scalar(src, dst, count, bgr_order);
+}
+
+void fc_k_grayalpha_to_rgba_neon(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    fc_k_grayalpha_to_rgba_scalar(src, dst, count);
+}
+
 void fc_k_fill_pixels_neon(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {
     size_t i = 0;
@@ -397,6 +411,14 @@ void fc_k_grayalpha_to_gray_neon(const uint8_t *src, uint8_t *dst, size_t count)
 void fc_k_gray_to_grayalpha_neon(const uint8_t *src, uint8_t *dst, size_t count)
 {
     fc_k_gray_to_grayalpha_scalar(src, dst, count);
+}
+void fc_k_rgba4_to_grayalpha_neon(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    fc_k_rgba4_to_grayalpha_scalar(src, dst, count, bgr_order);
+}
+void fc_k_grayalpha_to_rgba_neon(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    fc_k_grayalpha_to_rgba_scalar(src, dst, count);
 }
 void fc_k_fill_pixels_neon(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {

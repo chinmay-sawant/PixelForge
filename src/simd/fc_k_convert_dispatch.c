@@ -304,6 +304,48 @@ void fc_k_gray_to_grayalpha(const uint8_t *src, uint8_t *dst, size_t count)
     }
 }
 
+void fc_k_rgba4_to_grayalpha(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    switch (cvt_resolved_backend()) {
+    case FC_SIMD_AVX512:
+        fc_k_rgba4_to_grayalpha_avx512(src, dst, count, bgr_order);
+        return;
+    case FC_SIMD_AVX2:
+        fc_k_rgba4_to_grayalpha_avx2(src, dst, count, bgr_order);
+        return;
+    case FC_SIMD_SSE2:
+        fc_k_rgba4_to_grayalpha_sse2(src, dst, count, bgr_order);
+        return;
+    case FC_SIMD_NEON:
+        fc_k_rgba4_to_grayalpha_neon(src, dst, count, bgr_order);
+        return;
+    default:
+        fc_k_rgba4_to_grayalpha_scalar(src, dst, count, bgr_order);
+        return;
+    }
+}
+
+void fc_k_grayalpha_to_rgba(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    switch (cvt_resolved_backend()) {
+    case FC_SIMD_AVX512:
+        fc_k_grayalpha_to_rgba_avx512(src, dst, count);
+        return;
+    case FC_SIMD_AVX2:
+        fc_k_grayalpha_to_rgba_avx2(src, dst, count);
+        return;
+    case FC_SIMD_SSE2:
+        fc_k_grayalpha_to_rgba_sse2(src, dst, count);
+        return;
+    case FC_SIMD_NEON:
+        fc_k_grayalpha_to_rgba_neon(src, dst, count);
+        return;
+    default:
+        fc_k_grayalpha_to_rgba_scalar(src, dst, count);
+        return;
+    }
+}
+
 void fc_k_fill_pixels(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {
     switch (cvt_resolved_backend()) {

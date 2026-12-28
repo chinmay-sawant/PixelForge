@@ -31,6 +31,9 @@
 #define FC_AAC_TNS_MAX_WIN 8
 #define FC_AAC_TNS_MAX_FILT 3
 #define FC_AAC_TNS_MAX_ORDER 12
+#define FC_AAC_HUFF_LUT_BITS 10
+#define FC_AAC_HUFF_LUT_SIZE (1 << FC_AAC_HUFF_LUT_BITS)
+#define FC_AAC_POW43_SIZE 8192
 
 /* ------------------------------------------------------------------ */
 /* Bit reader                                                          */
@@ -86,16 +89,17 @@ static uint32_t fc_aac_getbits(fc_aac_bits_t *br, int n)
     return v;
 }
 
-/* Peek the next 9 bits without advancing bitpos or setting err. Bits at
- * or past the end peek as zero; the caller commits a peeked codeword
- * only when its length fits in the remaining real bits, so padding
- * bits can never manufacture a codeword the stream does not contain. */
-static uint32_t fc_aac_peek9(const fc_aac_bits_t *br)
+/* Peek the next FC_AAC_HUFF_LUT_BITS bits without advancing bitpos or
+ * setting err. Bits at or past the end peek as zero; the caller commits
+ * a peeked codeword only when its length fits in the remaining real
+ * bits, so padding bits can never manufacture a codeword the stream
+ * does not contain. */
+static uint32_t fc_aac_peek_lut(const fc_aac_bits_t *br)
 {
     uint32_t v = 0;
     int i = 0;
     size_t total = br->len * 8u;
-    for (i = 0; i < 9; i++) {
+    for (i = 0; i < FC_AAC_HUFF_LUT_BITS; i++) {
         size_t bp = br->bitpos + (size_t)i;
         uint32_t bit = 0;
         if (bp < total) {
@@ -548,11 +552,11 @@ typedef struct {
     int16_t sym; /* >=0: leaf symbol; -1: internal */
 } fc_aac_huff_node_t;
 
-/* One 9-bit primary-lookup entry: a codeword of len bits (1..9) decoding
- * to sym. len == 0 means "no codeword within 9 bits here" and the caller
- * falls back to the trie walk, which decides long/invalid codes exactly
- * as before. Entries are filled from the same codes/lens tables the
- * trie is built from, so a hit yields the same symbol consuming the
+/* One primary-lookup entry: a codeword of len bits (1..10) decoding
+ * to sym. len == 0 means "no codeword within 10 bits here" and the
+ * caller falls back to the trie walk, which decides long/invalid codes
+ * exactly as before. Entries are filled from the same codes/lens tables
+ * the trie is built from, so a hit yields the same symbol consuming the
  * same number of bits by construction. Only the Huffman symbol index
  * is looked up; sign bits and (book 11) escape extensions are read by
  * the unchanged caller logic afterwards. */
@@ -568,8 +572,9 @@ typedef struct fc_aac_ctx {
     fc_aac_huff_node_t *book_nodes[11];
     size_t book_nnodes[11];
     int book_built[11];
-    fc_aac_huff_lut_entry_t sf_lut[512];
-    fc_aac_huff_lut_entry_t book_lut[11][512];
+    fc_aac_huff_lut_entry_t sf_lut[FC_AAC_HUFF_LUT_SIZE];
+    fc_aac_huff_lut_entry_t book_lut[11][FC_AAC_HUFF_LUT_SIZE];
+    double pow43[FC_AAC_POW43_SIZE];
     double *cos_long;  /* 8*1024 entries */
     double *cos_short; /* 8*128 entries */
     double win_long[2][1024];  /* rising halves: [0]=sine, [1]=KBD */
@@ -630,37 +635,39 @@ static fc_status_t fc_aac_huff_build(fc_aac_huff_node_t **out, size_t *out_n,
     return FC_OK;
 }
 
-/* Fill a 512-entry primary LUT from codes/lens. Returns 1 on success.
- * On any table anomaly (code wider than its length, or two codewords
- * claiming one prefix -- impossible for the normative prefix tables)
- * the LUT is zeroed and 0 returned, which disables the fast path; the
- * trie walk remains the sole authority, so behaviour is unchanged. */
-static int fc_aac_huff_lut_build(fc_aac_huff_lut_entry_t lut[512], const uint32_t *codes,
-                                 const uint8_t *lens, size_t n)
+/* Fill a FC_AAC_HUFF_LUT_SIZE-entry primary LUT from codes/lens.
+ * Returns 1 on success. On any table anomaly (code wider than its
+ * length, or two codewords claiming one prefix -- impossible for the
+ * normative prefix tables) the LUT is zeroed and 0 returned, which
+ * disables the fast path; the trie walk remains the sole authority, so
+ * behaviour is unchanged. */
+static int fc_aac_huff_lut_build(
+    fc_aac_huff_lut_entry_t lut[FC_AAC_HUFF_LUT_SIZE], const uint32_t *codes,
+    const uint8_t *lens, size_t n)
 {
     size_t i = 0;
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
-    memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * 512u);
+    memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * (size_t)FC_AAC_HUFF_LUT_SIZE);
     for (i = 0; i < n; i++) {
         int len = lens[i];
         uint32_t base = 0;
         uint32_t count = 0;
         uint32_t j = 0;
-        if (len <= 0 || len > 9) {
+        if (len <= 0 || len > FC_AAC_HUFF_LUT_BITS) {
             continue; /* longer codewords are served by the trie walk */
         }
         if (codes[i] >= (1u << len)) {
             // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
-            memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * 512u);
+            memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * (size_t)FC_AAC_HUFF_LUT_SIZE);
             return 0;
         }
-        base = codes[i] << (9 - len);
-        count = 1u << (9 - len);
+        base = codes[i] << (FC_AAC_HUFF_LUT_BITS - len);
+        count = 1u << (FC_AAC_HUFF_LUT_BITS - len);
         for (j = 0; j < count; j++) {
             fc_aac_huff_lut_entry_t *e = &lut[base + j];
             if (e->len != 0 && (e->sym != (int16_t)i || e->len != (uint8_t)len)) {
                 // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
-                memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * 512u);
+                memset(lut, 0, sizeof(fc_aac_huff_lut_entry_t) * (size_t)FC_AAC_HUFF_LUT_SIZE);
                 return 0;
             }
             e->sym = (int16_t)i;
@@ -672,13 +679,13 @@ static int fc_aac_huff_lut_build(fc_aac_huff_lut_entry_t lut[512], const uint32_
 
 static fc_status_t fc_aac_huff_decode(fc_aac_bits_t *br, const fc_aac_huff_node_t *nodes,
                                        size_t nnodes, int maxlen, int *out_sym,
-                                       const fc_aac_huff_lut_entry_t lut[512])
+                                       const fc_aac_huff_lut_entry_t lut[FC_AAC_HUFF_LUT_SIZE])
 {
     size_t node = 0;
     int steps = 0;
     (void)nnodes;
     if (lut != NULL && !br->err) {
-        const fc_aac_huff_lut_entry_t *e = &lut[fc_aac_peek9(br)];
+        const fc_aac_huff_lut_entry_t *e = &lut[fc_aac_peek_lut(br)];
         size_t total = br->len * 8u;
         size_t remaining = (br->bitpos <= total) ? (total - br->bitpos) : 0u;
         if (e->len != 0 && (size_t)e->len <= remaining) {
@@ -818,6 +825,9 @@ static fc_status_t fc_aac_ctx_init(fc_aac_ctx_t *ctx)
     }
     for (i = 0; i < 1024; i++) {
         ctx->cos_short[i] = cos(3.14159265358979323846 * (double)i / (4.0 * 128.0));
+    }
+    for (i = 0; i < FC_AAC_POW43_SIZE; i++) {
+        ctx->pow43[i] = pow((double)i, 4.0 / 3.0);
     }
     for (i = 0; i < 1024; i++) {
         ctx->win_long[0][i] =
@@ -1564,8 +1574,15 @@ static fc_status_t fc_aac_apply_pulse(fc_aac_ics_t *ics)
     return FC_OK;
 }
 
-/* Inverse quantisation + scalefactors, in grouped layout. */
-static void fc_aac_dequant(const fc_aac_ics_t *ics, double *out)
+/* Inverse quantisation + scalefactors, in grouped layout. The per-band
+ * scale pow(2.0, 0.25 * (sf - 100.0)) was already computed once per band
+ * below, not per coefficient. The remaining per-coefficient pow is the
+ * 4/3 power over the integer spectral values. Magnitudes below
+ * FC_AAC_POW43_SIZE read ctx->pow43, filled at init with the same pow
+ * calls and therefore the same double results. Larger magnitudes fall
+ * back to the original expression, so the result is bit-identical for
+ * every input, including values outside the reachable range. */
+static void fc_aac_dequant(const fc_aac_ctx_t *ctx, const fc_aac_ics_t *ics, double *out)
 {
     const fc_aac_info_t *info = &ics->info;
     int i = 0;
@@ -1573,8 +1590,15 @@ static void fc_aac_dequant(const fc_aac_ics_t *ics, double *out)
     int s = 0;
     for (i = 0; i < 1024; i++) {
         int v = ics->spec[i];
-        out[i] = (v == 0) ? 0.0
-                          : copysign(pow(fabs((double)v), 4.0 / 3.0), (double)v);
+        if (v == 0) {
+            out[i] = 0.0;
+        } else {
+            int av = (v < 0) ? -v : v;
+            double mag = (av < FC_AAC_POW43_SIZE)
+                             ? ctx->pow43[av]
+                             : pow(fabs((double)v), 4.0 / 3.0);
+            out[i] = copysign(mag, (double)v);
+        }
     }
     for (g = 0; g < info->num_groups; g++) {
         int base = 0;
@@ -1584,14 +1608,18 @@ static void fc_aac_dequant(const fc_aac_ics_t *ics, double *out)
                 base += 128 * info->group_len[gi];
             }
         }
-        for (s = 0; s < info->max_sfb; s++) {
-            int sf = ics->sf[g][s];
-            double scale = (sf >= 0 && sf <= 255)
-                               ? pow(2.0, 0.25 * ((double)sf - 100.0))
-                               : 1.0;
-            int k = 0;
-            for (k = info->sect_off[g][s]; k < info->sect_off[g][s + 1]; k++) {
-                out[base + k] *= scale;
+        {
+            const int *sect_off = info->sect_off[g];
+            for (s = 0; s < info->max_sfb; s++) {
+                int sf = ics->sf[g][s];
+                double scale = (sf >= 0 && sf <= 255)
+                                   ? pow(2.0, 0.25 * ((double)sf - 100.0))
+                                   : 1.0;
+                int k = 0;
+                double *dst = out + base;
+                for (k = sect_off[s]; k < sect_off[s + 1]; k++) {
+                    dst[k] *= scale;
+                }
             }
         }
     }
@@ -1647,6 +1675,7 @@ static void fc_aac_apply_tns(fc_aac_ics_t *ics, double *spec)
 {
     const fc_aac_info_t *info = &ics->info;
     const fc_aac_tns_t *tns = &ics->tns;
+    const int *swb_off = info->swb_off;
     int is8 = (info->seq == 2);
     int nwin = is8 ? 8 : 1;
     int max_bands = 0;
@@ -1685,12 +1714,16 @@ static void fc_aac_apply_tns(fc_aac_ics_t *ics, double *spec)
             if (order > FC_AAC_TNS_MAX_ORDER) {
                 order = FC_AAC_TNS_MAX_ORDER;
             }
+            /* Hoisted once per filter instead of indexed per step-up
+             * stage. Same values, same order, same reflection calls. */
+            const uint8_t *coef = tns->coef[w][f];
+            int compress = tns->compress[w][f];
+            int coef_res = tns->coef_res[w];
             // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
             memset(a, 0, sizeof(a));
             a[0] = 1.0;
             for (m = 1; m <= order; m++) {
-                double k = fc_aac_tns_reflection(tns->compress[w][f], tns->coef_res[w],
-                                                  tns->coef[w][f][m - 1]);
+                double k = fc_aac_tns_reflection(compress, coef_res, coef[m - 1]);
                 int j = 0;
                 for (j = 1; j < m; j++) {
                     b[j] = a[j] + k * a[m - j];
@@ -1700,8 +1733,8 @@ static void fc_aac_apply_tns(fc_aac_ics_t *ics, double *spec)
                 }
                 a[m] = k;
             }
-            start = info->swb_off[bottom < mmm ? bottom : mmm];
-            end = info->swb_off[top < mmm ? top : mmm];
+            start = swb_off[bottom < mmm ? bottom : mmm];
+            end = swb_off[top < mmm ? top : mmm];
             size = end - start;
             if (size <= 0) {
                 continue;
@@ -1714,15 +1747,20 @@ static void fc_aac_apply_tns(fc_aac_ics_t *ics, double *spec)
                 p0 = start;
             }
             p0 += w * 128;
-            for (m = 0; m < size; m++) {
-                int p = p0 + m * inc;
-                double y = spec[p];
-                int lim = m < order ? m : order;
-                int i = 0;
-                for (i = 1; i <= lim; i++) {
-                    y -= a[i] * spec[p - i * inc];
+            {
+                /* row[m * inc] is spec[p0 + m * inc] and
+                 * row[m * inc - i * inc] is spec[p - i * inc] for the old
+                 * p. Same elements, same subtraction order. */
+                double *row = spec + p0;
+                for (m = 0; m < size; m++) {
+                    double y = row[m * inc];
+                    int lim = m < order ? m : order;
+                    int i = 0;
+                    for (i = 1; i <= lim; i++) {
+                        y -= a[i] * row[m * inc - i * inc];
+                    }
+                    row[m * inc] = y;
                 }
-                spec[p] = y;
             }
         }
     }
@@ -1951,7 +1989,7 @@ static fc_status_t fc_aac_store_mono(fc_aac_work_t *wk, fc_aac_ctx_t *ctx,
     if (st != FC_OK) {
         return st;
     }
-    fc_aac_dequant(ics, grouped);
+    fc_aac_dequant(ctx, ics, grouped);
     fc_aac_quant_to_spec(ics, grouped, spec);
     fc_aac_pns_mono(ctx, ics, spec);
     fc_aac_apply_tns(ics, spec);
@@ -1976,8 +2014,8 @@ static fc_status_t fc_aac_store_pair(fc_aac_ctx_t *ctx, fc_aac_work_t *wk, uint8
     if (st != FC_OK) {
         return st;
     }
-    fc_aac_dequant(&wk->ics1, ga);
-    fc_aac_dequant(&wk->ics2, gb);
+    fc_aac_dequant(ctx, &wk->ics1, ga);
+    fc_aac_dequant(ctx, &wk->ics2, gb);
     fc_aac_quant_to_spec(&wk->ics1, ga, wk->spec1);
     fc_aac_quant_to_spec(&wk->ics2, gb, wk->spec2);
     fc_aac_reconstruct_pair(ctx, wk);

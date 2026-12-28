@@ -23,13 +23,18 @@
  * lane is split by nibble -- byte_j(T_k[b]) =
  * byte_j(T_k[b & 0x0F]) ^ byte_j(T_k[b & 0xF0]) by GF(2) linearity
  * -- so two 16-byte PSHUFB tables per (k, j) suffice. The index
- * vector carries the nibble in byte 0 (per-128-bit-lane operand,
- * both lanes duplicated) and zeroes elsewhere; nibble entry 0 is
- * always 0, so only lane byte 0 of each 256-bit accumulator is
- * meaningful. Note _mm256_shuffle_epi8 is per-128-bit-lane with a
- * duplicated table in each lane; that is exactly what the
- * duplicated-index setup relies on, and no cross-lane result is
- * ever used.
+ * vector is the nibble broadcast to every byte lane. Only byte 0 of
+ * each 256-bit accumulator is read back, and byte 0 of a shuffle
+ * with a broadcast index is the same table entry the old
+ * zero-padded index vector produced there (entry 0 is always 0, so
+ * the padded form left the other lanes at 0; the broadcast form
+ * fills them with the same entry the byte 0 lane got, and those
+ * lanes stay unread). Building the index with a 32 byte set used to
+ * dominate this kernel (wave 7 measured it far slower than scalar);
+ * a broadcast is one instruction and produces the identical byte 0
+ * terms. Note _mm256_shuffle_epi8 is per-128-bit-lane with a
+ * duplicated table in each lane, and no cross-lane result is ever
+ * used.
  *
  * No PCLMULQDQ: fc_cpu_features_t has no such bit. Tail steps of
  * 8..15 bytes reuse tables T_0..T_7 in scalar slicing-by-8 form;
@@ -39,8 +44,10 @@
 static uint32_t fc_k_crc_tbl[16][256];
 /* Each nibble table is padded to 32 bytes (both 128-bit lanes hold
  * the same 16 entries) so a 256-bit load never reads past an entry;
- * ASan would rightly flag a 32-byte load from a 16-byte entry. */
-static uint8_t fc_k_crc_nib[16][4][2][32];
+ * ASan would rightly flag a 32-byte load from a 16-byte entry. The
+ * array is 32 byte aligned so each entry sits on a 32 byte boundary
+ * and the aligned load in the loop below is valid. */
+static _Alignas(32) uint8_t fc_k_crc_nib[16][4][2][32];
 /* ONCE_FLAG_INIT/once_flag come from <threads.h>; include-cleaner maps them to C++ <mutex>, wrong for C. */
 // NOLINTNEXTLINE(misc-include-cleaner)
 static once_flag fc_k_crc_once = ONCE_FLAG_INIT;
@@ -111,29 +118,25 @@ uint32_t fc_k_crc32_avx2(const uint8_t *data, size_t len, uint32_t crc)
         b[3] = (uint8_t)(data[3] ^ (uint8_t)((c >> 24) & 0xFFu));
 
         for (k = 0; k < 16; k++) {
-            const __m256i idx_lo =
-                _mm256_set_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                0, 0, 0, 0, 0, 0, 0, 0, (char)(b[k] & 0x0Fu));
-            const __m256i idx_hi =
-                _mm256_set_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                0, 0, 0, 0, 0, 0, 0, 0, (char)((b[k] >> 4) & 0x0Fu));
+            const __m256i idx_lo = _mm256_set1_epi8((char)(b[k] & 0x0Fu));
+            const __m256i idx_hi = _mm256_set1_epi8((char)((b[k] >> 4) & 0x0Fu));
             /* clang-format off */
             acc0 = _mm256_xor_si256(acc0, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][0][0][0]), idx_lo));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][0][0][0]), idx_lo));
             acc0 = _mm256_xor_si256(acc0, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][0][1][0]), idx_hi));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][0][1][0]), idx_hi));
             acc1 = _mm256_xor_si256(acc1, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][1][0][0]), idx_lo));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][1][0][0]), idx_lo));
             acc1 = _mm256_xor_si256(acc1, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][1][1][0]), idx_hi));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][1][1][0]), idx_hi));
             acc2 = _mm256_xor_si256(acc2, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][2][0][0]), idx_lo));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][2][0][0]), idx_lo));
             acc2 = _mm256_xor_si256(acc2, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][2][1][0]), idx_hi));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][2][1][0]), idx_hi));
             acc3 = _mm256_xor_si256(acc3, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][3][0][0]), idx_lo));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][3][0][0]), idx_lo));
             acc3 = _mm256_xor_si256(acc3, _mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i *)&fc_k_crc_nib[15 - k][3][1][0]), idx_hi));
+                _mm256_load_si256((const __m256i *)&fc_k_crc_nib[15 - k][3][1][0]), idx_hi));
             /* clang-format on */
         }
 

@@ -360,13 +360,17 @@ void fc_k_gauss_v_plane_sse2(const float *src, float *dst, size_t width, size_t 
                 __m128 acc0 = _mm_setzero_ps();
                 __m128 acc1 = _mm_setzero_ps();
                 size_t k = 0u;
+                /* Tap rows advance one source row per tap; the bumped
+                 * pointer visits the same addresses as ys * width + x. */
+                const float *p = src + (y - top_off) * width + x;
 
                 for (k = 0u; k < kernel_len; k++) {
-                    size_t ys = y + k - top_off;
-                    const float *p = src + ys * width + x;
                     __m128 w = _mm_set1_ps(weights[k]);
                     acc0 = _mm_add_ps(acc0, _mm_mul_ps(w, _mm_loadu_ps(p)));
                     acc1 = _mm_add_ps(acc1, _mm_mul_ps(w, _mm_loadu_ps(p + 4u)));
+                    if (k + 1u < kernel_len) {
+                        p += width;
+                    }
                 }
                 _mm_storeu_ps(drow + x, acc0);
                 _mm_storeu_ps(drow + x + 4u, acc1);
@@ -375,11 +379,13 @@ void fc_k_gauss_v_plane_sse2(const float *src, float *dst, size_t width, size_t 
             while (width - x >= 4u) {
                 __m128 acc = _mm_setzero_ps();
                 size_t k = 0u;
+                const float *p = src + (y - top_off) * width + x;
                 for (k = 0u; k < kernel_len; k++) {
-                    size_t ys = y + k - top_off;
-                    const float *p = src + ys * width + x;
                     __m128 w = _mm_set1_ps(weights[k]);
                     acc = _mm_add_ps(acc, _mm_mul_ps(w, _mm_loadu_ps(p)));
+                    if (k + 1u < kernel_len) {
+                        p += width;
+                    }
                 }
                 _mm_storeu_ps(drow + x, acc);
                 x += 4u;

@@ -1141,3 +1141,137 @@ not tickable until an external report file exists at
 6, with the owner triage record in item 5. This wave 10 update, the
 wave 9 re-check, and any clean rerun by a project agent do not tick
 it.
+
+## 8. Wave 11 final package audit
+
+This section was added after the wave 10 update in section 7. It is
+the final path and count audit of the kit in section 2, it records
+one locked self-check on an existing build, and it adds the triage
+template at `docs/EXTERNAL_REVIEW_TRIAGE.md`. It is an internal
+update by a project agent. It is not external evidence, and section 5
+does not count it toward the external review item.
+
+Method. Reads, `ls`, `grep`, and file counts only on 2026-12-28,
+plus the one locked ctest run in section 8.2. HEAD at the audit poll
+was `ab3b1af`, the wave 10 commit. The working tree carried
+unrelated in-progress edits from other wave 11 agents at that poll,
+outside the two files this section may change. A reviewer should
+clone or check out a recorded commit and name that commit in the
+report. No benchmark ran. No new library build was made in this
+update.
+
+### 8.1 Final audit of paths and counts
+
+Every path named in the kit was checked with `ls` or a count in this
+audit. Results:
+
+| Kit item | Check | Result |
+| --- | --- | --- |
+| Sanitizer script | `ls scripts/run_sanitizers.sh` | Present and executable. |
+| Helgrind script | `ls scripts/run_helgrind.sh` | Present and executable. Not executed in this update. The `bash -n` pass recorded in section 7 stands. |
+| Seed corpus | Count files under `fuzz/corpus/` | 187 entries in total. 186 seed files plus `README.md`. The 36 original named seeds are 12 base files in three cuts each. The other 150 are grown units, 50 with an `aud_` prefix, 50 with `img_`, and 50 with `vid_`. |
+| Fuzz sources | `fuzz/fuzz_decoders.c`, `fuzz/fuzz_audio.c`, `fuzz/fuzz_video.c` | All present. |
+| Workflows | `.github/workflows/ci.yml`, `fuzz.yml`, `deps.yml`, `perf.yml` | All present. The fuzz workflow runs 600 seconds per target and uploads artifacts only on failure. The deps workflow runs OSV-Scanner with the unpinned fetch recorded in section 2.7. The perf workflow exists, and benchmarks stay outside this kit per section 1.4. |
+| Suppression file | Line count and entry count on `cppcheck_suppressions.txt` | 192 lines. 92 non-comment entries, 87 `unusedFunction` entries and 5 glob entries for GCC SIMD headers. |
+| Static analysis record | `ls docs/STATIC_ANALYSIS.md`, then read its last section | Present. Section 7 there is the wave 10 narrowed recheck. It has landed since section 7 of this file was written, so row W10-2 in section 7.1 is superseded as pending. The recheck covered the six GPU files wave 10 changed, read 0 warnings in its final stable pass, and made no code fixes. It did not rerun cppcheck, so the wave 9 cppcheck record in W10-1 stands. The limits in section 7 of that document still apply. GPU bodies tidy as stubs on Linux, the forced-Apple pass was not rerun, and CI tidy stays `continue-on-error`. |
+| Fuzz campaign record | `ls docs/FUZZ_CAMPAIGN.md`, then list its section headings | Present, and still ends at the wave 8 section. No wave 9 section has landed. Row W10-3 in section 7.1 stays pending, unchanged by this audit. |
+| 32-bit record | `ls docs/BUILD32.md` | Present. Row W10-4 in section 7.1 stands as written. |
+| Fix and PoC sources | `ls docs/SECURITY_FIX_TODO.md`, `docs/SECURITY_POC_RESULTS.md` | Present. Final wave 8 statuses there are 17 VERIFIED, 5 FIXED, and 0 OPEN. |
+| Other kit inputs | `ls` on each named file | Present. This includes `.clang-tidy`, `docs/SECURITY.md`, `docs/DEPENDENCIES.md`, `docs/HELGRIND.md`, `docs/API.md`, both binding manifests in section 2.7, both helgrind test sources, and `include/framecore/fc_h264_p.h`. |
+| External report | `ls docs/EXTERNAL_REVIEW_REPORT.md` | Absent, as expected. This is the artifact that ticks the item. |
+
+No governing count in section 2 needed a fix in this audit. Section
+2.4 still states 186 seeds, section 2.5 still states 92 suppression
+entries in a 192 line file, and section 2.6 still names
+`scripts/run_helgrind.sh` with its mini gate first. All three match
+the counts above. Sections 3, 6, and 7 are dated records and were not
+rewritten. Where a dated record differs from this section, this
+section and section 2 govern. One stale passage outside this file is
+unchanged. `docs/SECURITY.md:360` still says two libFuzzer targets
+live in `fuzz/`, where three exist. That sits in row R30 and still
+needs its owner. The reviewer should trust the three fuzz sources
+and section 2.3 over that passage.
+
+### 8.2 Self-check, locked, existing binaries only
+
+The named builds from earlier waves were absent at every poll in
+this update. `/tmp/fc-w8-final` and `/tmp/fc-w10-final` did not
+exist, and `/tmp/fuzzcamp2` did not exist. No new build was made to
+replace them.
+
+One existing build did exist in `/tmp`. Its cache names this repo as
+the source directory, with a Debug build and `FC_WERROR=ON`, built
+earlier on 2026-12-28. The locked subset ran against that build:
+
+```sh
+flock /tmp/framecore-wave4.lock -c \
+  'ctest --test-dir /tmp/fc-w10-close -R "video|audio|image|gpu" --output-on-failure'
+```
+
+Result. 11 of 11 tests passed, 0 failed, total test time 1.61 s.
+The test names match the subset in section 3.1. The full suite did
+not rerun in this update, and the `fc_gpu_*` passes are fallback and
+stub paths on this host, not GPU hardware evidence. This run proves
+the section 2.1 subset command works on an existing build. It is not
+a substitute for the full ctest run a reviewer owes under section
+2.1 on the commit they record.
+
+Fuzz standalone seed batch. Skipped. No `/tmp/fuzzcamp2` binaries
+exist on this host, so no 20 seed batch ran through the video
+harness in this update. No standalone harness was compiled to take
+its place, per the wave 11 rules. Section 2.4 gives the compile and
+replay commands for the reviewer, and `docs/FUZZ_CAMPAIGN.md` holds
+the fully instrumented campaign method and its wave 8 results. No
+libFuzzer timed run happened in this update either.
+
+### 8.3 Triage template added
+
+`docs/EXTERNAL_REVIEW_TRIAGE.md` did not exist at any poll in this
+update, wave 10 agent 15 included. This wave creates it.
+
+The template holds a report mapping block, a finding intake table
+with ID, finding title, severity, location, status, fix commit, and
+verification columns, and the status words a completed record should
+use. It includes proposed response targets of 7 days for Critical,
+30 days for High, and 90 days for Medium, with Low at best effort.
+Those targets are labelled in the template as proposed policy for
+maintainers to adopt. They are not in effect, and no other document
+in the repo states them as current policy. The template also holds a
+disclosure timeline with report received, acknowledged within a
+proposed 72 hours, reproduced or ruled out, fix landed, fix verified,
+and coordinated disclosure as separate dated steps. A worked example
+row maps wave 8 finding 1, the Critical H.264 P-frame slice boundary
+overflow in `src/video/fc_h264_p.c`, from the teammate static review
+through the fix and the PoC verdict CONFIRMED-FIXED to commit
+`4ceb626`, with the pre-fix base at `5058e92` plus the wave 8 start
+working tree version of that file, as `docs/SECURITY_POC_RESULTS.md`
+records.
+
+### 8.4 Readiness verdict
+
+Ready to hand out. Yes.
+
+| Package part | State at this audit |
+| --- | --- |
+| Reviewer brief, threat model, and scope rules | Present, section 1 |
+| Verification kit, build through dependency scan | Present, section 2, counts rechecked in section 8.1 |
+| Prior-findings register | Present, section 4 plus wave 8, recovered, and wave 10 rows |
+| Policy and handling rules | Present in `docs/SECURITY.md`, with the stale fuzzing passage in row R30 still open |
+| Scripts named in the kit | `scripts/run_sanitizers.sh` and `scripts/run_helgrind.sh` both present and executable |
+| Workflows named in the kit | `ci.yml`, `fuzz.yml`, `deps.yml`, and `perf.yml` all present |
+| Seed corpus and suppression file | 186 seeds in `fuzz/corpus/`, 92 entries in `cppcheck_suppressions.txt` |
+| Static, fuzz, helgrind, and 32-bit records | Present. Row W10-2 is closed by the wave 10 recheck in `docs/STATIC_ANALYSIS.md` section 7. Row W10-3 stays pending, as no wave 9 fuzz section has landed. |
+| Triage template for the owner record | Present, `docs/EXTERNAL_REVIEW_TRIAGE.md`, created in this wave |
+| External report | Absent, as expected |
+
+Tickable. No. Unchanged from sections 5, 6.5, and 7.3.
+
+The Phase 11 item "Independent security review before the 1.0
+release" ticks only when an actual external report exists in the
+repo at `docs/EXTERNAL_REVIEW_REPORT.md`, written by a reviewer
+outside the project who did not write the code under review, and
+satisfies section 5, items 1 to 6. That includes the completed owner
+triage record in item 5, which the new template now gives maintainers
+a shape to fill. This package, the triage template, and the internal
+self-checks in sections 3, 6, 7, and 8.2 are preparation. None of
+them is the external report, and none of them ticks the item.

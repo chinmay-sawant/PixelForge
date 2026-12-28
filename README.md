@@ -20,14 +20,17 @@ filters, transforms and color (`fc_filter.h`, `fc_transform.h`,
 ## Status
 
 Phases 1 to 5, 7 (audio), 8 (video) and 10 (API/CLI/bindings) are complete.
-Phase 6 (multithreading) and Phase 11 (security) are nearly done;
+Phase 6 (multithreading) is complete — its last item, a clean helgrind
+run on both thread-pool tests, finished in wave 11 on a focal-glibc
+pairing (see `plans/phase-06-multithreading.md`) — and Phase 11
+(security) is nearly done;
 Phase 9 (GPU) has a Vulkan compute path verified on Lavapipe (software
 Vulkan) with the other backends compile-checked only. Phase 12 has a
 published benchmark baseline, executed comparisons against
 FFmpeg/stb_image/Go/Rust, and CI perf thresholds; snapshot tags
 v0.1.0-v0.6.0, v0.8.0 and v0.9.0 are cut and pushed (all at the
 wave-8 commit, with honesty notes in docs/releases/; v0.7.0 and
-v1.0.0 deliberately untagged): 120 of 130 checklist tasks are done.
+v1.0.0 deliberately untagged): 121 of 130 checklist tasks are done.
 `plans/README.md` is the source to check for the current phase and task
 counts, and for the last verified build results.
 
@@ -217,8 +220,8 @@ The checklists live in `plans/`.
 - Phase 8, video engine (done). Containers, frame model, codec evaluation, extraction.
 - Phase 9, GPU acceleration (partial). Backend interface, fallback and entry implementations landed; Vulkan verified on Lavapipe, other backends compile-checked only.
 - Phase 10, public API and CLI (done). C ABI frozen in `docs/ABI.md`, CLI finished, bindings, man page, completions.
-- Phase 11, security and reliability (nearly done). Fuzz in CI, sanitizer CI, overflow audit, allocation ceilings, leak checks, corpus and disclosure docs; static analysis ticked in wave 9 on the record in `docs/STATIC_ANALYSIS.md` (cppcheck zero at error/warning severity, clang-tidy zero in both GPU configurations) and rechecked clean on the wave-10 GPU files; external review packaged in `docs/EXTERNAL_REVIEW.md`, not yet performed.
-- Phase 12, benchmarking and release (benchmarking done, releases partial). Baseline numbers published in `benchmarks/baseline.json` and `benchmarks/RESULTS.md`; comparisons in `docs/PERF_COMPARISON.md`; regression thresholds in `.github/workflows/perf.yml` with `benchmarks/check_perf.py`; snapshot tags v0.1.0-v0.6.0, v0.8.0 and v0.9.0 cut and pushed, v0.7.0 and v1.0.0 still untagged drafts in `docs/releases/`. Wave-10 perf edits are recorded unmeasured in `docs/PERF_IMPROVEMENTS.md`.
+- Phase 11, security and reliability (nearly done). Fuzz in CI, sanitizer CI, overflow audit, allocation ceilings, leak checks, corpus and disclosure docs; static analysis ticked in wave 9 on the record in `docs/STATIC_ANALYSIS.md` (cppcheck zero at error/warning severity, clang-tidy zero in both GPU configurations) and rechecked clean on the wave-10 and wave-11 GPU files; external review packaged in `docs/EXTERNAL_REVIEW.md` with an owner triage template, not yet performed.
+- Phase 12, benchmarking and release (benchmarking done, releases partial). Baseline numbers published in `benchmarks/baseline.json` and `benchmarks/RESULTS.md`; comparisons in `docs/PERF_COMPARISON.md`; regression thresholds in `.github/workflows/perf.yml` with `benchmarks/check_perf.py`; snapshot tags v0.1.0-v0.6.0, v0.8.0 and v0.9.0 cut and pushed, v0.7.0 and v1.0.0 still untagged drafts in `docs/releases/`. Wave-10 and wave-11 perf edits are recorded unmeasured in `docs/PERF_IMPROVEMENTS.md`; wave-11 verification (`docs/PERF_VERIFICATION.md`) ran 22 of 23 ASan/UBSan targets clean, with `fc_png_deflate` red on one stale filter assertion (decoded pixels identical; the assertion was since replaced filter-aware and compile-verified, execution still owed).
 
 The rules in `plans/README.md` apply to every phase. No known leaks, no
 sanitizer failures, no performance claim without a reproducible benchmark,

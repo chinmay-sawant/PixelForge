@@ -52,7 +52,12 @@
  *   6. Pick a profile with vaQueryConfigProfiles honoring the SPS
  *      profile_idc and confirm VA_RT_FORMAT_YUV420 via
  *      vaGetConfigAttributes, then vaCreateConfig +
- *      vaCreateSurfaces + vaCreateContext.
+ *      vaCreateSurfaces + vaCreateContext. Both the surface and the
+ *      context are created at the coded (macroblock-aligned)
+ *      dimensions: va.h documents vaCreateContext's picture size as
+ *      the coded size, and the picture parameters below carry coded
+ *      macroblock counts, so a surface at the cropped display size
+ *      would be too small whenever SPS cropping removes padding.
  *   7. Build VAPictureParameterBufferH264 (CurrPic = the single
  *      target surface; ReferenceFrames all invalid: this stateless
  *      one-shot entry has no DPB, so only IDR pictures decode),
@@ -76,8 +81,11 @@
  *      only on the fallback path.
  *   8. Export the surface: vaDeriveImage (falling back to
  *      vaQueryImageFormats + vaCreateImage + vaGetImage), map NV12
- *      or I420/YV12 planes honoring pitches/offsets, convert
- *      YUV->RGB24 on the CPU (BT.601 limited-range by default;
+ *      or I420/YV12 planes honoring pitches/offsets, apply the SPS
+ *      crop offsets (in luma samples; chroma is sampled at the
+ *      cropped coordinates divided by two) when copying into a
+ *      display-sized image, and convert YUV->RGB24 on the CPU
+ *      (BT.601 limited-range by default;
  *      BT.709 coefficients when SPS VUI matrix_coeffs == 1; full
  *      range when video_full_range_flag == 1), then unmap and
  *      destroy the image, destroy the VA buffers, and tear the
@@ -974,7 +982,11 @@ typedef struct {
     uint32_t direct_8x8;
     uint32_t width; /* display pixels after cropping */
     uint32_t height;
-    int full_range;       /* -1 unknown, 0 limited, 1 full */
+    uint32_t coded_width;  /* macroblock dims: (pic_width_mbs_minus1+1)*16 */
+    uint32_t coded_height; /* macroblock dims, frame_mbs_only factored in */
+    uint32_t crop_left;    /* luma samples: crop_left syntax * SubWidthC (2) */
+    uint32_t crop_top;     /* luma samples: crop_top syntax * crop_unit_y (2) */
+    int full_range;        /* -1 unknown, 0 limited, 1 full */
     int matrix_coeffs;    /* -1 unknown */
     int colour_primaries; /* -1 unknown */
     int scaling_present;  /* seq_scaling_matrix_present_flag */
@@ -1133,6 +1145,17 @@ static fc_status_t fc_vaapi_parse_sps(const uint8_t *rbsp, size_t len, fc_vaapi_
     }
     sps->width = (uint32_t)width;
     sps->height = (uint32_t)height;
+    /* Coded dimensions are what the surface, the context, and the
+       picture parameters must agree on. Crop offsets are stored in
+       luma samples (syntax value times its crop unit: 2 for both
+       axes in 4:2:0 progressive frames) so the export copy can
+       index luma directly and chroma at (offset + pixel) / 2. The
+       width/height checks above already prove
+       crop + display <= coded on both axes. */
+    sps->coded_width = (sps->pic_width_mbs_minus1 + 1u) * 16u;
+    sps->coded_height = (2u - sps->frame_mbs_only) * (sps->pic_height_map_minus1 + 1u) * 16u;
+    sps->crop_left = crop_left * crop_unit_x;
+    sps->crop_top = crop_top * crop_unit_y;
 
     /* VUI colour fields (best effort: a truncated/short VUI leaves
        the BT.601 limited defaults in place rather than failing a
@@ -1749,8 +1772,15 @@ static fc_vaapi_profile_t fc_vaapi_select_profile(fc_vaapi_session_t *session, u
 
     if (session->max_num_profiles != NULL) {
         int reported = session->max_num_profiles(session->display);
+        if (reported > 16384) {
+            /* va.h requires room for at least vaMaxNumProfiles()
+               entries, so never clamp below the reported count;
+               a count this far above any real profile table means
+               the driver answer cannot be trusted. */
+            return FC_VAAPI_PROFILE_NONE;
+        }
         if (reported > 0) {
-            capacity = reported < 64 ? 64 : (reported > 1024 ? 1024 : reported);
+            capacity = reported < 64 ? 64 : reported;
         }
     }
     queried = (fc_vaapi_profile_t *)fc_mem_calloc(NULL, (size_t)capacity, sizeof(*queried));
@@ -1892,6 +1922,10 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
     fc_status_t result = FC_ERR_UNSUPPORTED;
     uint32_t width;
     uint32_t height;
+    uint32_t coded_width;
+    uint32_t coded_height;
+    uint32_t crop_left;
+    uint32_t crop_top;
     uint32_t x;
     uint32_t y;
     int full_range;
@@ -1908,6 +1942,16 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
     memset(&va_image, 0, sizeof(va_image));
     width = sps->width;
     height = sps->height;
+    coded_width = sps->coded_width;
+    coded_height = sps->coded_height;
+    crop_left = sps->crop_left;
+    crop_top = sps->crop_top;
+    /* The VAImage covers the coded surface; the RGB output covers
+       only the cropped display rect inside it. */
+    if (coded_width < width || coded_height < height || crop_left + width > coded_width ||
+        crop_top + height > coded_height) {
+        return FC_ERR_UNSUPPORTED;
+    }
     full_range = sps->full_range == 1;
     matrix_709 = sps->matrix_coeffs == 1;
 
@@ -1928,8 +1972,14 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
                    entries; honour a larger reported count instead of
                    truncating to the default. */
                 int reported = session->max_num_image_formats(session->display);
+                if (reported > 16384) {
+                    /* Same va.h rule as vaQueryConfigProfiles: room
+                       for at least the reported count, never clamp
+                       below it; refuse an implausible count. */
+                    return FC_ERR_UNSUPPORTED;
+                }
                 if (reported > 0) {
-                    capacity = reported < 64 ? 64 : (reported > 1024 ? 1024 : reported);
+                    capacity = reported < 64 ? 64 : reported;
                 }
             }
             num_formats = capacity;
@@ -1966,13 +2016,17 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
         } else {
             chosen.fourcc = FC_VAAPI_FOURCC_NV12;
         }
-        if (session->create_image(session->display, &chosen, (int)width, (int)height, &va_image) !=
-            FC_VAAPI_STATUS_OK) {
+        /* Create and fill the image at coded surface size, like the
+           vaDeriveImage path, so both exports share the validation
+           and crop-on-copy below (vaCreateImage may enlarge the
+           returned dims for YUV formats; the checks accept that). */
+        if (session->create_image(session->display, &chosen, (int)coded_width,
+                                  (int)coded_height, &va_image) != FC_VAAPI_STATUS_OK) {
             return FC_ERR_UNSUPPORTED;
         }
         have_image = 1;
-        if (session->get_image(session->display, session->surface_id, 0, 0, width, height,
-                               va_image.image_id) != FC_VAAPI_STATUS_OK) {
+        if (session->get_image(session->display, session->surface_id, 0, 0, coded_width,
+                               coded_height, va_image.image_id) != FC_VAAPI_STATUS_OK) {
             goto done;
         }
     }
@@ -1990,19 +2044,27 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
         (fourcc != FC_VAAPI_FOURCC_NV12 && va_image.num_planes < 3u)) {
         goto done;
     }
-    if (va_image.pitches[0] < width || va_image.width < (uint16_t)width ||
-        va_image.height < (uint16_t)height) {
+    /* Validate against the coded surface the VAImage describes,
+       not the cropped output: the copy loop only touches rows and
+       columns inside [crop, crop + display), which the guard above
+       proved lies inside the coded rect. No (uint16_t) cast: a
+       coded dimension above the VAImage field range must fail
+       this comparison, not wrap into passing it. */
+    if (va_image.pitches[0] < coded_width || va_image.width < coded_width ||
+        va_image.height < coded_height) {
         goto done;
     }
     {
         uint64_t need_y = (uint64_t)va_image.offsets[0] +
-                          (uint64_t)va_image.pitches[0] * (uint64_t)(height - 1u) + width;
-        uint32_t chroma_h = (height + 1u) / 2u;
+                          (uint64_t)va_image.pitches[0] * (uint64_t)(coded_height - 1u) +
+                          coded_width;
+        uint32_t chroma_h = (coded_height + 1u) / 2u;
         /* Bytes touched per chroma row: NV12 interleaves U,V pairs
            (two bytes per chroma sample, rounded up for odd widths);
            planar formats carry one byte per sample per plane. */
-        uint32_t chroma_row_bytes =
-            fourcc == FC_VAAPI_FOURCC_NV12 ? ((width + 1u) / 2u) * 2u : (width + 1u) / 2u;
+        uint32_t chroma_row_bytes = fourcc == FC_VAAPI_FOURCC_NV12
+                                        ? ((coded_width + 1u) / 2u) * 2u
+                                        : (coded_width + 1u) / 2u;
         uint32_t chroma_pitch = va_image.pitches[1];
         uint64_t need_c;
         uint64_t need_last;
@@ -2038,14 +2100,21 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
         result = FC_ERR_OOM;
         goto done;
     }
+    /* Source coordinates are display coordinates plus the SPS crop
+       offsets in luma samples. Chroma samples sit at source
+       coordinates divided by two (4:2:0 subsampling), not at the
+       luma offsets themselves. */
     for (y = 0u; y < height; y++) {
-        const uint8_t *y_row = mapped + va_image.offsets[0] + (size_t)y * va_image.pitches[0];
-        uint32_t cy = y / 2u;
+        uint32_t src_y = crop_top + y;
+        const uint8_t *y_row =
+            mapped + va_image.offsets[0] + (size_t)src_y * va_image.pitches[0];
+        uint32_t cy = src_y / 2u;
         uint8_t *dst = rgb->data + (size_t)y * rgb->stride;
         for (x = 0u; x < width; x++) {
             uint8_t cb = 128u;
             uint8_t cr = 128u;
-            uint32_t cx = x / 2u;
+            uint32_t src_x = crop_left + x;
+            uint32_t cx = src_x / 2u;
             if (fourcc == FC_VAAPI_FOURCC_NV12) {
                 const uint8_t *uv = mapped + va_image.offsets[1] +
                                     (size_t)cy * va_image.pitches[1] + (size_t)cx * 2u;
@@ -2058,7 +2127,8 @@ static fc_status_t fc_vaapi_export_surface(fc_vaapi_session_t *session, const fc
                 cr = *(mapped + va_image.offsets[1] + (size_t)cy * va_image.pitches[1] + cx);
                 cb = *(mapped + va_image.offsets[2] + (size_t)cy * va_image.pitches[2] + cx);
             }
-            fc_vaapi_yuv_to_rgb(y_row[x], cb, cr, full_range, matrix_709, dst + (size_t)x * 3u);
+            fc_vaapi_yuv_to_rgb(y_row[src_x], cb, cr, full_range, matrix_709,
+                                dst + (size_t)x * 3u);
         }
     }
     result = FC_OK;
@@ -2456,13 +2526,21 @@ fc_status_t fc_gpu_vaapi_decode_frame(const uint8_t *data, size_t len, const uin
     }
     session.config_created = 1;
 
-    if (session.create_surfaces(session.display, FC_VAAPI_RT_FORMAT_YUV420, sps.width, sps.height,
-                                &session.surface_id, 1u, NULL, 0u) != FC_VAAPI_STATUS_OK) {
+    /* Coded dims, not display dims: va.h documents vaCreateContext's
+       picture size as the coded size, the picture parameters carry
+       coded macroblock counts, and a cropped stream's display size
+       can be smaller than the coded size the driver must write.
+       Passing NULL attribs is the documented optional form for
+       vaCreateSurfaces. Cropping is applied on export instead. */
+    if (session.create_surfaces(session.display, FC_VAAPI_RT_FORMAT_YUV420, sps.coded_width,
+                                sps.coded_height, &session.surface_id, 1u, NULL, 0u) !=
+        FC_VAAPI_STATUS_OK) {
         goto cleanup;
     }
     session.surface_created = 1;
 
-    if (session.create_context(session.display, session.config_id, (int)sps.width, (int)sps.height,
+    if (session.create_context(session.display, session.config_id, (int)sps.coded_width,
+                               (int)sps.coded_height,
                                FC_VAAPI_PROGRESSIVE, &session.surface_id, 1,
                                &session.context_id) != FC_VAAPI_STATUS_OK) {
         goto cleanup;

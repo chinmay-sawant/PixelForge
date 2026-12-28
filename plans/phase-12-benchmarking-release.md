@@ -65,3 +65,57 @@ target list, so no CMake wire-up was needed for the wave-10
 `tests/test_gpu_vulkan.c` expansion. The MinGW regression check
 passes: `src/gpu/fc_d3d12.c` and `src/gpu/fc_vulkan_compute.c`
 both compile clean with `x86_64-w64-mingw32-gcc` at `-Werror`.
+
+Wave 11 note: two release items stay unticked and no tag moved.
+Wave-11 integration verified `git tag -l` locally and
+`git ls-remote --tags origin` remotely on 2026-12-28: both list
+exactly v0.1.0, v0.2.0, v0.3.0, v0.4.0, v0.5.0, v0.6.0, v0.8.0, and
+v0.9.0, with no v0.7.0 tag and no v1.0.0 tag anywhere, so the
+v0.7.0 item and the combined v0.8.0/v0.9.0/v1.0.0 item stay
+unticked as written. Agent 11 reconfirmed the v0.7.0 do-not-tag
+decision in `docs/releases/v0.7.0.md` (wave-11 Wine attempts for
+D3D12 and D3D11VA stopped before any dispatch or decode and do
+not count as runtime success; the other wave-11 backend passes
+were compile only), and agent 12 re-evaluated `docs/releases/v1.0.0.md`
+(blockers stand: six GPU backends without target-hardware runtime
+evidence, external review not performed, version strings still
+0.1.0). The published baseline is unchanged and no benchmark ran
+this wave: agents 14 to 19 recorded further wave-11 perf edits in
+`docs/PERF_IMPROVEMENTS.md` (JPEG, PNG/DEFLATE, resize/blur,
+MP3/AAC, FLAC, convert/CRC/DCT/threading), each marked unmeasured
+and compile-only. Agent 13 executed the wave-10 equivalence
+claims (`docs/PERF_VERIFICATION.md`, locked ASan+UBSan runs over a
+frozen snapshot of HEAD plus the wave-11 edits): 22 of 23 targets
+pass with no sanitizer report, but `fc_png_deflate` FAILS one
+check — a pre-wave-10 assertion at `tests/test_png_deflate.c`
+requiring filter byte 0 and verbatim rows on a padded-stride
+encode, where the wave-10 MSAD filter selection now writes Sub
+(row 0) and Up (row 1) by wide margins. The decoded pixels are
+identical (the preceding check passes), so this is a stale test
+assertion from an intentional valid-output change, not a pixel
+bug; the fix is a follow-up test edit (reconstruct rows from the
+chosen filter, or assert the deterministic Sub/Up winners), not
+an integration fix here, and until it lands `fc_png_deflate`
+stays red under ASan/UBSan. That test fix in fact landed after
+agent 13's snapshot and after the first wave-11 integration build
+below: at 19:08:55 agent 15 replaced the assertion with a
+filter-aware reconstruction of both rows
+(`tests/test_png_deflate.c`, `test_png_encode_padded_stride`), and
+wave-11 integration compile-verified the edited target clean
+under `-Werror` (locked, compile+link only, not run). No
+execution of the fixed test exists yet, so `fc_png_deflate`
+returning to green under ASan/UBSan is still owed to the next
+execution pass; agent 13's FAIL verdict above stands for the
+snapshot it captured. The same record lists proof gaps
+worth follow-up tests regardless: PNG Average decode has no
+direct assertion, CRC32 slicing-by-16 residues 10 to 13 mod 16
+never occur in the tested lengths, and JPEG restart-marker
+handling is unexercised. Wave-11 integration compile verification
+(locked, `-j2`, compile only, no binary run): the plain
+`-DFC_WERROR=ON` build with benchmarks on completes clean
+tree-wide (the wave-10 `src/audio/fc_mp3.c:2372` blocker is gone),
+the GPU-ON `fc_gpu_vulkan` and `fc_accel_fallback` targets build
+clean under `-Werror`, and the MinGW regression check passes for
+both `src/gpu/fc_d3d12.c` and `src/gpu/fc_vulkan_compute.c`. No
+CMake wire-up was needed: no wave-11 agent added a `tests/test_*.c`
+file, and the test glob uses `CONFIGURE_DEPENDS` in any case.

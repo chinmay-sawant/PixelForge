@@ -281,6 +281,44 @@ void fc_k_gray_to_grayalpha_avx2(const uint8_t *src, uint8_t *dst, size_t count)
     fc_k_gray_to_grayalpha_scalar(src + i, dst + 2u * i, count - i);
 }
 
+/* Luma goes through cvt2_luma8_avx2 into a stack block, then each
+ * (luma, alpha) pair is packed scalar-wise from the same source bytes
+ * the shuffle read. The packed bytes are exactly the scalar kernel's. */
+FC_K_AVX2_FN
+void fc_k_rgba4_to_grayalpha_avx2(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    const __m256i idx =
+        FC_CVT_IDX256(0, 1, 4, 5, 8, 9, 12, 13, 2, -128, 6, -128, 10, -128, 14, -128, 0, 1, 4, 5, 8,
+                      9, 12, 13, 2, -128, 6, -128, 10, -128, 14, -128);
+    size_t i = 0;
+    while (i + 8u <= count) {
+        uint8_t luma[8];
+        size_t j;
+        __m256i v = cvt2_load256(src + 4u * i, 16u);
+        cvt2_luma8_avx2(_mm256_shuffle_epi8(v, idx), bgr_order, luma);
+        for (j = 0; j < 8u; ++j) {
+            dst[2u * (i + j) + 0u] = luma[j];
+            dst[2u * (i + j) + 1u] = src[4u * (i + j) + 3u];
+        }
+        i += 8u;
+    }
+    fc_k_rgba4_to_grayalpha_scalar(src + 4u * i, dst + 2u * i, count - i, bgr_order);
+}
+
+FC_K_AVX2_FN
+void fc_k_grayalpha_to_rgba_avx2(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    const __m256i idx = FC_CVT_IDX256(0, 0, 0, 1, 2, 2, 2, 3, 4, 4, 4, 5, 6, 6, 6, 7, 0, 0, 0, 1, 2,
+                                      2, 2, 3, 4, 4, 4, 5, 6, 6, 6, 7);
+    size_t i = 0;
+    while (i + 8u <= count) {
+        __m256i v = cvt2_load256(src + 2u * i, 8u);
+        cvt2_store256_split(dst + 4u * i, _mm256_shuffle_epi8(v, idx), 16u);
+        i += 8u;
+    }
+    fc_k_grayalpha_to_rgba_scalar(src + 2u * i, dst + 4u * i, count - i);
+}
+
 FC_K_AVX2_FN
 void fc_k_fill_pixels_avx2(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {
@@ -375,6 +413,14 @@ void fc_k_grayalpha_to_gray_avx2(const uint8_t *src, uint8_t *dst, size_t count)
 void fc_k_gray_to_grayalpha_avx2(const uint8_t *src, uint8_t *dst, size_t count)
 {
     fc_k_gray_to_grayalpha_scalar(src, dst, count);
+}
+void fc_k_rgba4_to_grayalpha_avx2(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    fc_k_rgba4_to_grayalpha_scalar(src, dst, count, bgr_order);
+}
+void fc_k_grayalpha_to_rgba_avx2(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    fc_k_grayalpha_to_rgba_scalar(src, dst, count);
 }
 void fc_k_fill_pixels_avx2(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {

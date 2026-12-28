@@ -622,10 +622,14 @@ static uint32_t fc_mp3_br_get(fc_mp3_bits_t *br, int nbits)
     if (nbits <= 0) {
         return 0;
     }
+    /* len does not change during this call, so the total bit count is
+     * computed once and reused by both the fast path and the loop below
+     * instead of being recomputed per call and per bit. */
+    uint64_t total_bits = (uint64_t)br->len * 8u;
     /* Fast path: every requested bit is in range. Extract whole byte
      * chunks instead of testing bounds per bit; the extracted value and
      * the final position are identical to the per-bit loop below. */
-    if (br->pos >= 0 && (uint64_t)br->pos + (uint64_t)nbits <= (uint64_t)br->len * 8u) {
+    if (br->pos >= 0 && (uint64_t)br->pos + (uint64_t)nbits <= total_bits) {
         int64_t p = br->pos;
         int rem = nbits;
         while (rem > 0) {
@@ -646,7 +650,7 @@ static uint32_t fc_mp3_br_get(fc_mp3_bits_t *br, int nbits)
     }
     for (i = 0; i < nbits; i++) {
         uint32_t bit = 0;
-        if (br->pos >= 0 && (uint64_t)br->pos < (uint64_t)br->len * 8u) {
+        if (br->pos >= 0 && (uint64_t)br->pos < total_bits) {
             size_t byte = (size_t)(br->pos >> 3);
             int shift = 7 - (int)(br->pos & 7);
             bit = (uint32_t)((br->data[byte] >> shift) & 1u);
@@ -669,11 +673,12 @@ static uint32_t fc_mp3_br_get(fc_mp3_bits_t *br, int nbits)
 static uint32_t fc_mp3_br_peek(fc_mp3_bits_t *br, int nbits)
 {
     uint64_t acc = 0;
+    uint64_t total_bits = (uint64_t)br->len * 8u;
     int i;
     for (i = 0; i < nbits; i++) {
         int64_t p = br->pos + i;
         uint32_t bit = 0;
-        if (p >= 0 && (uint64_t)p < (uint64_t)br->len * 8u) {
+        if (p >= 0 && (uint64_t)p < total_bits) {
             bit = (uint32_t)((br->data[(size_t)(p >> 3)] >> (7 - (int)(p & 7))) & 1u);
         }
         acc = (acc << 1) | (uint64_t)bit;
@@ -1755,7 +1760,17 @@ static int fc_mp3_huffman_decode(fc_mp3_bits_t *br, const fc_mp3_header_t *h,
     return 0;
 }
 
-static void fc_mp3_requantize(const fc_mp3_header_t *h, const fc_mp3_gc_t *gc,
+/* Requantize power table, filled at decoder init with
+ * pow((double)i, 4.0 / 3.0) for i in [0, FC_MP3_POW43_SIZE). Cached values
+ * are the same libm results the old per-coefficient pow call returned, so
+ * a table hit is bit-identical. Magnitudes at or past the table size fall
+ * back to the same pow expression. Rewriting pow(x, 4/3) as x * cbrt(x)
+ * was considered and skipped: cbrt and pow round differently in libm, so
+ * that change would be tolerance-class, not bit-identical. */
+#define FC_MP3_POW43_SIZE 8192
+
+static void fc_mp3_requantize(const double pow43[FC_MP3_POW43_SIZE],
+                              const fc_mp3_header_t *h, const fc_mp3_gc_t *gc,
                               const int32_t is[576], float xr[576])
 {
     fc_mp3_group_t groups[40];
@@ -1774,7 +1789,16 @@ static void fc_mp3_requantize(const fc_mp3_header_t *h, const fc_mp3_gc_t *gc,
                 xr[l] = 0.0f;
                 continue;
             }
-            mag = pow((double)(v < 0 ? -v : v), 4.0 / 3.0);
+            {
+                int64_t av = (v < 0) ? -(int64_t)v : (int64_t)v;
+                /* av widens through int64_t so the table test cannot
+                 * overflow on negation. For every v except INT32_MIN the
+                 * fallback converts to the same double the old
+                 * (double)(v < 0 ? -v : v) expression produced. INT32_MIN
+                 * cannot occur here (see the bound in the wave 11 doc
+                 * section) and negating it as int32_t was undefined. */
+                mag = (av < FC_MP3_POW43_SIZE) ? pow43[av] : pow((double)av, 4.0 / 3.0);
+            }
             xr[l] = (float)((v < 0 ? -mag : mag) * factor);
         }
     }
@@ -1986,6 +2010,7 @@ typedef struct {
     float win_short[12];
     fc_mp3_huff_lut_entry_t huff_lut[15][512];
     fc_mp3_count1_lut_entry_t count1_lut[64];
+    double pow43[FC_MP3_POW43_SIZE];
 } fc_mp3_decoder_t;
 
 static float fc_mp3_long_window(int bt, int i);
@@ -2099,6 +2124,9 @@ static void fc_mp3_decoder_init(fc_mp3_decoder_t *dec)
     }
     for (i = 0; i < 12; i++) {
         dec->win_short[i] = (float)sin(FC_MP3_PI / 12.0 * ((double)i + 0.5));
+    }
+    for (i = 0; i < FC_MP3_POW43_SIZE; i++) {
+        dec->pow43[i] = pow((double)i, 4.0 / 3.0);
     }
     fc_mp3_build_huff_luts(dec);
 }
@@ -2374,7 +2402,7 @@ static fc_status_t fc_mp3_decode_granule(fc_mp3_bits_t *br, fc_mp3_decoder_t *de
                                   dec->count1_lut) != 0) {
             return FC_ERR_INVALID_FORMAT;
         }
-        fc_mp3_requantize(h, gc, is, xr[ch]);
+        fc_mp3_requantize(dec->pow43, h, gc, is, xr[ch]);
         *seg_offset += (int64_t)gc->part2_3_length;
     }
 

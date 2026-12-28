@@ -59,3 +59,35 @@ package in `docs/EXTERNAL_REVIEW.md` (corpus count corrected to
 186 files, suppression count refreshed to 92 entries, the new
 `scripts/run_helgrind.sh` wrapper documented), but no outside
 reviewer has reported and no external report exists.
+
+Wave 11 note: the static-analysis item stays ticked, with no
+regression found. Agent 9 reran clang-tidy narrowed to the eight
+GPU files (`fc_metal.c`, `fc_d3d12.c`, `fc_vaapi.c`, `fc_d3d11va.c`,
+`fc_videotoolbox.c`, `fc_mediacodec.c`, `fc_vulkan_compute.c`,
+`fc_accel.c`) in both GPU configurations and each file read 0
+warnings in the final stable passes at 19:03 on 2026-12-28, with
+syntax-only `-Werror` compiles of the same eight clean in both
+configurations (16 of 16 checks); the first passes were discarded
+as readings of the pre-edit tree after wave-11 edits landed
+mid-pass (`docs/STATIC_ANALYSIS.md` section 8). cppcheck did not
+rerun, so the wave-9 whole-tree final stands as the cppcheck
+record. The forced-Apple `fc_metal.c` pass was rerun this wave and
+now reports 19 bounded-copy notices (up from 17, following the
+wave-11 MPS Lanczos wiring) plus the same 2 include-cleaner false
+positives, still unsuppressed and still a configuration that only
+exists to type-check the Apple branch on Linux; the platform-guard
+and non-failing-CI-tidy limits are otherwise unchanged. The
+helgrind completion recorded in Phase 6 (wave 11, focal guest
+pairing) also closes the helgrind leg of the external kit's
+section 2.6 on this host, though the kit itself still wants the
+mini-gate-first run on the reviewer's machine. The
+external-review item stays unticked: agent 10's wave-11 final
+audit (`docs/EXTERNAL_REVIEW.md` section 8) rechecked every kit
+path and count, ran one locked 11-of-11 subset self-check on an
+existing build, and added the owner triage template at
+`docs/EXTERNAL_REVIEW_TRIAGE.md`, but it states in terms that none
+of that is external evidence, and `docs/EXTERNAL_REVIEW_REPORT.md`
+still does not exist. Wave-11 agent 13's locked ASan/UBSan
+verification runs (`docs/PERF_VERIFICATION.md`) found no sanitizer
+report in any target; its one red target is a stale PNG filter
+assertion, recorded in Phase 12.

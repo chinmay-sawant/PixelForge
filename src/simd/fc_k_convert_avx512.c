@@ -311,6 +311,22 @@ void fc_k_gray_to_grayalpha_avx512(const uint8_t *src, uint8_t *dst, size_t coun
     fc_k_gray_to_grayalpha_scalar(src + i, dst + 2u * i, count - i);
 }
 
+/* The two alpha-preserving gray-alpha kernels delegate to scalar in
+ * this backend for now. Output is the scalar reference by
+ * construction; a 512 bit shuffle version can replace this later
+ * without changing results. */
+FC_K_AVX512_FN
+void fc_k_rgba4_to_grayalpha_avx512(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    fc_k_rgba4_to_grayalpha_scalar(src, dst, count, bgr_order);
+}
+
+FC_K_AVX512_FN
+void fc_k_grayalpha_to_rgba_avx512(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    fc_k_grayalpha_to_rgba_scalar(src, dst, count);
+}
+
 FC_K_AVX512_FN
 void fc_k_fill_pixels_avx512(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {
@@ -400,6 +416,14 @@ void fc_k_grayalpha_to_gray_avx512(const uint8_t *src, uint8_t *dst, size_t coun
 void fc_k_gray_to_grayalpha_avx512(const uint8_t *src, uint8_t *dst, size_t count)
 {
     fc_k_gray_to_grayalpha_scalar(src, dst, count);
+}
+void fc_k_rgba4_to_grayalpha_avx512(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    fc_k_rgba4_to_grayalpha_scalar(src, dst, count, bgr_order);
+}
+void fc_k_grayalpha_to_rgba_avx512(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    fc_k_grayalpha_to_rgba_scalar(src, dst, count);
 }
 void fc_k_fill_pixels_avx512(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {

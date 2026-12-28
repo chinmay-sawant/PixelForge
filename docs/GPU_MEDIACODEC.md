@@ -1018,3 +1018,204 @@ class, none on a line this wave wrote.
    and odd-sized streams), and only then consider flipping the
    probe and capability flags in `fc_platform_backends.c` /
    `fc_device.c`, which this pass does not touch.
+
+## Wave 11 additions (MediaCodec deepening)
+
+Wave 11 audited five points on the wave 10 state: the surface
+configure call, the reader queue with EOS, the `ANativeWindow`
+lifetime, the `AMediaCodecBufferInfo.offset` use, and the forced
+Android tidy output. All five verdicts below are pass. No behaviour
+changed. The only code edits are four audit comments in
+`src/gpu/fc_mediacodec.c`, one at each site a reviewer would check.
+Nothing here has run on Android. Verification was locked
+compile-only checks on this host, described at the end of this
+section. No tests were executed and no benchmarks were run.
+
+### Surface configure and codec specific data
+
+Verdict: correct ordering, no change beyond a comment at the
+configure site.
+
+The reader is created and its window fetched before the format is
+filled in and before `AMediaCodec_configure` runs. The format then
+carries `mime`, `width`, and `height`, plus `csd-0` and, for H.264,
+`csd-1`. The configure call passes that format with the window as
+the surface argument, or NULL when the reader attempt failed:
+
+```
+api.configure(codec, format, use_surface ? surface : NULL, NULL, 0u)
+```
+
+That is the right shape. Codec specific data belongs in the format
+in both output modes. A non-NULL surface switches only the output
+side to surface rendering. The input side stays in byte buffer
+mode, with `dequeueInputBuffer`, `getInputBuffer`, and
+`queueInputBuffer`, whether or not a surface is configured. There
+is no separate buffer-mode configure call to drift out of sync
+with the surface one. The HEVC split retry builds the same format
+shape on a fresh codec and format, and passes the same
+surface-or-NULL argument, so the audit covers both configure
+sites with one comment.
+
+### Reader queue, EOS flush, and acquireLatestImage
+
+Verdict: correct for a single frame, no change beyond a comment on
+the EOS helper.
+
+Both reader creators receive `maxImages` 3. The header rule behind
+that value is that `acquireLatestImage` needs at least 2 to drop
+older images as documented. One rendered frame fits in a queue of
+3 with room to spare. The queue depth does not limit codec input
+buffers. Those are codec-owned byte buffers on a separate count,
+so `maxImages` says nothing about how many access units the codec
+accepts.
+
+Some hardware decoders hold output frames for reorder before
+emitting any of them. A single access unit into such a decoder
+can sit until a later unit arrives or the stream ends. This entry
+point queues one access unit, so the end-of-stream buffer is what
+flushes it. The EOS queue sits on the dequeue loop shared by both
+output modes. It fires after the first output timeout (-1), one
+attempt, size 0, flags `AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM`
+(4). The input side is byte buffers in both modes, so feeding an
+empty EOS input buffer works the same way when output goes to the
+surface. Only after output arrives does the surface branch release
+the buffer with render=1 and poll `acquireLatestImage`, at most
+100 tries with a 10 ms sleep between tries.
+
+Two limits stay as they were. EOS gets one attempt with one input
+try. If no input buffer is free at that moment, EOS is skipped,
+output attempts continue, and exhaustion returns
+`FC_ERR_UNSUPPORTED` for the CPU fallback. And the reader poll
+gets about one second in total. Whether that is enough on a slow
+device is a measurement for the device runs below, not something
+this host can settle.
+
+### ANativeWindow lifetime
+
+Verdict: balanced at 0/0, no change beyond a comment at the
+getWindow site.
+
+`AImageReader_getWindow(reader, ANativeWindow **window)` hands
+back the reader's own window. The caller borrows it. This file
+mirrors `ANativeWindow` as `void *`, stores the borrowed pointer
+in its `surface` local, and passes it to configure. It never
+resolves `ANativeWindow_acquire` or `ANativeWindow_release`, and
+a grep of the file finds the word release only in comments that
+say not to call it. The pairing is therefore 0 acquires against
+0 releases, which is balanced. The reference the reader holds is
+dropped by `AImageReader_delete`.
+
+The reader pointer stays in `image_reader` until the shared
+cleanup, which deletes the codec before it deletes the reader.
+That order holds on success and on failure. It also holds across
+the HEVC split retry. The failed codec is deleted, the fresh
+codec is configured with the same borrowed window, and the reader
+is still alive at that point because nothing deleted it in
+between. The early failure branches behave too. When window
+fetch fails, the reader is deleted at once and both `surface` and
+`use_surface` are cleared, so configure runs in byte buffer mode.
+The `libandroid.so` handle closes in cleanup after the reader
+delete, not before it.
+
+### BufferInfo offset
+
+Verdict: already handled since wave 9, no code change beyond
+extending the comment at the validation site.
+
+The mirrored `AMediaCodecBufferInfo` keeps the NDK field order and
+types, and both `offset` and `size` are read. On the byte buffer
+path the code rejects a negative offset or size, an offset past
+the allocation `AMediaCodec_getOutputBuffer` reports, and a size
+that runs past the end of that allocation. All of that arithmetic
+is 64-bit. The copy then starts at `output_buffer + output_offset`,
+where `output_offset` is `info.offset`, and passes `info.size` as
+the available window. So a codec reporting `offset > 0`, for
+alignment padding or a header before the picture, is read from
+the right byte, and reads stop at `info.offset + info.size` even
+when the allocation is larger. Inside `fc_mc_copy_yuv`, each plane
+end is checked against that window before the converter reads any
+row out of it.
+
+The surface and probe paths do not read this window. The surface
+path renders the output buffer into the reader, and the probe
+path reads AImage planes directly. Offset and size have no
+meaning once the frame leaves byte buffer mode, so ignoring them
+there is correct. The info struct is zeroed on each dequeue
+iteration, so the values used after a successful dequeue are the
+ones that call wrote.
+
+### Tidy, forced Android
+
+Verdict: the multi-level notices the brief expected are already
+gone. No casts were needed in this pass.
+
+Wave 10 extended the `(void *)` cast pattern to the required
+resolve block and to the `memcpy` source in `fc_mc_resolve`
+itself. A pre-change tidy run on this pass, with the repo
+`.clang-tidy` config and `-D__ANDROID__` forced, reported no
+`bugprone-multi-level-implicit-pointer-conversion` warnings at
+all. Every resolve call site in the file already passes
+`(void *)&field`. The post-change run reported the same 13
+warnings as wave 10, all of them
+`clang-analyzer-security.insecureAPI` notices on `memcpy` and
+`memset` calls with known sizes. The added comments moved some
+of those lines. No warning landed on a line this pass wrote, and
+no warning changed class. The 13 stay as documented in wave 9
+and wave 10. Their sizes are known at each call site, through
+`sizeof` on the destination or through the input capacity check
+that runs before the input copy, and `memcpy_s` is not available
+across the supported Android API floor.
+
+### Wave 11 verification on this host
+
+- Locked compiles through `flock /tmp/framecore-wave4.lock -c '...'`,
+  at `-std=c11` with `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2
+  -Wconversion -Wsign-conversion -Werror`: gcc and clang, as the
+  stub, with `FC_GPU_ENABLED`, with `-D__ANDROID__` forced, and
+  with both macros. All eight combinations clean before the edits
+  and again after them. These checks use host headers. They prove
+  the Android branch parses warning free. They do not prove the
+  local declarations match a given NDK build, and nothing ran
+  against a codec, a reader, or a device.
+- clang-tidy with the repo `.clang-tidy` config and `-D__ANDROID__`
+  forced, also under the lock, before and after: 13 warnings both
+  times, all `insecureAPI`, none multi-level. Only line numbers
+  moved, because the new comments sit above the flagged calls.
+- No tests were run and no benchmarks were executed in this pass,
+  per its rules. Only `src/gpu/fc_mediacodec.c` and this file
+  changed.
+
+### Remaining device verification steps (wave 11 list)
+
+1. Build with a real NDK at the lowest supported API level.
+   Confirm the local declarations against that NDK's headers,
+   including the `AMediaCodec_configure` surface contract and the
+   borrowed-window text for `AImageReader_getWindow` in
+   `NdkImageReader.h`. Record whether the API floor moves.
+2. On one device, run both output modes. For the surface mode,
+   confirm that configure with a surface and codec specific data
+   in the format is accepted, for H.264 and for HEVC in both the
+   all-in-one and split layouts. Log which layout each device
+   takes.
+3. Find a decoder that holds frames for reorder and confirm the
+   EOS-after-first-timeout flush produces the frame on the surface
+   path as well as the byte path. Measure the time from the
+   render release to `acquireLatestImage` success against the
+   roughly one-second poll bound. A timeout there returns
+   `FC_ERR_UNSUPPORTED` with no crash. Record it as a finding if
+   it happens on a normal device.
+4. Soak the surface path over repeated frames. Watch for window
+   or reader leaks and for crashes at teardown. The order to
+   confirm is codec deleted before reader, with no window release
+   from this code in between.
+5. On the byte path, log `info.offset`, `info.size`, and the
+   allocation size for each frame. If a device reports
+   `offset > 0`, compare pixels against the software decoder to
+   confirm the offset handling. If every device reports 0, record
+   that plainly. The offset code path then stays unexercised on
+   hardware, with the host checks as its only evidence.
+6. Compare decoded pixels against the software decoders on both
+   paths, including BT.709, full-range, cropped, and odd-sized
+   streams. Keep the probe and capability flags off until those
+   runs pass on at least one device, as in earlier waves.

@@ -843,3 +843,153 @@ run and no benchmarks:
 6. Only after a real frame decodes on the runner, flip the
    capability flags in `fc_device.c`/`fc_platform_backends.c`
    (separate files, separate change).
+
+## Wave 11: VideoToolbox deepening audit (syntax-proven, unverified on macOS)
+
+This wave re-audited the five items below. It proves syntax only:
+this host has no Apple SDK or hardware, the Apple-branch check is
+the forced-define `clang -D__APPLE__ -fblocks -fsyntax-only`, and
+every runtime statement is a documented-semantics reading the
+macOS runner still has to confirm. The CMake per-file `-fblocks`
+property for this file under `if(APPLE)` was re-verified present
+in `CMakeLists.txt` (lines 253-258). Only
+`src/gpu/fc_videotoolbox.c` and this document changed in this
+wave. The runner checklist below is coordinated with, but does
+not edit, the separate runner-checklist document.
+
+### Audit verdicts, by item
+
+1. `CVPixelBuffer` plane access / stride handling — verified, no
+   logic change. For `'420v'` (bi-planar), plane 1 from
+   `CVPixelBufferGetBaseAddressOfPlane(1)` is the interleaved CbCr
+   plane (Cb first) and `CVPixelBufferGetBytesPerRowOfPlane(1)`
+   can exceed the packed chroma row width `ceil(width/2)*2` when
+   the row is padded to an alignment boundary. The converter
+   requires `cbcr_stride >= 2*ceil(width/2)`, advances chroma rows
+   by `cbcr_stride` (not by the packed width), and reads Cb/Cr at
+   `(x/2)*2` / `(x/2)*2+1` on row `y/2`; the largest intra-row
+   offset `((width-1)/2)*2+1` is `< 2*chroma_width` for both even
+   and odd widths, so row padding is never read. The luma stride
+   follows the same shape (`>= width`, advance by stride), as do
+   the planar `'y420'` U/V strides (`>= ceil(width/2)`). The audit
+   is now written at both converters and at the bi-planar call
+   site where the strides are fetched. Still unchecked here, as
+   in earlier waves: pixel-buffer dimensions versus the format
+   description's clean aperture on cropped/odd-sized frames.
+2. Format description from parameter sets — verified, one type
+   tightened. The pointer array is now declared with exactly the
+   real parameter type, `const uint8_t *const param_ptrs[2] =
+   {sps.ptr, pps.ptr}` (decaying to `const uint8_t *const *`), with
+   `const size_t param_sizes[2] = {sps.len, pps.len}` alongside:
+   `parameterSetCount` 2, SPS first and PPS second, each size
+   matching its pointer, each view keeping its NAL header byte
+   (both the avcC parser and the Annex B iterator start at the
+   header), and `NALUnitHeaderLength` 4 matching the 4-byte
+   lengths `fc_vtb_build_sample` emits. Lifetime is as documented
+   in wave 10: the create call copies the SPS/PPS bytes into the
+   format description, so the stack arrays need to live only for
+   the call and the caller-owned views outlive it anyway. A
+   nonzero status or NULL result still goes to teardown with
+   `FC_ERR_UNSUPPORTED` (CPU fallback) and nothing released.
+3. `VTDecompressionSessionDecodeFrameWithOutputHandler` flags —
+   documented, value unchanged. Bit 0 (`1u << 0`) is
+   `kVTDecodeFrame_EnableAsynchronousDecompression`; the call now
+   passes the named constant `FC_VTB_DECODE_FLAGS_NONE` (`0u`)
+   instead of a magic `0u`, i.e. it deliberately does not request
+   asynchronous decompression. On the header reading, flags 0
+   requests synchronous decode with respect to handler delivery
+   (the handler runs before the submit returns). The code does
+   not rely on that timing either way: the
+   `VTDecompressionSessionWaitForAsynchronousFrames` call runs
+   inside the handler block's scope, before the result struct is
+   read and before any teardown, and the acquire-load of
+   `done` fails closed if the handler never ran (for example on
+   a submit error). So a handler-form implementation that queues
+   delivery despite flags 0 is still drained correctly, and a
+   synchronous one needs no drain. Which timing/thread the
+   runner OS actually uses for flags 0 is a runner confirmation
+   item below.
+4. Session invalidation on error paths — verified, comment
+   expanded, no logic change. `fc_vtb_decode_done` is the single
+   exit after `fc_vtb_api_load`: every failure `goto` (api load,
+   format description, block buffer create/replace, sample buffer
+   create, session create, decode submit, the done/status/image
+   check, the dimension check, and the pixel lock) lands there,
+   the success path falls through there, and there is no `return`
+   between `VTDecompressionSessionCreate` and that label. The
+   session is invalidated immediately before its `CFRelease`,
+   exactly once and only when non-NULL, on every post-create exit;
+   pre-create exits have `session == NULL` and skip both calls.
+   A failed `api_load` also lands there with all handles already
+   NULL (its failure path dlclosed them), so the unload guard
+   does not double-close.
+5. clang-tidy (forced Apple) — re-measured, no new suppressions
+   needed. Before this wave's edits and after them the counts are
+   identical: 0 unsuppressed warnings in this file, 26
+   `clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+   reports suppressed via the 7 wave-9 `NOLINTNEXTLINE` lines
+   (1 in the `FC_VTB_RESOLVE` macro covering its 20 expansions,
+   6 at direct exact-size calls), and 474 suppressed warnings in
+   non-user headers. This wave's edits add no `memcpy`/`memset`,
+   so no further exact-size-copy suppressions were added.
+
+### Compile checks done on this Linux host
+
+All under `flock /tmp/framecore-wave4.lock`, compile-only, no
+tests run and no benchmarks:
+
+- `gcc` and `clang -O2 -std=c17` with
+  `-Isrc -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wformat=2
+  -Wconversion -Wsign-conversion -Werror`, plain and with
+  `-DFC_GPU_ENABLED`. All clean; the Linux stub is untouched by
+  this wave's changes (the edited code is inside the Apple
+  branch, which the stub compile does not parse).
+- Forced Apple branch, syntax only: `clang -std=c17
+  -Isrc -Iinclude -D__APPLE__ -DFC_GPU_ENABLED -fblocks
+  -fsyntax-only` with the same warning set. Clean (mandatory
+  check for this wave).
+- `clang-tidy` (repo `.clang-tidy`) with the forced-Apple
+  defines, before and after the edits: 0 unsuppressed warnings
+  in this file both times; 26 NOLINT-suppressed insecureAPI
+  reports and 474 non-user-header warnings suppressed.
+
+### Remaining macOS-runner verification checklist
+
+Coordinated with the separate runner-checklist document (not
+edited here); wave-11-specific confirmations are items 2-5:
+
+1. Build with `FC_ENABLE_GPU=ON` under Xcode; confirm the
+   `-fblocks` per-file property links (block runtime) and the
+   first block invocation works. Record OS/Xcode versions. This
+   also type-checks the tightened `const uint8_t *const *`
+   parameter-set arrays against the real SDK signature.
+2. Confirm the decodeFlags==0 delivery semantics empirically:
+   log the calling thread versus the handler thread and whether
+   the handler has run by the time the submit call returns, on
+   the runner OS. Either outcome is handled by the unconditional
+   wait plus the `done` guard; this step records which one holds.
+3. Decode an odd-sized frame whose plane rows are padded
+   (`CVPixelBufferGetBytesPerRowOfPlane` greater than the packed
+   row width, for both luma and the `'420v'` CbCr plane) and
+   compare against `fc_h264_decode_frame` with tolerance, to
+   confirm the stride-based row advance and the ceil(width/2)
+   chroma bounds, including any clean-aperture/crop difference
+   between pixel-buffer and coded dimensions.
+4. Confirm the format-description copy assumption at runtime:
+   create a format description from SPS/PPS, then overwrite the
+   caller buffers the views pointed into, and confirm decode
+   still works (a standalone probe mirroring the call is enough);
+   garbage SPS/PPS must fall back to CPU by the error path,
+   never dereference a NULL format description.
+5. Exercise the error exits under ASan with repeated calls
+   (garbage SPS/PPS, truncated sample, submit failure) and
+   confirm the session is invalidated then released exactly
+   once on each path with no crash or leak, and that the
+   wave-10 specification-dictionary copy assumption still holds.
+6. Carry over the earlier waves' items: probe the optional data
+   symbols, decode a real intra frame (avcC) with tolerance
+   including an emulation-prevention frame, observe the returned
+   pixel format, confirm full-range formats fall back to CPU,
+   stress the callback path under ASan, and only then flip the
+   capability flags in `fc_device.c`/`fc_platform_backends.c`
+   (separate files, separate change).

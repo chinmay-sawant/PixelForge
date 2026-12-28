@@ -323,3 +323,116 @@ code. What hardware still has to prove is narrower now:
    list. They are still the first place a coded versus cropped
    dimension mismatch between the surface, the context, and the
    picture parameters would show up.
+
+## Wave 11 audit: coded dimensions and export paths
+
+Wave 11 rechecked the remaining runtime risks against the real
+libva 2.14.0 headers (`/tmp/va-headers3` was gone, so `libva-dev`
+was re-downloaded and extracted under `/tmp/va-headers11`). It
+found one real bug, now fixed in `src/gpu/fc_vaapi.c`, and added
+the hardware test script described below. Nothing executed this
+wave: verification was compile only, under
+`flock /tmp/framecore-wave4.lock`.
+
+- Surface and context dimensions were wrong for cropped streams.
+  The surface and context were created at the cropped display
+  size (`sps.width` by `sps.height`) while the picture parameters
+  carry coded macroblock counts. va.h documents
+  `vaCreateContext`'s size arguments as the coded picture width
+  and height, so whenever SPS cropping removed padding the driver
+  was asked to decode macroblocks into a surface smaller than the
+  coded picture. The earlier docs assumed the surface already
+  carried coded dimensions; it did not. The SPS parser now also
+  stores `coded_width`/`coded_height` (macroblock dimensions) and
+  the crop offsets in luma samples (`crop_left`/`crop_top` syntax
+  values times their crop units, 2 on both axes for 4:2:0
+  progressive frames). Surface and context creation use the coded
+  dimensions.
+- Export now crops on copy. Both export paths produce a
+  coded-surface `VAImage`: `vaDeriveImage` describes the surface,
+  and the fallback now creates and fills its image at coded size
+  (`vaCreateImage` plus `vaGetImage` over the whole surface)
+  instead of the old display-sized sub-rectangle at offset (0, 0).
+  Validation (image dimensions, pitches, plane byte extents
+  against `data_size`) runs against the coded dimensions, and the
+  YUV-to-RGB loop reads luma at `(crop_left + x, crop_top + y)`
+  and chroma at those source coordinates divided by two, writing
+  into the display-sized output image. va.h notes `vaCreateImage`
+  may enlarge the returned dimensions for YUV formats; the checks
+  accept images at least coded size. The old `(uint16_t)` casts in
+  the dimension comparison are gone so an oversized coded
+  dimension fails the comparison instead of wrapping.
+- `vaDeriveImage` needs no surface-attrib flags. The va.h
+  signature is three arguments (display, surface, image out); there
+  is no flags parameter to pass 0 to. `VA_SURFACE_ATTRIB_*` belongs
+  to `vaCreateSurfaces`/`vaQuerySurfaceAttributes`, and va.h
+  documents the `vaCreateSurfaces` attrib list as optional (`NULL`
+  with zero count is the documented form this code passes). A
+  driver that cannot derive a mappable image returns
+  `VA_STATUS_ERROR_OPERATION_FAILED`, which the existing
+  `vaCreateImage` fallback already covers.
+- Query-count semantics confirmed, one clamp fixed. va.h says the
+  caller must provide arrays holding at least
+  `vaMaxNumProfiles()` / `vaMaxNumImageFormats()` entries (both
+  are functions returning the maximum count). The NULL-array
+  count probe is documented in va.h only for
+  `vaQuerySurfaceAttributes`, not for these queries, so the code
+  correctly sizes from the max functions and passes the capacity
+  as the input count. The old upper clamp of 1024 could fall below
+  a larger reported count; capacity now follows the reported count
+  up to a 16384 sanity bound and refuses implausible counts
+  instead of clamping below them. One sibling risk stays open:
+  the entrypoint query in profile selection still uses a fixed
+  64-entry stack array, where va.h asks for room for
+  `vaMaxNumEntrypoints()` entries. No driver reports anywhere near
+  64 entrypoints per profile in practice, and the input count is
+  set to the array size, but sizing it from
+  `vaMaxNumEntrypoints` is the same one-step fix when a hardware
+  host confirms it is needed.
+- `scripts/run_vaapi_test.sh` is the turnkey hardware test. It
+  exits 2 with setup instructions when `/dev/dri/renderD128` is
+  absent, builds Release with `FC_ENABLE_GPU=ON` into
+  `${VAAPI_BUILD:-build-vaapi}` unless `--skip-build` is given,
+  runs the `fc_gpu_vaapi` test binary (whose x264 fixture takes
+  the real decode branch on a host with a render node), prints
+  `backend_used=vaapi` evidence only when the fixture `FC_OK` line
+  appears in the output, and when ffmpeg is present generates a
+  128 by 96 baseline x264 fixture via lavfi and smoke-tests
+  `fcimg frame` extraction. It was not executed in this wave;
+  only `bash -n` syntax checking ran.
+- Verification (compile only, no test binaries executed):
+  gcc and clang with the project warning set plus `-Werror`
+  compile `src/gpu/fc_vaapi.c` with and without `FC_GPU_ENABLED`;
+  `tests/test_gpu_vaapi.c` compiles with both compilers; a
+  cross-check translation unit including the extracted real
+  `<va/va.h>` before `fc_vaapi.c` compiles with both compilers
+  (`-c` only, `-isystem` for the extracted headers, feature macros
+  defined before `va.h` so `O_CLOEXEC` stays visible under
+  `-std=c17`), reasserting the `VAImage` and picture-parameter
+  layouts, profile/entrypoint/fourcc values, and sync status
+  codes against the mirror. clang-tidy reports 0 warnings on
+  `fc_vaapi.c` in both GPU configurations. cppcheck was skipped:
+  `/tmp/cppcheck-root` is absent on this host in this wave.
+
+## Remaining steps after wave 11
+
+1. Run `scripts/run_vaapi_test.sh` on a host with
+   `/dev/dri/renderD128`. It now also covers the coded-size
+   surface and context paths on a plain 128 by 96 fixture, where
+   coded and display dimensions happen to be equal.
+2. Decode one cropped stream (coded size above display size, for
+   example a 176 by 144 coded picture cropped to a smaller display
+   rect) and compare against the software decode. This is the
+   case the wave 11 fix changes: surface at coded size, crop
+   applied when copying out, chroma sampled at halved source
+   coordinates.
+3. Force the fallback export path on at least one driver to cover
+   `vaCreateImage` plus `vaGetImage` at coded size, since
+   `vaDeriveImage` support varies by driver.
+4. Confirm on the target driver that the reported profile and
+   image-format counts stay far below the sanity bound, and
+   decide whether to size the entrypoint array from
+   `vaMaxNumEntrypoints` while there.
+5. The wave 10 list otherwise stands: sync timeout behaviour
+   under load, fault injection on teardown paths, and flipping
+   `supports_video_decode` only after a hardware pass.

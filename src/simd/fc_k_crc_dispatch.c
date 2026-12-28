@@ -10,8 +10,12 @@
  * png_encode/png_decode with it, since both CRC every chunk through
  * fc_k_crc32. The _sse2 and _avx2 backend functions stay callable
  * directly for tests and benchmarks; only this dispatch path avoids
- * them. Revisit if the AVX2 kernel is fixed (see the wave-2 follow-up
- * note in benchmarks/RESULTS.md). */
+ * them. Wave 11 replaced the per-iteration 32 byte index sets in the
+ * AVX2 and SSE2 kernels with broadcast indexes and aligned table
+ * loads, which removes the construction overhead behind that
+ * measurement. Dispatch still calls scalar until a benchmark shows
+ * the PSHUFB kernels ahead; the backend functions stay callable
+ * directly for tests and benchmarks. */
 
 uint32_t fc_k_crc32(const uint8_t *data, size_t len, uint32_t crc)
 {

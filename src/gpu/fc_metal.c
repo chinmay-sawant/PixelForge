@@ -35,9 +35,11 @@
  * device. GRAY8 and friends are not converted implicitly here:
  * their packed-byte layout differs, and keeping the MSL kernels
  * to one packed-uint layout keeps them simple and auditable.
- * Lanczos also returns FC_ERR_UNSUPPORTED for the same fallback
- * reason; nearest, bilinear and Catmull-Rom bicubic (wave 6) are
- * implemented.
+ * Nearest, bilinear and Catmull-Rom bicubic (wave 6) run through
+ * the MSL kernels below. Lanczos has no MSL kernel; wave 11 wires
+ * it -- and only it -- through MPSImageLanczosScale behind the MPS
+ * probe (fc_metal_run_mps_lanczos()), every failure falling back
+ * to CPU via FC_ERR_UNSUPPORTED.
  *
  * The MSL kernels are embedded as string literals and compiled
  * at runtime with newLibraryWithSource:options:error:, but only
@@ -55,8 +57,9 @@
  * (newDefaultLibraryWithBundle:error:, then a responds-guarded
  * NSBundle defaultLibrary) before compiling the source, and
  * fc_metal_mps_probe() loadability-checks the MetalPerformanceShaders
- * classes as a skeleton for a future MPS encode path that this
- * wave deliberately does not wire (see docs/GPU_METAL.md wave 10).
+ * classes (wave 10 skeleton). Wave 11 wires the Lanczos encode path
+ * behind a targeted Lanczos-only probe; the wave 10 probe remains
+ * the pipeline-failure diagnostic in fc_metal_run_rgba().
  */
 
 #include <stddef.h>
@@ -1019,6 +1022,11 @@ static size_t fc_metal_threadgroup_side(fc_objc_id_t pipeline)
 
 #define FC_METAL_CACHE_RESIZE 0
 #define FC_METAL_CACHE_BLUR 1
+/* Wave 11 audit: these two slots are named statics selected by
+ * strcmp in fc_metal_cached_pipeline_for(), not an indexed array,
+ * so there is no array bound to overrun. The MPS Lanczos path
+ * deliberately gets no slot here: it bypasses the pipeline cache
+ * entirely (see fc_metal_run_mps_lanczos()). */
 
 static char fc_metal_last_error[256];
 static pthread_mutex_t fc_metal_last_error_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1120,6 +1128,14 @@ static void fc_metal_init_cached_device(void)
 
 static void fc_metal_init_pipeline_cache(int slot)
 {
+    /* Wave 11 audit fix: an out-of-range slot previously fell into
+     * the else branch and silently initialised the blur cache.
+     * Only the two named slots above may reach creation; anything
+     * else logs nothing, creates nothing, and leaves its (absent)
+     * pipeline NULL so callers fall back. */
+    if (slot != FC_METAL_CACHE_RESIZE && slot != FC_METAL_CACHE_BLUR) {
+        return;
+    }
     const char *source = slot == FC_METAL_CACHE_RESIZE ? fc_metal_resize_source
                                                        : fc_metal_box_blur_source;
     const char *kernel_name = slot == FC_METAL_CACHE_RESIZE ? "fc_resize_bilinear" : "fc_box_blur";
@@ -1252,7 +1268,9 @@ static void fc_metal_init_blur_cache(void)
  * device/library/pipeline once on first use. kernel_name is the
  * cache key (each kernel lives in exactly one source above, so
  * the canonical source is selected by slot); any other name, or
- * a failed creation, yields NULL and the caller falls back. */
+ * a failed creation, yields NULL and the caller falls back. MPS
+ * lanczos is not a kernel_name here -- it has no slot and never
+ * reaches this function (wave 11, see fc_metal_run_mps_lanczos()). */
 static fc_objc_id_t fc_metal_cached_pipeline_for(const char *kernel_name)
 {
     if (kernel_name == NULL) {
@@ -1267,6 +1285,328 @@ static fc_objc_id_t fc_metal_cached_pipeline_for(const char *kernel_name)
         return fc_metal_blur_pipeline;
     }
     return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Wave 11: MPS Lanczos path (FC_RESIZE_LANCZOS only).                */
+/*                                                                    */
+/* The MSL kernels above have no Lanczos kernel; MPSImage-          */
+/* LanczosScale is the system implementation. This path is wired    */
+/* -- and only wired -- for FC_RESIZE_LANCZOS. Nearest/bilinear/    */
+/* bicubic/blur keep the pipeline-cache path above. It deliberately */
+/* bypasses fc_metal_cached_pipeline_for(): no pipeline-cache slot  */
+/* is added (slots are the two named statics, not an array), no     */
+/* MSL library/function/pipeline is created, and the MPS kernel is  */
+/* per-call (+1, released at done). Only the cached system device   */
+/* is shared, via fc_metal_device_once.                             */
+/*                                                                    */
+/* Textures are buffer-backed (the wave 10 design): the shared      */
+/* MTLBuffers become textures via                                   */
+/* newTextureWithDescriptor:offset:bytesPerRow:, so no              */
+/* replaceRegion upload send is needed -- newBufferWithBytes has    */
+/* already copied the (possibly staged) source in. Descriptors use  */
+/* texture2DDescriptorWithPixelFormat:width:height:mipped: with     */
+/* ShaderRead|ShaderWrite usage and Shared storage, matching the    */
+/* shared buffers. Readback is per-row getBytes:bytesPerRow:        */
+/* fromRegion:mipmapLevel: into dst at dst->stride, so a strided    */
+/* destination needs no packed staging buffer.                      */
+/*                                                                    */
+/* MTLPixelFormatRGBA8Unorm is 70 in the MTLPixelFormat enum        */
+/* (documented enum order; from memory here, to be re-confirmed     */
+/* against the SDK by the macOS job). Its R,G,B,A byte order        */
+/* matches fc_pixel_t little-endian layout, as the MSL assumes.     */
+/*                                                                    */
+/* Every step is nil- or responds-guarded; every runtime failure    */
+/* returns FC_ERR_UNSUPPORTED (CPU fallback), except staging OOM,   */
+/* which follows fc_metal_run_rgba()'s precedent. Word-sized        */
+/* scalar/pointer sends use direct variadic objc_msgSend (wave 10   */
+/* precedent); the MTLRegion-by-value getBytes send uses a typed    */
+/* function pointer, exactly like dispatchThreadgroups:. Ownership: */
+/* kernel/textures/buffers/queue are +1, released at done;          */
+/* descriptors/command buffer are +0, pool-drained; the cached      */
+/* device is borrowed, never released.                              */
+/*                                                                    */
+/* Semantics risk for the macOS job: MPS Lanczos edge handling and  */
+/* coefficients differ from the CPU Lanczos-3, so results may       */
+/* exceed fc_accel.h's +-2 tolerance on some content (checker-      */
+/* board/random corpora are the likely cases). Unmeasurable here;   */
+/* the fallback stays correct whenever a step fails before encode.  */
+/* ------------------------------------------------------------------ */
+
+enum {
+    FC_METAL_PIXEL_FORMAT_RGBA8_UNORM = 70,
+    FC_METAL_TEXTURE_USAGE_SHADER_READ_WRITE = 1 | 2 /* ShaderRead|ShaderWrite */
+};
+
+_Static_assert(FC_METAL_PIXEL_FORMAT_RGBA8_UNORM == 70,
+               "MTLPixelFormatRGBA8Unorm must be 70");
+_Static_assert(FC_METAL_TEXTURE_USAGE_SHADER_READ_WRITE == 3,
+               "MTLTextureUsage ShaderRead|ShaderWrite must be 1|2 == 3");
+
+/* MTLRegion by value for getBytes: MTLOrigin{origin} + MTLSize{size},
+ * six NSUInteger fields on LP64, same pinning as MTLSize above. */
+typedef struct {
+    size_t x;
+    size_t y;
+    size_t z;
+} fc_metal_origin_t;
+
+typedef struct {
+    fc_metal_origin_t origin;
+    fc_metal_size_t size;
+} fc_metal_region_t;
+
+_Static_assert(sizeof(fc_metal_region_t) == 6u * sizeof(size_t),
+               "MTLRegion must be origin+size, six word-sized fields");
+_Static_assert(offsetof(fc_metal_region_t, size) == 3u * sizeof(size_t),
+               "MTLRegion.size must follow origin with no padding");
+
+/* Lanczos-only readiness, behind which the encode path sits. The
+ * wave 10 fc_metal_mps_probe() (both classes) stays the diagnostic
+ * for MSL pipeline failures; Gaussian blur is not box blur and is
+ * not needed here, so this probe requires only the Lanczos class
+ * and its two selectors. The dlopen handle is never dlclosed,
+ * mirroring that probe. */
+static int fc_metal_mps_lanczos_probe(void)
+{
+    void *handle = dlopen("/System/Library/Frameworks/MetalPerformanceShaders.framework/"
+                          "MetalPerformanceShaders",
+                          RTLD_NOW | RTLD_LOCAL);
+    fc_objc_id_t cls = NULL;
+
+    if (handle == NULL) {
+        return 0;
+    }
+    cls = objc_getClass("MPSImageLanczosScale");
+    if (cls == NULL) {
+        return 0;
+    }
+    return (fc_metal_instances_respond(cls, "initWithDevice:") != 0 &&
+            fc_metal_instances_respond(cls,
+                                       "encodeToCommandBuffer:sourceTexture:"
+                                       "destinationTexture:") != 0)
+               ? 1
+               : 0;
+}
+
+/* MPSImageLanczosScale via alloc/initWithDevice: (+1 kernel). */
+static fc_objc_id_t fc_metal_new_mps_lanczos(fc_objc_id_t device)
+{
+    fc_objc_id_t cls = NULL;
+    fc_objc_id_t raw = NULL;
+    fc_objc_id_t kernel = NULL;
+
+    if (device == NULL) {
+        return NULL;
+    }
+    cls = objc_getClass("MPSImageLanczosScale");
+    if (cls == NULL || fc_metal_instances_respond(cls, "initWithDevice:") == 0) {
+        return NULL;
+    }
+    raw = fc_metal_send_id0(cls, "alloc");
+    if (raw == NULL || fc_metal_responds(raw, "initWithDevice:") == 0) {
+        fc_metal_release(raw);
+        return NULL;
+    }
+    kernel = objc_msgSend(raw, fc_metal_sel("initWithDevice:"), device);
+    if (kernel == NULL) {
+        fc_metal_release(raw);
+        return NULL;
+    }
+    if (kernel != raw) {
+        fc_metal_release(raw); /* init conventionally returns self */
+    }
+    return kernel;
+}
+
+/* +0 MTLTextureDescriptor (pool-drained) for one 2D RGBA8Unorm
+ * texture, usage/storage set, or NULL when any step is missing. */
+static fc_objc_id_t fc_metal_texture_descriptor_2d(uint32_t width, uint32_t height)
+{
+    fc_objc_id_t cls = objc_getClass("MTLTextureDescriptor");
+    fc_objc_id_t desc = NULL;
+
+    if (cls == NULL || width == 0u || height == 0u ||
+        fc_metal_instances_respond(cls,
+                                   "texture2DDescriptorWithPixelFormat:width:"
+                                   "height:mipped:") == 0) {
+        return NULL;
+    }
+    desc = objc_msgSend(cls,
+                        fc_metal_sel("texture2DDescriptorWithPixelFormat:width:"
+                                     "height:mipped:"),
+                        (size_t)FC_METAL_PIXEL_FORMAT_RGBA8_UNORM, (size_t)width,
+                        (size_t)height, (unsigned char)0);
+    if (desc == NULL || fc_metal_responds(desc, "setUsage:") == 0 ||
+        fc_metal_responds(desc, "setStorageMode:") == 0) {
+        return NULL;
+    }
+    (void)objc_msgSend(desc, fc_metal_sel("setUsage:"),
+                       (size_t)FC_METAL_TEXTURE_USAGE_SHADER_READ_WRITE);
+    (void)objc_msgSend(desc, fc_metal_sel("setStorageMode:"),
+                       (size_t)FC_METAL_STORAGE_MODE_SHARED);
+    return desc;
+}
+
+/* One row of a texture via getBytes:bytesPerRow:fromRegion:
+ * mipmapLevel: (MTLRegion by value, typed send as for dispatch). */
+static void fc_metal_texture_get_row(fc_objc_id_t texture, void *dst, size_t bytes_per_row,
+                                     uint32_t width, uint32_t y)
+{
+    typedef void (*fc_send_get_bytes_fn)(fc_objc_id_t, fc_objc_sel_t, void *, size_t,
+                                         fc_metal_region_t, size_t);
+    fc_send_get_bytes_fn send = NULL;
+    void *raw = NULL;
+    fc_metal_region_t region;
+
+    if (texture == NULL || dst == NULL) {
+        return;
+    }
+    region.origin.x = 0u;
+    region.origin.y = (size_t)y;
+    region.origin.z = 0u;
+    region.size.width = (size_t)width;
+    region.size.height = 1u;
+    region.size.depth = 1u;
+    raw = fc_metal_msgsend_raw();
+    if (raw == NULL) {
+        return;
+    }
+    (void)memcpy((void *)&send, (const void *)&raw, sizeof(send));
+    if (send != NULL) {
+        send(texture, fc_metal_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), dst,
+             bytes_per_row, region, (size_t)0);
+    }
+}
+
+static fc_status_t fc_metal_run_mps_lanczos(const fc_image_t *src, fc_image_t *dst)
+{
+    fc_status_t status = FC_ERR_UNSUPPORTED;
+    fc_objc_id_t pool = NULL;
+    fc_objc_id_t device = NULL; /* borrowed from the cache (+1 there) */
+    fc_objc_id_t queue = NULL;
+    fc_objc_id_t kernel = NULL;
+    fc_objc_id_t in_buffer = NULL;
+    fc_objc_id_t out_buffer = NULL;
+    fc_objc_id_t src_tex = NULL;
+    fc_objc_id_t dst_tex = NULL;
+    fc_objc_id_t src_desc = NULL;    /* +0, pool-drained */
+    fc_objc_id_t dst_desc = NULL;    /* +0, pool-drained */
+    fc_objc_id_t command_buffer = NULL; /* +0, pool-drained */
+    uint8_t *staging = NULL;
+    uint64_t src_pixels = 0u;
+    uint64_t dst_pixels = 0u;
+    size_t packed_row = 0u;
+    size_t dst_packed_row = 0u;
+    size_t src_bytes = 0u;
+    size_t dst_bytes = 0u;
+    uint32_t y = 0u;
+
+    if (src == NULL || dst == NULL || src->data == NULL || dst->data == NULL ||
+        src->width == 0u || src->height == 0u || dst->width == 0u || dst->height == 0u) {
+        return FC_ERR_INVALID_ARG;
+    }
+    if (src->format != FC_PIXFMT_RGBA32 || dst->format != FC_PIXFMT_RGBA32) {
+        return FC_ERR_UNSUPPORTED;
+    }
+    if ((uint64_t)src->stride < (uint64_t)src->width * 4u ||
+        (uint64_t)dst->stride < (uint64_t)dst->width * 4u) {
+        return FC_ERR_INVALID_ARG;
+    }
+    src_pixels = (uint64_t)src->width * (uint64_t)src->height;
+    dst_pixels = (uint64_t)dst->width * (uint64_t)dst->height;
+    if (src_pixels > (uint64_t)SIZE_MAX / 4u || dst_pixels > (uint64_t)SIZE_MAX / 4u) {
+        return FC_ERR_OVERFLOW;
+    }
+    packed_row = (size_t)src->width * 4u;
+    dst_packed_row = (size_t)dst->width * 4u;
+    src_bytes = (size_t)src_pixels * 4u;
+    dst_bytes = (size_t)dst_pixels * 4u;
+
+    if (src->stride != packed_row) {
+        staging = (uint8_t *)fc_mem_alloc(NULL, src_bytes);
+        if (staging == NULL) {
+            return FC_ERR_OOM;
+        }
+        for (y = 0u; y < src->height; y++) {
+            (void)memcpy(staging + (size_t)y * packed_row,
+                         src->data + (size_t)y * src->stride, packed_row);
+        }
+    }
+
+    pool = fc_metal_pool_begin();
+    (void)pthread_once(&fc_metal_device_once, fc_metal_init_cached_device);
+    device = fc_metal_cached_device; /* borrowed; MPS needs no pipeline */
+    if (device == NULL || fc_metal_mps_lanczos_probe() == 0 ||
+        fc_metal_responds(device, "newCommandQueue") == 0) {
+        goto done;
+    }
+    queue = fc_metal_send_id0(device, "newCommandQueue");
+    if (queue == NULL || fc_metal_responds(queue, "commandBuffer") == 0) {
+        goto done;
+    }
+    kernel = fc_metal_new_mps_lanczos(device);
+    if (kernel == NULL) {
+        goto done;
+    }
+    in_buffer = fc_metal_new_buffer_with_bytes(device, staging != NULL ? (const void *)staging
+                                                                     : (const void *)src->data,
+                                               src_bytes);
+    if (in_buffer == NULL) {
+        goto done;
+    }
+    out_buffer = fc_metal_new_buffer_with_length(device, dst_bytes);
+    if (out_buffer == NULL) {
+        goto done;
+    }
+    if (fc_metal_responds(in_buffer, "newTextureWithDescriptor:offset:bytesPerRow:") == 0 ||
+        fc_metal_responds(out_buffer, "newTextureWithDescriptor:offset:bytesPerRow:") == 0) {
+        goto done;
+    }
+    src_desc = fc_metal_texture_descriptor_2d(src->width, src->height);
+    dst_desc = fc_metal_texture_descriptor_2d(dst->width, dst->height);
+    if (src_desc == NULL || dst_desc == NULL) {
+        goto done;
+    }
+    src_tex = objc_msgSend(in_buffer,
+                           fc_metal_sel("newTextureWithDescriptor:offset:bytesPerRow:"),
+                           src_desc, (size_t)0, packed_row);
+    dst_tex = objc_msgSend(out_buffer,
+                           fc_metal_sel("newTextureWithDescriptor:offset:bytesPerRow:"),
+                           dst_desc, (size_t)0, dst_packed_row);
+    if (src_tex == NULL || dst_tex == NULL ||
+        fc_metal_responds(dst_tex, "getBytes:bytesPerRow:fromRegion:mipmapLevel:") == 0) {
+        goto done;
+    }
+    command_buffer = fc_metal_send_id0(queue, "commandBuffer");
+    if (command_buffer == NULL) {
+        goto done;
+    }
+    (void)objc_msgSend(kernel,
+                       fc_metal_sel("encodeToCommandBuffer:sourceTexture:"
+                                    "destinationTexture:"),
+                       command_buffer, src_tex, dst_tex);
+    fc_metal_send_void0(command_buffer, "commit");
+    fc_metal_send_void0(command_buffer, "waitUntilCompleted");
+    if (fc_metal_send_id0(command_buffer, "error") != NULL) {
+        goto done; /* GPU-side failure: fall back via UNSUPPORTED */
+    }
+    for (y = 0u; y < dst->height; y++) {
+        fc_metal_texture_get_row(dst_tex, (void *)(dst->data + (size_t)y * dst->stride),
+                                 dst->stride, dst->width, y);
+    }
+    status = FC_OK;
+
+done:
+    fc_metal_release(dst_tex);
+    fc_metal_release(src_tex);
+    fc_metal_release(kernel);
+    fc_metal_release(out_buffer);
+    fc_metal_release(in_buffer);
+    fc_metal_release(queue);
+    fc_metal_send_void0(pool, "drain");
+    fc_mem_free(NULL, staging);
+    return status;
 }
 
 /* RGBA32-only input gate shared by both entries. Anything else
@@ -1365,19 +1705,18 @@ static fc_status_t fc_metal_run_rgba(const fc_image_t *src, fc_image_t *dst,
     if (pipeline == NULL) {
         /* Pipeline creation failed or no device (already noted in
          * fc_metal_last_error at cache creation; the device slot
-         * is only read here, never created). Wave 10 MPS skeleton:
-         * on a device-present host, probe whether the MPS classes
-         * an encode path would need are loadable at all. A
-         * successful probe is noted for the internal diagnostic
-         * and nothing more -- the encode/texture path is
-         * deliberately not wired (see fc_metal_mps_probe() and the
-         * wave 10 doc), so this run still falls back below. A
+         * is only read here, never created). Wave 10 MPS probe,
+         * kept as a diagnostic: on a device-present host, note
+         * whether the MPS classes load at all. Wave 11 routes
+         * lanczos around this function entirely (MPS bypasses the
+         * pipeline cache, see fc_metal_run_mps_lanczos()), so this
+         * note covers only the MSL resize/blur kernels and changes
+         * nothing observable: this run still falls back below. A
          * failed probe leaves the cache-creation note untouched.
-         * The probe runs per failed call until that wiring caches
-         * it; dlopen of an already-loaded image is a dyld cache
-         * hit, and the note publish is mutex-locked. */
+         * dlopen of an already-loaded image is a dyld cache hit,
+         * and the note publish is mutex-locked. */
         if (fc_metal_cached_device != NULL && fc_metal_mps_probe() != 0) {
-            fc_metal_note_error("metal MPS available; encode path not wired (wave 10)",
+            fc_metal_note_error("metal MPS available; pipeline unavailable (wave 11)",
                                 NULL);
         }
         goto done;
@@ -1501,16 +1840,29 @@ fc_status_t fc_gpu_metal_resize(const fc_image_t *src, uint32_t width, uint32_t 
     if (status != FC_OK) {
         return status;
     }
-    if (filter == FC_RESIZE_LANCZOS) {
-        return FC_ERR_UNSUPPORTED; /* no Metal kernel: CPU fallback */
-    }
     if (filter != FC_RESIZE_NEAREST && filter != FC_RESIZE_BILINEAR &&
-        filter != FC_RESIZE_BICUBIC) {
+        filter != FC_RESIZE_BICUBIC && filter != FC_RESIZE_LANCZOS) {
         return FC_ERR_INVALID_ARG;
     }
     status = fc_image_validate_dimensions(width, height);
     if (status != FC_OK) {
         return status;
+    }
+    if (filter == FC_RESIZE_LANCZOS) {
+        /* Wave 11: MPS-only path (no MSL kernel, no pipeline-cache
+         * slot). fc_metal_run_mps_lanczos() returns UNSUPPORTED on
+         * any runtime failure, which fc_accel maps to CPU. */
+        status = fc_image_create(width, height, FC_PIXFMT_RGBA32, &dst);
+        if (status != FC_OK) {
+            return status;
+        }
+        status = fc_metal_run_mps_lanczos(src, dst);
+        if (status != FC_OK) {
+            fc_image_destroy(dst);
+            return status;
+        }
+        *out = dst;
+        return FC_OK;
     }
 
     memset(&params, 0, sizeof(params));

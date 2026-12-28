@@ -135,6 +135,27 @@ void fc_k_gray_to_grayalpha_scalar(const uint8_t *src, uint8_t *dst, size_t coun
     }
 }
 
+void fc_k_rgba4_to_grayalpha_scalar(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    size_t i;
+    for (i = 0; i < count; ++i) {
+        dst[2u * i + 0u] = luma_c0c1c2(src[4u * i + 0u], src[4u * i + 1u], src[4u * i + 2u], bgr_order);
+        dst[2u * i + 1u] = src[4u * i + 3u];
+    }
+}
+
+void fc_k_grayalpha_to_rgba_scalar(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    size_t i;
+    for (i = 0; i < count; ++i) {
+        const uint8_t gray = src[2u * i + 0u];
+        dst[4u * i + 0u] = gray;
+        dst[4u * i + 1u] = gray;
+        dst[4u * i + 2u] = gray;
+        dst[4u * i + 3u] = src[2u * i + 1u];
+    }
+}
+
 void fc_k_fill_pixels_scalar(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {
     size_t i;

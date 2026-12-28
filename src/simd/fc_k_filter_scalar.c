@@ -287,12 +287,28 @@ void fc_k_gauss_v_plane_scalar(const float *src, float *dst, size_t width, size_
                     size_t ys = clamp_index((int64_t)y + (int64_t)k - centre, height);
                     rows[k] = src + ys * width;
                 }
-                for (size_t x = 0u; x < width; x++) {
-                    float acc = 0.0f;
-                    for (size_t k = 0u; k < kernel_len; k++) {
-                        acc += weights[k] * rows[k][x];
+                /* Tap-major accumulation: each output element still
+                 * starts at 0.0f and adds weights[k] * rows[k][x] in
+                 * ascending k order, so every partial sum is the same
+                 * float as the per-pixel loop had; only the traversal
+                 * order changes, streaming one source row at a time
+                 * through sequential pointers instead of gathering one
+                 * column per pixel. */
+                {
+                    float *op = orow;
+                    float *oe = orow + width;
+                    for (; op < oe; op++) {
+                        *op = 0.0f;
                     }
-                    orow[x] = acc;
+                    for (size_t k = 0u; k < kernel_len; k++) {
+                        const float *rp = rows[k];
+                        const float *re = rp + width;
+                        float w = weights[k];
+                        float *wp = orow;
+                        for (; rp < re; rp++, wp++) {
+                            *wp += w * *rp;
+                        }
+                    }
                 }
             } else {
                 for (size_t x = 0u; x < width; x++) {

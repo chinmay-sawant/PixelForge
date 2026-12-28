@@ -762,3 +762,204 @@ yet, and the backend stays compile-checked only until they pass:
    the pre-`Map` gate and sentinel checks fire, and the
    leak-on-timeout path behaves as written without crashing on
    the next call.
+
+## Wave 11 update: Wine runtime attempt, Map/Unmap ranges
+
+Wave 11 tried to run the kernels under Wine on this Linux host and
+audited four areas of `src/gpu/fc_d3d12.c`. One code change came out
+of the audit: the two `Unmap` calls now pass explicit
+`D3D12_RANGE` values instead of `NULL`. The Wine attempt got the
+code as far as shader compilation and stopped there, for a reason
+inside Wine 6.0.3 rather than in this file. Runtime status is
+therefore still compile-checked only, with one new caveat. The
+fallback path did run under Wine and returned
+`FC_ERR_UNSUPPORTED` cleanly on both entries, with no crash.
+
+### Wine attempt, step by step
+
+No Wine was installed (`which wine wine64` found nothing).
+`apt-cache policy wine64` offered `6.0.3~repack-1` from Ubuntu
+jammy universe. Three packages downloaded cleanly into `/tmp`
+(84.2 MB fetched in 11 seconds): `wine64`, `libwine`, and
+`libvkd3d1`. The fourth package this wave tried first,
+`libvkd3d-shader1`, has no candidate in jammy (`apt-get download`
+reported `Can't select candidate version from package
+libvkd3d-shader1 as it has no candidate`). The jammy `libvkd3d1`
+package (1.1-5) ships only `libvkd3d.so.1`, with no separate shader
+library. All three debs extracted with `dpkg-deb -x` into
+`/tmp/wine-root`. No package was installed on the system. The
+`wine64` loader itself needs only libc (`ldd` shows nothing else),
+and it found its libraries through `LD_LIBRARY_PATH` and
+`WINEDLLPATH` pointed at the extracted tree.
+
+Two packaging problems needed workarounds in the extracted copy.
+The Debian `wineserver` shell script hardcodes
+`/usr/lib/wine/wineserver64`, which does not exist here, and
+`sudo` needs a password on this host. The extracted copy of that
+script in `/tmp/wine-root` now execs the extracted
+`wineserver64` instead. Wine also refused a prefix directly under
+`/tmp` (`wine: '/tmp' is not owned by you, refusing to create a
+configuration directory there`), so the prefix lives at
+`/tmp/opencode/wineprefix`. With those two fixes,
+`wineboot --init` succeeded headless (`WINEDEBUG=-all`, no
+`DISPLAY`). The new prefix has `d3d12.dll`, `dxgi.dll`,
+`d3dcompiler_47.dll`, `vulkan-1.dll`, and `winevulkan.dll` in
+`drive_c/windows/system32`. A lavapipe Vulkan ICD is present on
+this host (`/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`), so the
+Vulkan side had a device to offer in principle.
+
+The test program was a standalone mingw harness in `/tmp`, not
+part of the repo. It links `src/gpu/fc_d3d12.c` with local stubs
+for `fc_image_create`, `fc_image_destroy`, `fc_image_clone`, and
+`fc_image_validate_dimensions`, builds a 31x17 RGBA32 pattern,
+calls `fc_gpu_d3d12_resize` to 13x9 bilinear and
+`fc_gpu_d3d12_box_blur` at radius 2, and compares both against
+scalar CPU references written in the harness. It was built static
+with mingw-gcc so the Wine prefix needs no mingw runtime DLLs.
+
+The first run, headless, failed before any kernel work. DXGI
+factory creation failed inside Wine:
+
+```
+err:d3d:wined3d_adapter_init Failed to initialise output, hr 0x80070057.
+warn:dxgi:dxgi_factory_create Failed to initialize factory, hr 0x887a0004.
+HARNESS resize 31x17->13x9 bilinear status=-6 out=0000000000000000
+```
+
+Wine 6.0.3 wants a display device for its adapter/output init
+even when nothing draws. Retrying under Xvfb (`xvfb-run`, screen
+1280x1024x24) got further. Factory, adapter, D3D12 device, queue,
+fence, and root signature creation all succeeded far enough that
+execution reached shader compilation, which is where it stopped:
+
+```
+fixme:vkd3d_serialize_root_signature: Ignoring error blob 0x31f7c0.
+fixme:d3dcompiler:compile_shader Compilation target "cs_5_0" not yet supported
+HARNESS resize 31x17->13x9 bilinear status=-6 out=0000000000000000
+fixme:d3dcompiler:compile_shader Compilation target "cs_5_0" not yet supported
+HARNESS box_blur r=2 status=-6 out=0000000000000000
+HARNESS done rc=3 resize_maxdiff=-1 blur_maxdiff=-1
+```
+
+That line is the blocker. Wine 6.0.3's bundled
+`d3dcompiler_47.dll` does not support compute shader compilation
+at all. A harness-only probe confirmed the scope: a copy of
+`fc_d3d12.c` in `/tmp` with the compile target changed to
+`cs_4_0` (the shipped file was not changed) failed the same way,
+with `Compilation target "cs_4_0" not yet supported`. Since
+`cs_5_0` is the correct target for real D3D12, and `cs_4_0` in
+the shipped code would be a downgrade for Windows, the target in
+`fc_d3d12_compile_shader` stays as it is
+(`src/gpu/fc_d3d12.c:310`). No pixel comparison was possible, so
+the success criterion for this attempt (a GPU result within the
+plus-or-minus 2 tolerance of the CPU reference) is not met. The
+result is a clean `FC_ERR_UNSUPPORTED` fallback on both entries,
+which is the designed behaviour when shader compilation fails.
+
+One secondary Wine problem sits behind the first. The debug log
+also carries `fixme:d3d12:d3d12_get_vk_physical_device Could not
+find Vulkan physical device for DXGI adapter.` Device creation
+through root signature creation still returned success enough to
+reach the compile step, but pipeline creation was never reached,
+so whether vkd3d 1.1 would then find lavapipe through that
+adapter is unproven. A Wine build whose DXGI adapter maps to a
+Vulkan physical device, plus a `d3dcompiler` with `cs_5_0`
+support, is what a retest needs. Both are present in current Wine
+releases in some form, but jammy only offers 6.0.3, and fetching
+a newer WineHQ build was out of scope for the timebox here.
+
+### Audit results for the four areas
+
+Descriptor heap lifetime checks out, no behaviour change. The
+heap is created per call against the cached device with exactly
+two descriptors (`src/gpu/fc_d3d12.c:984`), and it is released in
+the `done:` cleanup only when `submitted` is clear. On the
+success path `submitted` clears at `src/gpu/fc_d3d12.c:1182`,
+after the fence wait, so the heap outlives the GPU work that
+references it. On the timeout path it leaks deliberately, as
+documented since wave 9. Caching one heap for the process does
+not work for concurrent calls, since each call needs its own
+shader-visible heap and its own SRV/UAV views at its own sizes. A
+shared heap would need a lock held from view creation until the
+fence wait, which would serialise the whole submission. A comment
+at the heap description now states this reasoning where the
+literal `2u` and the per-call creation sit.
+
+Root signature serialisation checks out, no behaviour change.
+`D3D12SerializeRootSignature` runs at version 1.0
+(`src/gpu/fc_d3d12.c:390`), its HRESULT is checked, the error
+blob is released on every path (`src/gpu/fc_d3d12.c:392`), and
+the root blob is released both on the failure path
+(`src/gpu/fc_d3d12.c:396`) and after `CreateRootSignature`
+(`src/gpu/fc_d3d12.c:403`). The ranges use
+`D3D12_DESCRIPTOR_RANGE`, the version 1.0 struct. That struct has
+no `Flags` member in either the mingw-w64 header or the SDK
+header checked here. `Flags` exists only on
+`D3D12_DESCRIPTOR_RANGE1`, which belongs to the 1.1 form. The
+builders already `memset` each range to zero and then set every
+field, so nothing is left to chance. A comment now says why the
+v1 struct is the right one, since the missing `Flags` field
+looks like an omission until you check which struct version
+1.0 takes. The Wine run also exercised this code for real:
+`vkd3d_serialize_root_signature` logged only a `fixme` about
+ignoring the error blob, and execution continued to the compile
+step, so serialisation and creation succeeded under Wine.
+
+The compile entry point and target check out, no behaviour
+change. `fc_d3d12_compile_shader` compiles with entry `main` and
+target `cs_5_0` (`src/gpu/fc_d3d12.c:310`). Both HLSL sources
+declare exactly one compute entry, `void main(...)`, and both
+use SM5 constructs (`StructuredBuffer`, `RWStructuredBuffer`,
+`[numthreads(8, 8, 1)]`), so `cs_5_0` is the lowest target both
+accept and `main` matches both. The helper comment now states
+that, since the string literals in the call are the only place
+tying the HLSL to the compile request.
+
+The Map/Unmap ranges were the one real fix. Both `Map` calls pass
+a `NULL` read range, which means the whole resource. That stays:
+it matches the samples, and for the upload heap the read range
+does not narrow what the CPU can see. The `Unmap` calls passed
+`NULL` too, which claims the whole resource in both cases. For
+the upload buffer that claim happens to be true, since the packed
+rows cover all of `[0, src_bytes)`. For the readback buffer it is
+false, since the CPU only reads from that mapping. The upload
+`Unmap` now passes an explicit range `[0, src_bytes)`
+(`src/gpu/fc_d3d12.c:1049`), and the readback `Unmap` passes the
+empty range `[0, 0)` (`src/gpu/fc_d3d12.c:1200`). Both forms are
+valid `D3D12_RANGE` values, and each states exactly what the CPU
+did. Nothing else about the staging changed.
+
+Verification for wave 11 ran under the lock file used for all
+wave builds, one compile at a time, plus the Wine runs above.
+
+- MinGW-w64 gcc with the real `<d3d12.h>`, `-std=c17 -Wall -Wextra
+  -Wpedantic -Wshadow -Wformat=2 -Wconversion -Wsign-conversion
+  -Werror -DFC_GPU_ENABLED`, compiles clean. This covers the
+  `_WIN32` branch with the new ranges.
+- Linux gcc compiles the stub branch clean with and without
+  `-DFC_GPU_ENABLED`, and Linux clang compiles it clean with
+  `-DFC_GPU_ENABLED`, under the same warning flags.
+- The mingw harness linked `fc_d3d12.c` with its local stubs and
+  ran under the extracted Wine 6.0.3, both headless and under
+  Xvfb. Both entries returned `FC_ERR_UNSUPPORTED` and nulled
+  `*out`, exit code 3 from the harness, no crash. No GPU pixels
+  were produced, so no tolerance comparison was possible.
+
+Remaining Windows steps, in order. The wave 10 list still stands.
+This wave adds one cheaper precursor worth trying first on a
+Linux host with a newer Wine:
+
+1. Retest under a current Wine build (one whose `d3dcompiler_47`
+   accepts `cs_5_0` and whose DXGI adapter maps to a Vulkan
+   physical device), under Xvfb or a real display. Confirm the
+   harness reaches dispatch and that resize and box blur pixels
+   match the CPU references within the plus-or-minus 2 tolerance.
+   If it still stops at shader compilation, precompiling the
+   HLSL to DXIL with `dxc` and loading the blob is the fallback
+   route, for Wine and possibly for Windows too.
+2. Then the wave 10 steps on real Windows: MSVC `/W4 /permissive-`
+   with `/WX`, both kernels on hardware or a D3D12-capable
+   software adapter with a `backend_used` assertion so a silent
+   fallback cannot pass as success, debug-layer validation,
+   the multithreaded hammer test, and device-removal plus
+   fence-timeout injection.

@@ -722,9 +722,27 @@ static inline fc_status_t flac_read_rice_signed(flac_br_t *restrict br, uint32_t
         return st;
     }
     if (rice_param > 0u) {
-        st = flac_br_read(br, rice_param, &remainder);
-        if (st != FC_OK) {
-            return st;
+        if (rice_param <= 16u && br->bitcnt >= rice_param) {
+            /* Remainder already buffered: take the same top bits
+               flac_br_read would, without its refill and checks. Valid
+               bits sit in the low bitcnt bits, so the remainder is at
+               shift = bitcnt - rice_param. The mask and the clearing
+               of consumed top bits below mirror flac_br_read exactly. */
+            uint32_t shift = br->bitcnt - rice_param;
+
+            remainder = (br->bitbuf >> shift) & ((1ULL << rice_param) - 1ULL);
+            br->bitcnt = shift;
+            br->bits_consumed += (uint64_t)rice_param;
+            if (shift == 0u) {
+                br->bitbuf = 0;
+            } else {
+                br->bitbuf &= ((1ULL << shift) - 1ULL);
+            }
+        } else {
+            st = flac_br_read(br, rice_param, &remainder);
+            if (st != FC_OK) {
+                return st;
+            }
         }
     }
     if (quotient > (UINT64_MAX >> rice_param)) {
@@ -1071,7 +1089,7 @@ static fc_status_t flac_decode_subframe(flac_br_t *br, uint32_t blocksize, int f
             }
             resid_p = resid;
             flac_bps_bounds(eff_bps, &lo, &hi);
-            /* Orders 1-4 unroll the sum in the same ascending order
+            /* Orders 1-8 unroll the sum in the same ascending order
                (sum += coeffs[k] * out[n-1-k]) as the generic loop;
                other orders keep that loop. */
             switch (order) {
@@ -1131,6 +1149,88 @@ static fc_status_t flac_decode_subframe(flac_br_t *br, uint32_t blocksize, int f
                         sum += coeffs[1] * out_p[n - 2u];
                         sum += coeffs[2] * out_p[n - 3u];
                         sum += coeffs[3] * out_p[n - 4u];
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 5u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        sum += coeffs[1] * out_p[n - 2u];
+                        sum += coeffs[2] * out_p[n - 3u];
+                        sum += coeffs[3] * out_p[n - 4u];
+                        sum += coeffs[4] * out_p[n - 5u];
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 6u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        sum += coeffs[1] * out_p[n - 2u];
+                        sum += coeffs[2] * out_p[n - 3u];
+                        sum += coeffs[3] * out_p[n - 4u];
+                        sum += coeffs[4] * out_p[n - 5u];
+                        sum += coeffs[5] * out_p[n - 6u];
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 7u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        sum += coeffs[1] * out_p[n - 2u];
+                        sum += coeffs[2] * out_p[n - 3u];
+                        sum += coeffs[3] * out_p[n - 4u];
+                        sum += coeffs[4] * out_p[n - 5u];
+                        sum += coeffs[5] * out_p[n - 6u];
+                        sum += coeffs[6] * out_p[n - 7u];
+                        sample =
+                            flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
+                        if (sample < lo || sample > hi) {
+                            fc_mem_free(NULL, resid);
+                            return FC_ERR_INVALID_FORMAT;
+                        }
+                        out_p[n] = sample;
+                    }
+                    break;
+                case 8u:
+                    for (idx = 0; idx < nres; idx++) {
+                        uint32_t n = order + idx;
+                        int64_t sum = coeffs[0] * out_p[n - 1u];
+                        int64_t sample = 0;
+
+                        sum += coeffs[1] * out_p[n - 2u];
+                        sum += coeffs[2] * out_p[n - 3u];
+                        sum += coeffs[3] * out_p[n - 4u];
+                        sum += coeffs[4] * out_p[n - 5u];
+                        sum += coeffs[5] * out_p[n - 6u];
+                        sum += coeffs[6] * out_p[n - 7u];
+                        sum += coeffs[7] * out_p[n - 8u];
                         sample =
                             flac_floor_shift_i64(sum, (uint32_t)lpc_shift) + resid_p[idx];
                         if (sample < lo || sample > hi) {
@@ -1428,29 +1528,43 @@ static fc_status_t flac_decode_frame(flac_br_t *br, const flac_stream_t *info,
     }
 
     if (mode == FLAC_CH_LEFT_SIDE) {
-        uint32_t i = 0;
-        for (i = 0; i < blocksize; i++) {
-            int64_t left = samples[i];
-            int64_t side = samples[(size_t)blocksize + i];
-            samples[i] = left;
-            samples[(size_t)blocksize + i] = left - side;
+        /* Left channel is unchanged, so the old self-store drops out.
+           The subtraction reads both channels before the side store. */
+        int64_t *restrict left_p = samples;
+        int64_t *restrict side_p = samples + (size_t)blocksize;
+        int64_t *restrict end_p = side_p;
+
+        while (left_p < end_p) {
+            *side_p = *left_p - *side_p;
+            left_p++;
+            side_p++;
         }
     } else if (mode == FLAC_CH_SIDE_RIGHT) {
-        uint32_t i = 0;
-        for (i = 0; i < blocksize; i++) {
-            int64_t side = samples[i];
-            int64_t right = samples[(size_t)blocksize + i];
-            samples[i] = right + side;
-            samples[(size_t)blocksize + i] = right;
+        /* Right channel is unchanged. The addition reads both
+           channels before the first channel store. */
+        int64_t *restrict side_p = samples;
+        int64_t *restrict right_p = samples + (size_t)blocksize;
+        int64_t *restrict end_p = right_p;
+
+        while (side_p < end_p) {
+            *side_p = *right_p + *side_p;
+            side_p++;
+            right_p++;
         }
     } else if (mode == FLAC_CH_MID_SIDE) {
-        uint32_t i = 0;
-        for (i = 0; i < blocksize; i++) {
-            int64_t mid = samples[i];
-            int64_t side = samples[(size_t)blocksize + i];
+        int64_t *restrict mid_p = samples;
+        int64_t *restrict side_p = samples + (size_t)blocksize;
+        int64_t *restrict end_p = side_p;
+
+        while (mid_p < end_p) {
+            int64_t mid = *mid_p;
+            int64_t side = *side_p;
             int64_t mid2 = flac_shift_left_i64(mid, 1u) + (((uint64_t)side & 1ULL) != 0u ? 1 : 0);
-            samples[i] = flac_floor_shift_i64(mid2 + side, 1u);
-            samples[(size_t)blocksize + i] = flac_floor_shift_i64(mid2 - side, 1u);
+
+            *mid_p = flac_floor_shift_i64(mid2 + side, 1u);
+            *side_p = flac_floor_shift_i64(mid2 - side, 1u);
+            mid_p++;
+            side_p++;
         }
     }
 
@@ -1508,44 +1622,84 @@ static int64_t flac_convert_sample(int64_t v, int frame_bps, uint32_t target_bit
 static fc_status_t flac_append_frame(fc_buffer_t *buf, const int64_t *samples, uint32_t blocksize,
                                      uint32_t channels, int frame_bps, fc_audio_format_t out_format)
 {
-    size_t bytes_per_sample = fc_audio_bytes_per_sample(out_format);
+    /* Bytes written per sample in each branch below. For the formats
+       the sole caller passes (S16, S24, S32 from flac_format_for_bps)
+       these equal fc_audio_bytes_per_sample, so frame_bytes and the
+       reserved size are what the old code computed. */
+    size_t write_bytes =
+        (out_format == FC_AUDIO_FMT_S16) ? 2u : (out_format == FC_AUDIO_FMT_S24) ? 3u : 4u;
     uint32_t target_bits = (uint32_t)fc_audio_bits_per_sample(out_format);
     size_t frame_bytes = 0;
     uint32_t i = 0;
     uint32_t ch = 0;
     fc_status_t st = FC_OK;
+    uint8_t *restrict cursor = NULL;
 
-    st = fc_checked_mul_size3((size_t)blocksize, (size_t)channels, bytes_per_sample, &frame_bytes);
+    st = fc_checked_mul_size3((size_t)blocksize, (size_t)channels, write_bytes, &frame_bytes);
     if (st != FC_OK) {
         return st;
     }
+    /* Reserve proves buf->len + frame_bytes fits under the buffer
+       ceiling and under cap, so the cursor writes below stay inside
+       the allocation and buf->len advances once at the end. */
     st = fc_buffer_reserve(buf, frame_bytes);
     if (st != FC_OK) {
         return st;
     }
-    for (i = 0; i < blocksize; i++) {
-        for (ch = 0; ch < channels; ch++) {
-            int64_t v = samples[(size_t)ch * (size_t)blocksize + i];
-            int64_t converted = flac_convert_sample(v, frame_bps, target_bits);
-            if (out_format == FC_AUDIO_FMT_S16) {
-                uint16_t u = (uint16_t)((uint64_t)converted & 0xFFFFULL);
-                st = fc_buffer_append_u16le(buf, u);
-            } else if (out_format == FC_AUDIO_FMT_S24) {
-                uint32_t u = (uint32_t)((uint64_t)converted & 0xFFFFFFULL);
-                uint8_t bytes[3];
-                bytes[0] = (uint8_t)(u & 0xFFu);
-                bytes[1] = (uint8_t)((u >> 8) & 0xFFu);
-                bytes[2] = (uint8_t)((u >> 16) & 0xFFu);
-                st = fc_buffer_append(buf, bytes, sizeof(bytes));
-            } else {
-                uint32_t u = (uint32_t)((uint64_t)converted & 0xFFFFFFFFULL);
-                st = fc_buffer_append_u32le(buf, u);
+    if (frame_bytes == 0u) {
+        return FC_OK;
+    }
+    if (buf->data == NULL) {
+        return FC_ERR_INTERNAL;
+    }
+    cursor = buf->data + buf->len;
+    if (out_format == FC_AUDIO_FMT_S16) {
+        for (i = 0; i < blocksize; i++) {
+            const int64_t *restrict src = samples + (size_t)i;
+
+            for (ch = 0; ch < channels; ch++) {
+                uint16_t u = (uint16_t)((uint64_t)flac_convert_sample(*src, frame_bps,
+                                                                        target_bits) &
+                                         0xFFFFULL);
+
+                *cursor++ = (uint8_t)(u & 0xFFu);
+                *cursor++ = (uint8_t)((u >> 8) & 0xFFu);
+                src += (size_t)blocksize;
             }
-            if (st != FC_OK) {
-                return st;
+        }
+    } else if (out_format == FC_AUDIO_FMT_S24) {
+        for (i = 0; i < blocksize; i++) {
+            const int64_t *restrict src = samples + (size_t)i;
+
+            for (ch = 0; ch < channels; ch++) {
+                uint32_t u = (uint32_t)((uint64_t)flac_convert_sample(*src, frame_bps,
+                                                                       target_bits) &
+                                        0xFFFFFFULL);
+
+                *cursor++ = (uint8_t)(u & 0xFFu);
+                *cursor++ = (uint8_t)((u >> 8) & 0xFFu);
+                *cursor++ = (uint8_t)((u >> 16) & 0xFFu);
+                src += (size_t)blocksize;
+            }
+        }
+    } else {
+        for (i = 0; i < blocksize; i++) {
+            const int64_t *restrict src = samples + (size_t)i;
+
+            for (ch = 0; ch < channels; ch++) {
+                uint32_t u = (uint32_t)((uint64_t)flac_convert_sample(*src, frame_bps,
+                                                                       target_bits) &
+                                        0xFFFFFFFFULL);
+
+                *cursor++ = (uint8_t)(u & 0xFFu);
+                *cursor++ = (uint8_t)((u >> 8) & 0xFFu);
+                *cursor++ = (uint8_t)((u >> 16) & 0xFFu);
+                *cursor++ = (uint8_t)((u >> 24) & 0xFFu);
+                src += (size_t)blocksize;
             }
         }
     }
+    buf->len += frame_bytes;
     return FC_OK;
 }
 

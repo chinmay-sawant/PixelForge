@@ -30,9 +30,11 @@
  * is a linear map of the index byte, so byte_j(T_k[b]) equals
  * byte_j(T_k[b & 0x0F]) ^ byte_j(T_k[b & 0xF0]): two 16-entry
  * nibble tables per (k, j) fit in one PSHUFB each. The index vector
- * carries the nibble in byte 0 and zeroes elsewhere; nibble table
- * entry 0 is always 0 (T_k[0] == 0), so the untouched lanes stay 0
- * and only lane 0 of each accumulator is meaningful. That wastes
+ * is the nibble broadcast to every byte lane; only byte 0 of each
+ * accumulator is read back, and byte 0 matches what the old
+ * zero-padded index produced there (entry 0 is always 0 since
+ * T_k[0] == 0, so padding only zeroed lanes that stay unread). A
+ * broadcast replaces a 16 byte set per lookup. That wastes
  * lanes -- PSHUFB needs one table register per lookup -- so this
  * path is a genuine SSSE3 kernel but throughput depends on the
  * bench; correctness does not.
@@ -40,7 +42,9 @@
  * Tail (< 8 bytes) uses the same slicing tables scalar-wise. */
 
 static uint32_t fc_k_crc_tbl[8][256];
-static uint8_t fc_k_crc_nib[8][4][2][16];
+/* 16 byte aligned so every entry sits on a 16 byte boundary and
+ * the aligned load in the loop below is valid. */
+static _Alignas(16) uint8_t fc_k_crc_nib[8][4][2][16];
 /* ONCE_FLAG_INIT/once_flag come from <threads.h>; include-cleaner maps them to C++ <mutex>, wrong for C. */
 // NOLINTNEXTLINE(misc-include-cleaner)
 static once_flag fc_k_crc_once = ONCE_FLAG_INIT;
@@ -101,27 +105,25 @@ static uint32_t fc_k_crc32_ssse3_body(const uint8_t *data, size_t len, uint32_t 
         b[7] = data[7];
 
         for (k = 0; k < 8; k++) {
-            const __m128i idx_lo =
-                _mm_set_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (char)(b[k] & 0x0Fu));
-            const __m128i idx_hi = _mm_set_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                                (char)((b[k] >> 4) & 0x0Fu));
+            const __m128i idx_lo = _mm_set1_epi8((char)(b[k] & 0x0Fu));
+            const __m128i idx_hi = _mm_set1_epi8((char)((b[k] >> 4) & 0x0Fu));
             /* clang-format off */
             acc0 = _mm_xor_si128(acc0, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][0][0][0]), idx_lo));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][0][0][0]), idx_lo));
             acc0 = _mm_xor_si128(acc0, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][0][1][0]), idx_hi));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][0][1][0]), idx_hi));
             acc1 = _mm_xor_si128(acc1, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][1][0][0]), idx_lo));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][1][0][0]), idx_lo));
             acc1 = _mm_xor_si128(acc1, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][1][1][0]), idx_hi));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][1][1][0]), idx_hi));
             acc2 = _mm_xor_si128(acc2, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][2][0][0]), idx_lo));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][2][0][0]), idx_lo));
             acc2 = _mm_xor_si128(acc2, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][2][1][0]), idx_hi));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][2][1][0]), idx_hi));
             acc3 = _mm_xor_si128(acc3, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][3][0][0]), idx_lo));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][3][0][0]), idx_lo));
             acc3 = _mm_xor_si128(acc3, _mm_shuffle_epi8(
-                _mm_loadu_si128((const __m128i *)&fc_k_crc_nib[7 - k][3][1][0]), idx_hi));
+                _mm_load_si128((const __m128i *)&fc_k_crc_nib[7 - k][3][1][0]), idx_hi));
             /* clang-format on */
         }
 

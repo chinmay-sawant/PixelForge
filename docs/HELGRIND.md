@@ -1008,3 +1008,278 @@ any code.
 Status after wave 10: still unticked, no helgrind evidence added,
 script ready. One command on a healthy host runs the gate, the
 build, and both helgrind runs in order.
+
+## Wave 11 final attempt
+
+Wave 11 completed both real binaries under helgrind on this host.
+The working route builds against focal glibc 2.31 and runs the
+guest through the focal loader. Valgrind version matters inside
+that route. Jammy valgrind 3.18.1 gets past the first join and
+completes both binaries, but it reports libpthread internal
+accesses that its suppression file no longer matches. Focal
+valgrind 3.15.0, the era matched pairing, completes both binaries
+clean. A deliberately racy mini detects correctly under 3.15.0,
+so the clean results are not blind in the wave 6 static sense.
+Recommendation below is to tick the item with the focal pairing
+wording stated there, not as a generic helgrind pass.
+
+All attempts, builds, and runs are in `/tmp/helgrind-w11/`. Builds
+and runs went through `flock /tmp/framecore-wave4.lock`, one at a
+time, with `-j2`. Only the mini reproducers and `fc_thread_pool`
+and `fc_thread_pool_pipeline` ran. Marker file `/tmp/helgrind-ok`
+now holds the two clean 3.15.0 summaries from the runs named in
+the table below.
+
+| Binary | Route | Completed | Error summary |
+| --- | --- | --- | --- |
+| mini, sequential create and join | focal guest, valgrind 3.18.1 | yes | 0 errors from 0 contexts |
+| mini, four concurrent threads | focal guest, valgrind 3.18.1 | yes, noisy | 9012 errors from 7 contexts |
+| mini, four concurrent threads | focal guest, valgrind 3.15.0 | yes | 0 errors from 0 contexts, 9012 suppressed from 7 |
+| mini, racy by design | focal guest, valgrind 3.15.0 | yes, detected | 6 errors from 2 contexts, exit 99 |
+| `fc_thread_pool` | focal guest, valgrind 3.18.1 | yes, noisy | 154419 errors from 48 contexts |
+| `fc_thread_pool_pipeline` | focal guest, valgrind 3.18.1 | yes, noisy | 9228 errors from 69 contexts |
+| `fc_thread_pool` | focal guest, valgrind 3.15.0, DWARF4 build | yes, clean | 0 errors from 0 contexts, 160005 suppressed from 55 |
+| `fc_thread_pool_pipeline` | focal guest, valgrind 3.15.0, DWARF4 build | yes, clean on reruns | 0 errors from 0 contexts, 10025 suppressed from 87 on the clean rerun |
+
+### Attempt 1: install the matched jammy pair with sudo
+
+Passwordless sudo does not work here, so nothing was installed
+and no password prompt was answered.
+
+```
+$ sudo -n true
+sudo: a password is required
+```
+
+Exit 1. `sudo -n -l` fails the same way. The user is in the sudo
+group, but sudo wants a password. Installing system `valgrind`
+and `libc6-dbg` was therefore skipped. Deb packages could still
+be downloaded and extracted under `/tmp`, which attempt 2 used.
+
+### Attempt 2: focal glibc guest
+
+A focal pocket is already configured on this host
+(`focal-security` in `/etc/apt/sources.list.d/`), so focal
+packages were in the apt index with no source changes.
+`apt-cache madison` lists `libc6`, `libc6-dbg`, and `libc6-dev`
+at 2.31-0ubuntu9.18 from focal-security. Downloads were extracted
+to `/tmp/focal-root` with `dpkg-deb -x`. Also extracted there
+were focal `linux-libc-dev` 5.4.0-216.236 (the focal build first
+failed on missing `linux/errno.h` without it) and focal
+`libgcc-s1` 10.5.0-1ubuntu1~20.04. Jammy valgrind 3.18.1 was
+extracted to `/tmp/helgrind-w11/vg318` for the first focal runs.
+
+Two extract details matter for anyone repeating this. Seventeen
+absolute symlinks inside the focal root pointed at host paths
+such as `/lib/x86_64-linux-gnu/libpthread.so.0`, which on this
+host is the empty glibc 2.35 stub. They were rewritten to point
+inside `/tmp/focal-root`. The focal `libc.so` linker script
+keeps its original `/lib/...` paths, because the linker prefixes
+the sysroot to script entries. Writing the sysroot prefix into
+the script fails with "cannot find /tmp/focal-root/lib/... inside
+/tmp/focal-root" from `ld` on a `--sysroot` build.
+
+Plain `gcc --sysroot=/tmp/focal-root` also produced the wrong
+binary at first. Host gcc library directories come before sysroot
+directories in its search order, so `-lpthread` and `-lc`
+resolved to the host and the mini needed only `libc.so.6` with
+`GLIBC_2.34` symbols. Adding `-B` for the focal library
+directories fixed the search order. The resulting mini needs
+`libpthread.so.0` and `libc.so.6` and references
+`pthread_create` and `__libc_start_main` at `GLIBC_2.2.5`. A
+manual link against the focal crt files produced the same shape
+and was used to confirm the result. The real build used wrapper
+compilers at `/tmp/helgrind-w11/wrappers/focal-gcc` and
+`focal-g++`, which add `--sysroot=/tmp/focal-root` and both `-B`
+flags to every gcc and g++ call. CMake found the focal
+`pthread_create` in `libpthread` and built both targets. Native
+runs through the focal loader pass all checks (62 pool, 88
+pipeline).
+
+A jammy built binary cannot be reused this way. Running the
+existing jammy `fc_thread_pool` through the focal loader fails
+at load time.
+
+```
+/tmp/fc-w10-close/fc_thread_pool: /tmp/focal-root/lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by /tmp/fc-w10-close/fc_thread_pool)
+```
+
+Exit 1. The real binaries had to be relinked against focal,
+which the wrapper build above does.
+
+#### Mini gate results on the focal guest
+
+The sequential mini from `scripts/run_helgrind.sh` (four rounds
+of create and join, 1000 locked increments each) passes on the
+focal guest under valgrind 3.18.1, exit 0, `ERROR SUMMARY: 0
+errors from 0 contexts`. The same mini built against jammy glibc
+still aborts at the first join under 3.18.1 in this wave, as in
+waves 5, 7, and 9. Log `/tmp/helgrind-w11/mini-jammy-318.log`.
+So the focal guest fixes the join abort. That part of the wave 9
+verdict was a glibc 2.35 pairing problem, and it does not need
+bare metal to fix.
+
+The script mini is sequential, one thread at a time, so it never
+contends a lock word. A concurrent mini (four threads created up
+front, same locked counter, then four joins) separates the two
+valgrind versions on the focal guest. Under 3.18.1 it completes
+but reports 9012 errors from 7 contexts. Every report sits inside
+`pthread_mutex_lock`, `pthread_mutex_unlock`, or
+`__pthread_mutex_unlock_usercnt` in focal `libpthread-2.31.so`,
+on mutex fields at offsets 8 and 12 in the mutex, with
+`Locks held: none` on both sides. The counter increments at
+`mini_concurrent.c:12` do not appear as conflicting accesses. Log
+`/tmp/helgrind-w11/mini-concurrent-focal.log`.
+
+The cause is visible in the suppression files. The 3.15.0
+`default.supp` suppression `helgrind-glibc2X-005` matches
+`obj:*/lib*/libpthread-2.*so*`. The 3.18.1 file has the same
+suppression name matching `obj:*/lib*/libc.so.6`, which fits the
+merged pthread library in glibc 2.34 and later and never matches
+a focal `libpthread-2.31.so` access. Focal valgrind 3.15.0 was
+downloaded with a throwaway apt lists directory pointed at focal
+main and focal-security (`/tmp/helgrind-w11/focal.list`), giving
+`valgrind 1:3.15.0-1ubuntu9`, extracted to
+`/tmp/helgrind-w11/vg315`. Its tool directory is
+`usr/lib/x86_64-linux-gnu/valgrind`, not `usr/libexec/valgrind`.
+Pointing `VALGRIND_LIB` at the libexec path fails with "failed to
+start tool 'helgrind' ... No such file or directory".
+
+Under 3.15.0 the concurrent mini is clean. Exit 0, `ERROR
+SUMMARY: 0 errors from 0 contexts (suppressed: 9012 from 7)`.
+The suppressed count and context count match the 3.18.1 run
+exactly, so 3.15.0 is suppressing the same seven libpthread
+internal contexts through `helgrind-glibc2X-005`. One build
+detail showed up here. GCC 11 emits DWARF5 by default, and 3.15.0
+warns "Ignoring non-Dwarf2/3/4 block in .debug_info" and gives
+poor locations. Rebuilding the minis with `-gdwarf-4` removes the
+warnings with no change to the summaries. The real 3.15.0 runs
+below used DWARF4 builds for that reason.
+
+Detection still works under 3.15.0. A racy mini (four threads,
+counter increments with no lock at all) exits 99 with `ERROR
+SUMMARY: 6 errors from 2 contexts`. The reports name
+`mini_racy.c:10` with `Locks held: none`. Log
+`/tmp/helgrind-w11/mini-racy-vg315.log`. So the focal 3.15.0
+pairing tracks user accesses and mutex protection, and the clean
+mini result above is meaningful for this pairing.
+
+#### Real binaries under valgrind 3.18.1 on the focal guest
+
+Both binaries completed. Native PASS lines printed in full (62
+and 88 checks). Exit was 99 from `--error-exitcode=99` in both
+cases. Logs are `/tmp/helgrind-w11/helgrind-fc_thread_pool.log`
+and `/tmp/helgrind-w11/helgrind-fc_thread_pool_pipeline.log`.
+
+- `fc_thread_pool`: `ERROR SUMMARY: 154419 errors from 48 contexts
+  (suppressed: 425 from 8)`. All 96 printed lock lines read
+  `Locks held: none`. Every one of the 48 contexts has its first
+  frame inside focal libpthread mutex functions
+  (`pthread_mutex_lock` 28, `pthread_mutex_unlock` 17,
+  `__pthread_mutex_cond_lock` 2, `__pthread_mutex_unlock_usercnt`
+  1). The addresses are 4 byte fields inside 72 byte blocks
+  allocated by `fc_mutex_create` (`src/thread/fc_thread_posix.c:120`).
+  No context names a user data access.
+- `fc_thread_pool_pipeline`: `ERROR SUMMARY: 9228 errors from 69
+  contexts (suppressed: 1658 from 18)`. All 138 printed lock
+  lines read `Locks held: none`. First frames are again
+  libpthread internals (lock 34, unlock 26, `__free_tcb` 5,
+  cond lock 2, unlock usercnt 1, mutex destroy 1), on the same
+  `fc_mutex_create` blocks.
+
+These are the concurrent mini result at test scale. The guest
+runs to completion and joins register, but helgrind 3.18.1 has no
+suppression match for focal libpthread internals, so contention
+on every mutex prints as a race on the mutex word itself. No
+report in either log survives as a user code race, and none of
+this output can clear user code either. Pointer for the next
+agent is to treat both 3.18.1 summaries as completion evidence
+only.
+
+#### Real binaries under valgrind 3.15.0 on the focal guest
+
+The DWARF4 focal build is in `/tmp/helgrind-w11/fc-focal-d4`.
+Native runs through the focal loader pass 62 and 88 checks.
+Suppressed counts vary between runs of the same binary by a few
+percent, which fits different thread schedules under helgrind.
+
+- `fc_thread_pool`: exit 0, all 62 PASS lines, `ERROR SUMMARY: 0
+  errors from 0 contexts (suppressed: 160005 from 55)`. Log
+  `/tmp/helgrind-w11/helgrind315-fc_thread_pool.log`. A `-s`
+  rerun also exits 0 with 0 errors and lists every suppressed
+  occurrence under the single suppression `helgrind-glibc2X-005`
+  (`default.supp:963`, matching `libpthread-2.*` objects).
+- `fc_thread_pool_pipeline`: first run exit 99 with `ERROR
+  SUMMARY: 1 errors from 1 contexts (suppressed: 10731 from 94)`.
+  The single context is below. Two reruns exit 0 with 0 errors
+  (10025 suppressed from 87, and a `-s` run with 10404 suppressed
+  from 91, again all through `helgrind-glibc2X-005`). Logs
+  `/tmp/helgrind-w11/helgrind315-fc_thread_pool_pipeline.log`,
+  `...-2.log`, and `...315s-...log`.
+
+The one unsuppressed context in the first pipeline run is a
+categorization pointer for the next agent, recorded here with no
+code change. Helgrind reports "Thread #26:
+pthread_cond_{signal,broadcast}: associated lock is not held by
+calling thread". The stack runs through the vgpreload interceptor
+called from `pthread_cond_wait@@GLIBC_2.3.2` in focal libpthread,
+by `fc_cond_wait` (`src/thread/fc_thread_posix.c:183`), by
+`fc_tpool_worker_main` (`src/thread/fc_tpool.c:163`), in
+`test_bounded_pipeline` (`tests/test_thread_pool_pipeline.c:184`).
+No `fc_cond_signal` or `fc_cond_broadcast` frame appears. The
+worker takes the pool mutex at `src/thread/fc_tpool.c:156` and
+waits on it at `:163`, and `fc_cond_wait` passes that same mutex
+to `pthread_cond_wait`. The report sits on a glibc internal
+signal inside `pthread_cond_wait` itself, it appeared in one of
+three pipeline runs, and the source discipline at the cited
+lines holds the lock. Treat it as a helgrind and glibc internal
+false positive unless a rerun shows it tied to a user lock
+discipline break. No other unsuppressed context appeared in any
+3.15.0 run. In particular, no pool queue pair and no atomic
+counter access printed as an unsuppressed race under the working
+pairing. Helgrind limits on C11 atomics from wave 5 still apply
+as a model caveat, and the racy mini result above is the
+detection evidence for plain accesses.
+
+### Attempt 3: container in container
+
+A docker client exists at `/usr/bin/docker` (client 29.1.1) and
+podman is not installed. The daemon is unreachable, so no
+container run was possible.
+
+```
+$ docker info
+Server:
+failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory
+```
+
+Exit 1. No image was pulled and nothing ran in a container. This
+route is closed by the missing daemon, and attempt 2 made it
+unnecessary.
+
+### Verdict and tickability
+
+Tick the Phase 6 helgrind item with wording that names the
+pairing. The completed clean runs are focal glibc 2.31 guest
+binaries under focal valgrind 3.15.0 through the extracted focal
+loader, DWARF4 build, default suppressions active. Pool is clean
+on its 3.15.0 runs. Pipeline is clean on two of three 3.15.0
+runs, with the one intermittent cond_wait internal context
+documented above. Detection on this pairing is proven by the
+racy mini, and the concurrent locked mini is clean, so these
+summaries carry weight that the wave 6 and wave 9 static
+completions did not.
+
+The runs happened on this same WSL2 host kernel. The guest libc
+and guest loader were focal, extracted under `/tmp`, and valgrind
+translated guest syscalls to the host kernel. Wave 9 said a real
+run needs bare metal or a VM. That requirement is superseded for
+the focal guest route by direct runs here. A native jammy host
+install is still unproven, because sudo is unavailable here and
+the jammy pairing still aborts at the first join. Do not tick the
+item as a jammy or generic helgrind pass. Reproduction from this
+section needs the focal debs, the wrapper compilers, the focal
+loader invocation, and `-gdwarf-4`, all under
+`/tmp/helgrind-w11/` and `/tmp/focal-root`. Logs for every run
+named above are in `/tmp/helgrind-w11/`, and `/tmp/helgrind-ok`
+holds the two clean 3.15.0 summaries.

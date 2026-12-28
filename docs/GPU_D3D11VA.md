@@ -426,3 +426,139 @@ Remaining Windows steps, in addition to the wave 9 list:
   timing and check the 60/1 fallback path the same way.
 - Compile under MSVC with the Microsoft SDK headers and confirm
   the same four field `D3D11_VIDEO_DECODER_DESC` there.
+
+## Wave 11 Wine attempt and audit
+
+Wine attempt (reused, not downloaded by this wave). `wine` and
+`wine64` are not installed on this host (`which` finds neither) and
+`/dev/dri` is absent. Agent 4 (D3D12, running in parallel) had
+already downloaded `wine64` and `libwine` 6.0.3~repack-1 plus
+`libvkd3d1` into `/tmp/wine-dl` and extracted them into
+`/tmp/wine-root`, so this wave reused that tree at
+`/tmp/wine-root/usr/lib/wine/wine64` and downloaded nothing.
+The harness was a throwaway MinGW exe in `/tmp`
+(`/tmp/w11-harness.c`), calling `fc_gpu_d3d11va_decode_frame` once
+on the same 69 byte baseline IDR fixture as
+`tests/test_gpu_d3d11va.c` and printing the status and output
+pointer. It links `src/gpu/fc_d3d11va.c` with `-ld3d11 -ldxgi
+-luuid`, plus `fc_alloc.c`/`fc_checked.c`/`fc_error.c` and a minimal
+local `fc_image` shim. The shim exists because linking the real
+`fc_image.c` pulls in `fc_cpu.c`, which needs `<threads.h>`, and
+this MinGW install has no `threads.h`. The shim is only reached on
+a successful decode, so it cannot affect the failure point below.
+
+Run, under `flock /tmp/framecore-wave4.lock`:
+
+    mkdir -p /tmp/wineprefix-11
+    WINEPREFIX=/tmp/wineprefix-11 WINEDEBUG=-all \
+    WINEDLLOVERRIDES="mscoree,mshtml=" \
+    /tmp/wine-root/usr/lib/wine/wine64 /tmp/w11-harness.exe
+
+The `mkdir` matters. Without a pre-created user-owned prefix
+directory, Wine refuses with "'/tmp' is not owned by you, refusing
+to create a configuration directory there" and exits 1 before
+running anything. With it, Wine created the prefix and ran the
+harness to completion, exit 0:
+
+    harness: fixture_len=69
+    harness: status=-6 out=0000000000000000
+
+Status -6 is `FC_ERR_UNSUPPORTED` and `*out` stayed NULL, so the
+fallback contract held under Wine.
+
+Where it stopped. A second run of the same harness with
+`WINEDEBUG=+dxgi,+d3d,+wined3d` shows that `D3D11CreateDevice`
+succeeded under Wine 6.0. Wine built a wined3d device on a Mesa
+OpenGL 4.1 core context (the log records a failed 4.4 context
+attempt, then a fallback; `GL_RENDERER` reads "D3D12 (Intel(R)
+UHD Graphics)" and `GL_VENDOR` "Microsoft Corporation"). The
+next calls in `fc_d3d11va_windows_decode` are the two
+`QueryInterface` calls. The trace shows one for
+`IID_ID3D11VideoDevice` (`10ec4d5b-975a-4689-b9e4-d0aac30fe333`,
+mingw `d3d11.h` line 8893) forwarded to the child layer, with no
+`AddRef` for a video device after it, followed immediately by the
+device and factory releases from the `done:` path. The
+`IID_ID3D11VideoContext` GUID (`61f21c45-...`, line 9207) is never
+queried. In this code that sequence is the first `QueryInterface`
+failing and taking `goto done`, which maps to
+`FC_ERR_UNSUPPORTED`. So Wine 6.0 here does not expose an
+`ID3D11VideoDevice` on its D3D11 device, and decoding stops before
+profile enumeration, buffer submission and the video processor.
+The missing `/dev/dri` is not the blocker at this point, because
+device creation already succeeded through the GL path. Getting
+further under Wine needs a newer Wine whose D3D11 video device is
+implemented, plus a VA-API/GStreamer decode backend and a `/dev/dri`
+device for it to talk to. None of that is present on this host.
+
+Audit fixes in `src/gpu/fc_d3d11va.c`:
+
+1. **DecoderBeginFrame/EndFrame pairing. Already correct, now
+   documented, no behaviour change.** There is one Begin site.
+   If `DecoderBeginFrame` fails, no frame was opened and the
+   `goto done` correctly skips `DecoderEndFrame`. If it succeeds,
+   `SubmitDecoderBuffers` runs and `DecoderEndFrame` runs
+   unconditionally right after it, with no return or `goto`
+   between the two calls, so a submit failure still ends the
+   frame. Both HRESULTs are then checked together. A comment at
+   the site now states this contract.
+2. **Fence query. Correct type, one wart fixed.** The query is
+   created with `ID3D11Device_CreateQuery` and
+   `D3D11_QUERY_EVENT` (`d3d11.h` line 1342, desc struct at line
+   1384), `Begin`/`End` are called on it, and the poll is
+   `GetData` with a NULL buffer, zero size and zero flags, which
+   is the EVENT query form. Zero flags means no
+   `D3D11_ASYNC_GETDATA_DONOTFLUSH`, so the poll flushes. `S_OK`
+   is signalled, `S_FALSE` keeps polling, anything else fails.
+   The fix: the loop no longer sleeps after the 200th and final
+   poll, which was a wasted 2 ms on the exhaust path.
+3. **VP source rect and the even crop guard. Correct, comment
+   expanded.** The guard at decode entry tests the stored crops,
+   and the SPS parser stores each raw crop value already
+   multiplied by 2 (`crop_left = cl * 2u` and so on). For the
+   4:2:0 progressive frames this backend accepts (`frame_mbs_only`
+   is enforced), the crop unit is 2 luma samples on each axis, so
+   every stored crop is even by construction and the guard never
+   rejects a valid stream. Display dimensions stay even as well
+   (coded dimensions are multiples of 16). The blit then uses
+   `left`/`top` as the stored crops and `right`/`bottom` as
+   stored crop plus display size. The guard documents the NV12
+   alignment the rect relies on if the parser ever changes.
+4. **Profile enumeration. Bounds correct, enumerated GUID now
+   used.** The loop runs `pi < profile_count` from
+   `GetVideoDecoderProfileCount`, skips a failed
+   `GetVideoDecoderProfile` call, and compares each GUID against
+   `DXVA2_ModeH264_VLD_NoFGT` with `memcmp`. No downstream call
+   takes a profile index. `CreateVideoDecoder`,
+   `CheckVideoDecoderFormat` and the decoder output view all take
+   the GUID, so the fix keeps the GUID the device enumerated at
+   the matched index and uses that value for `decoder_desc.Guid`
+   and the output view `DecodeProfile`, instead of re-stating the
+   macro at those sites. The values are equal by the memcmp, so
+   behaviour is unchanged, and index 0 is not assumed anywhere.
+   (Decoder config selection still uses index 0, guarded by the
+   preceding count check that fails the decode when the count is
+   zero.)
+
+Wave 11 verification, all under
+`flock /tmp/framecore-wave4.lock`. MinGW-w64 gcc with
+`-std=gnu17 -O1 -Iinclude -DFC_GPU_ENABLED -Wall -Wextra -Werror`
+compiles the `_WIN32` block clean, and stays clean under the
+extended project warning set (`-Wpedantic -Wshadow -Wformat=2
+-Wconversion -Wsign-conversion`). Linux gcc compiles the stub
+configuration clean, and `tests/test_gpu_d3d11va.c` compiles
+clean on both Linux and MinGW with `-Werror` (compile only on
+Linux). `clang-format --dry-run --Werror` is clean on
+`src/gpu/fc_d3d11va.c`. The only test execution this wave was the
+Wine harness run above.
+
+Remaining Windows steps. The wave 9 and wave 10 lists stand, in
+full. Two of them are now sharper. First, the Wine run shows the
+code fails cleanly with `FC_ERR_UNSUPPORTED` and `*out == NULL`
+when the video device interface is unavailable, but it says
+nothing about any call after that point, so
+`BitOffsetToSliceData`, buffer submission, the fence poll on a
+real driver and the VP blit still need a real Windows D3D11VA
+GPU. Second, if Wine is tried again, use a current Wine with a
+VA-API video backend and a present `/dev/dri`, and expect the
+first useful signal to be `GetVideoDecoderProfileCount` returning
+a nonzero count rather than the `QueryInterface` failing.

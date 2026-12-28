@@ -2201,7 +2201,17 @@ static long fc_mc_dequeue_input(const fc_mc_api_t *api, fc_mc_codec_t *codec,
 
 /* Queues one empty end-of-stream buffer. Called at most once per
    decode, after the first output timeout (wave 9); failure is
-   ignored by the caller and dequeue attempts simply continue. */
+   ignored by the caller and dequeue attempts simply continue.
+   Wave 11 audit: this runs on the dequeue loop shared by both
+   output modes, so it also applies when output goes to the
+   AImageReader surface. The input side is byte buffers in both
+   modes, so queueing an empty EOS input buffer flushes a surface
+   decoder the same way it flushes a byte-buffer one. One access
+   unit plus EOS gives a decoder holding frames for reorder (DPB
+   delay) an end-of-stream signal to emit what it holds. The
+   reader's maxImages (3) bounds only the reader queue; it does
+   not limit codec input buffers, and one rendered frame fits
+   well inside it after release(render=1). */
 static int fc_mc_queue_eos(const fc_mc_api_t *api, fc_mc_codec_t *codec)
 {
     long index = fc_mc_dequeue_input(api, codec, 1);
@@ -2381,6 +2391,13 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
                                            FC_MC_READER_MAX_IMAGES,
                                            &image_reader);
         }
+        /* Wave 11 audit: getWindow hands back the reader's own
+           ANativeWindow, borrowed here into `surface`. This file
+           never resolves ANativeWindow_acquire or
+           ANativeWindow_release, so the pairing stays 0/0 and
+           AImageReader_delete in done, after the codec is deleted,
+           drops the reader's reference. The reader stays alive in
+           image_reader until that cleanup on every path. */
         if (reader_status == 0 && image_reader != NULL &&
             api.reader_get_window(image_reader, &surface) == 0 &&
             surface != NULL) {
@@ -2401,6 +2418,15 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
     if (!params.is_hevc) {
         api.format_set_buffer(format, "csd-1", csd1, csd1_len);
     }
+    /* Wave 11 audit: csd-0/csd-1 stay in the format on the surface
+       path too. A non-NULL surface in configure() switches only
+       the output side to surface rendering; the input side stays
+       in byte-buffer mode (dequeueInputBuffer/queueInputBuffer
+       below) and the decoder still needs its codec specific data
+       from the format. The surface-or-NULL argument is the only
+       difference from the byte-buffer configure. The HEVC split
+       retry below rebuilds the same format shape and passes the
+       same surface-or-NULL. */
     if (api.configure(codec, format, use_surface ? surface : NULL, NULL,
                       0u) != 0) {
         if (!params.is_hevc) {
@@ -2599,7 +2625,13 @@ fc_status_t fc_gpu_mediacodec_decode_frame(const uint8_t *data, size_t len,
            info.size) (wave 9): output_capacity is the whole codec
            allocation, which may be larger, and must never widen the
            read window. info.size is now read (it was kept unread
-           since wave 6 only for ABI layout). */
+           since wave 6 only for ABI layout). Wave 11 audit: the
+           copy below starts at output_buffer + output_offset, which
+           is info.offset, not at the buffer base, so a codec that
+           reports offset > 0 (alignment padding or a header before
+           the picture) is read from the right byte. The size window
+           stops reads at info.offset + info.size even when the
+           allocation runs past it. */
         if (output_buffer == NULL || info.offset < 0 || info.size < 0 ||
             (uint64_t)info.offset > (uint64_t)output_capacity ||
             (uint64_t)info.size >

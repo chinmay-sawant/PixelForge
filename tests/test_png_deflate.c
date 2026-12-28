@@ -519,18 +519,57 @@ static void test_png_encode_padded_stride(void)
             ok = 0;
         }
         if (ok) {
-            for (i = 0; i < inflated.len; i++) {
-                if (inflated.data[i] == 0xEEu) {
+            /* Filter-aware check (wave 10 adaptive filters): filtered
+               bytes may legitimately contain 0xEE, so reconstruct rows
+               from whichever filter each row used and compare against
+               the logical pixels instead of scanning raw inflated bytes. */
+            uint8_t recon[2][64];
+            size_t r = 0;
+            if (packed > sizeof(recon[0])) {
+                ok = 0;
+            }
+            for (r = 0; ok && r < 2u; r++) {
+                const uint8_t *filt = inflated.data + r * (1u + packed) + 1u;
+                uint8_t ftype = inflated.data[r * (1u + packed)];
+                if (ftype > 4u) {
+                    ok = 0;
+                    break;
+                }
+                for (i = 0; i < packed; i++) {
+                    int left = i >= 3u ? recon[r][i - 3u] : 0;
+                    int up = r != 0u ? recon[r - 1u][i] : 0;
+                    int upleft = (r != 0u && i >= 3u) ? (int)recon[r - 1u][i - 3u] : 0;
+                    int pred = 0;
+                    switch (ftype) {
+                    case 0u:
+                        pred = 0;
+                        break;
+                    case 1u:
+                        pred = left;
+                        break;
+                    case 2u:
+                        pred = up;
+                        break;
+                    case 3u:
+                        pred = (left + up) / 2;
+                        break;
+                    default: {
+                        int p = left + up - upleft;
+                        int pa = p > left ? p - left : left - p;
+                        int pb = p > up ? p - up : up - p;
+                        int pc = p > upleft ? p - upleft : upleft - p;
+                        pred = (pa <= pb && pa <= pc) ? left : (pb <= pc ? up : upleft);
+                        break;
+                    }
+                    }
+                    recon[r][i] = (uint8_t)(filt[i] + pred);
+                }
+                if (memcmp(recon[r], logical + r * packed, packed) != 0) {
                     ok = 0;
                 }
             }
-            if (inflated.data[0] != 0u || memcmp(inflated.data + 1, logical, packed) != 0 ||
-                inflated.data[1u + packed] != 0u ||
-                memcmp(inflated.data + 2u + packed, logical + packed, packed) != 0) {
-                ok = 0;
-            }
         }
-        check(ok, "png encode padded stride: inflated IDAT has no 0xEE padding");
+        check(ok, "png encode padded stride: inflated IDAT reconstructs logical pixels");
         fc_buffer_free(&inflated);
     }
 

@@ -237,14 +237,26 @@ static void fc_filter_extract_f_range(void *ctxv, size_t begin, size_t end)
     size_t y = 0u;
 
     for (y = begin; y < end; y++) {
+        float *dp = ctx->plane + y * (size_t)ctx->img->width;
+        if (ctx->channels == 1) {
+            /* Packed single-channel (GRAY8) row: contiguous conversion,
+             * same bytes in the same order as the stepped loop below. */
+            const uint8_t *sp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
+            const uint8_t *se = sp + (size_t)ctx->img->width;
+            for (; sp < se; sp++) {
+                *dp++ = (float)*sp;
+            }
+            continue;
+        }
         /* Same bytes converted in the same order; stepped pointer replaces
          * the per-sample multiply (step 1 == contiguous). */
-        const uint8_t *sp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
-        const uint8_t *se = sp + (size_t)ctx->img->width * (size_t)ctx->channels;
-        size_t step = (size_t)ctx->channels;
-        float *dp = ctx->plane + y * (size_t)ctx->img->width;
-        for (; sp < se; sp += step) {
-            *dp++ = (float)*sp;
+        {
+            const uint8_t *sp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
+            const uint8_t *se = sp + (size_t)ctx->img->width * (size_t)ctx->channels;
+            size_t step = (size_t)ctx->channels;
+            for (; sp < se; sp += step) {
+                *dp++ = (float)*sp;
+            }
         }
     }
 }
@@ -263,14 +275,26 @@ static void fc_filter_write_f_range(void *ctxv, size_t begin, size_t end)
     size_t y = 0u;
 
     for (y = begin; y < end; y++) {
+        const float *sp = ctx->plane + y * (size_t)ctx->img->width;
+        if (ctx->channels == 1) {
+            /* Packed single-channel (GRAY8) row: contiguous clamp/round,
+             * same values in the same order as the stepped loop below. */
+            uint8_t *dp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
+            uint8_t *de = dp + (size_t)ctx->img->width;
+            for (; dp < de; dp++) {
+                *dp = clamp_round_double((double)*sp++);
+            }
+            continue;
+        }
         /* Same values in the same order; stepped pointer replaces the
          * per-sample multiply (step 1 == contiguous). */
-        uint8_t *dp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
-        uint8_t *de = dp + (size_t)ctx->img->width * (size_t)ctx->channels;
-        size_t step = (size_t)ctx->channels;
-        const float *sp = ctx->plane + y * (size_t)ctx->img->width;
-        for (; dp < de; dp += step) {
-            *dp = clamp_round_double((double)*sp++);
+        {
+            uint8_t *dp = ctx->img->data + y * ctx->img->stride + (size_t)ctx->channel;
+            uint8_t *de = dp + (size_t)ctx->img->width * (size_t)ctx->channels;
+            size_t step = (size_t)ctx->channels;
+            for (; dp < de; dp += step) {
+                *dp = clamp_round_double((double)*sp++);
+            }
         }
     }
 }

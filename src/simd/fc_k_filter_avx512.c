@@ -362,13 +362,17 @@ void fc_k_gauss_v_plane_avx512(const float *src, float *dst, size_t width, size_
                 __m512 acc0 = _mm512_setzero_ps();
                 __m512 acc1 = _mm512_setzero_ps();
                 size_t k = 0u;
+                /* Tap rows advance one source row per tap; the bumped
+                 * pointer visits the same addresses as ys * width + x. */
+                const float *p = src + (y - top_off) * width + x;
 
                 for (k = 0u; k < kernel_len; k++) {
-                    size_t ys = y + k - top_off;
-                    const float *p = src + ys * width + x;
                     __m512 w = _mm512_set1_ps(weights[k]);
                     acc0 = _mm512_add_ps(acc0, _mm512_mul_ps(w, _mm512_loadu_ps(p)));
                     acc1 = _mm512_add_ps(acc1, _mm512_mul_ps(w, _mm512_loadu_ps(p + 16u)));
+                    if (k + 1u < kernel_len) {
+                        p += width;
+                    }
                 }
                 _mm512_storeu_ps(drow + x, acc0);
                 _mm512_storeu_ps(drow + x + 16u, acc1);
@@ -377,11 +381,13 @@ void fc_k_gauss_v_plane_avx512(const float *src, float *dst, size_t width, size_
             while (width - x >= 16u) {
                 __m512 acc = _mm512_setzero_ps();
                 size_t k = 0u;
+                const float *p = src + (y - top_off) * width + x;
                 for (k = 0u; k < kernel_len; k++) {
-                    size_t ys = y + k - top_off;
-                    const float *p = src + ys * width + x;
                     __m512 w = _mm512_set1_ps(weights[k]);
                     acc = _mm512_add_ps(acc, _mm512_mul_ps(w, _mm512_loadu_ps(p)));
+                    if (k + 1u < kernel_len) {
+                        p += width;
+                    }
                 }
                 _mm512_storeu_ps(drow + x, acc);
                 x += 16u;

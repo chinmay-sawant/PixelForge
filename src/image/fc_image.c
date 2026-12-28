@@ -642,10 +642,11 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
             convert_rgb3_to_grayalpha_via_gray(src_row, dst_row, width, 0);
         } else if (src_format == FC_PIXFMT_BGR24) {
             convert_rgb3_to_grayalpha_via_gray(src_row, dst_row, width, 1);
+        } else if (src_format == FC_PIXFMT_RGBA32) {
+            fc_k_rgba4_to_grayalpha(src_row, dst_row, width, 0);
+        } else if (src_format == FC_PIXFMT_BGRA32) {
+            fc_k_rgba4_to_grayalpha(src_row, dst_row, width, 1);
         } else {
-            /* RGBA32/BGRA32 keep their alpha here. No kernel writes a
-             * gray-alpha pixel with a preserved alpha (the only one
-             * synthesizes 255), so no two-step composition is exact. */
             handled = 0;
         }
     } else if (dst_format == FC_PIXFMT_RGB24) {
@@ -685,6 +686,8 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
             fc_k_bgr_to_rgba(src_row, dst_row, width);
         } else if (src_format == FC_PIXFMT_BGRA32) {
             fc_k_rgba_to_bgra(src_row, dst_row, width);
+        } else if (src_format == FC_PIXFMT_GRAY_ALPHA8) {
+            fc_k_grayalpha_to_rgba(src_row, dst_row, width);
         } else {
             handled = 0;
         }
@@ -697,9 +700,10 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
             convert_rgb3_to_bgra_via_rgba(src_row, dst_row, width, 0);
         } else if (src_format == FC_PIXFMT_BGR24) {
             convert_rgb3_to_bgra_via_rgba(src_row, dst_row, width, 1);
+        } else if (src_format == FC_PIXFMT_GRAY_ALPHA8) {
+            /* Same bytes as the RGBA32 target: r = g = b = gray. */
+            fc_k_grayalpha_to_rgba(src_row, dst_row, width);
         } else {
-            /* GRAY_ALPHA8 keeps its alpha here, and no kernel reads a
-             * gray-alpha alpha byte, so no composition is exact. */
             handled = 0;
         }
     } else {
@@ -708,14 +712,14 @@ static void fc_convert_row(const fc_convert_ctx_t *ctx, const uint8_t *src_row, 
     if (handled) {
         return;
     }
-    /* Remaining pairs keep the original get/set-pixel semantics,
-     * including BT.601 luma for gray destinations. These are
-     * RGBA32/BGRA32 -> GRAY_ALPHA8 and GRAY_ALPHA8 -> RGBA32/BGRA32,
-     * where the generic loop preserves a real alpha byte. No existing
-     * kernel reads the alpha byte of a gray-alpha pixel (the only
-     * gray-alpha reader discards it) or writes one with a preserved
-     * alpha (the only writer synthesizes 255), so any kernel chain
-     * would lose that byte. No composition is exact for these four. */
+    /* Defensive fallback with the original get/set-pixel semantics,
+     * including BT.601 luma for gray destinations. Every ordered pair
+     * of the six known formats is handled above (the four
+     * alpha-preserving gray-alpha pairs now go through
+     * fc_k_rgba4_to_grayalpha and fc_k_grayalpha_to_rgba), so no known
+     * pair reaches this loop. It stays so a format added later falls
+     * back to exact generic semantics instead of leaving rows
+     * unwritten. */
     {
         const int dst_is_gray = format_is_gray(dst_format);
         uint32_t x;

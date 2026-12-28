@@ -237,6 +237,28 @@ static __m128i cvt_perm_gray_to_grayalpha(__m128i v)
     return o;
 }
 
+/* Gray-alpha to RGBA for one 4 pixel block (8 source bytes in the low
+ * half, zero padded above). The gray byte of each pixel is expanded by
+ * the two permutations above, which also write 255 at the alpha
+ * positions; the mask clears those positions and the four shifted
+ * alpha bytes (source bytes 1, 3, 5, 7 landing at output bytes 3, 7,
+ * 11, 15) are ORed back in. Each alpha mask keeps exactly one byte. */
+FC_K_SSE2_FN
+static __m128i cvt_perm_grayalpha_to_rgba(__m128i v)
+{
+    __m128i o = _mm_and_si128(cvt_perm_gray_to_rgba(cvt_perm_grayalpha_to_gray(v)),
+                              FC_CVT_MASK(-1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0));
+    o = _mm_or_si128(o, _mm_and_si128(_mm_slli_si128(v, 2),
+                                      FC_CVT_MASK(0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)));
+    o = _mm_or_si128(o, _mm_and_si128(_mm_slli_si128(v, 4),
+                                      FC_CVT_MASK(0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0)));
+    o = _mm_or_si128(o, _mm_and_si128(_mm_slli_si128(v, 6),
+                                      FC_CVT_MASK(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0)));
+    o = _mm_or_si128(o, _mm_and_si128(_mm_slli_si128(v, 8),
+                                      FC_CVT_MASK(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1)));
+    return o;
+}
+
 /* Planar layout for the luma core: bytes 0..7 are the interleaved
  * c0/c1 pairs (c0_0 c1_0 c0_1 c1_1 ...), bytes 8,10,12,14 are
  * c2_0..c2_3 (odd bytes zero), so widening to epi16 puts one pixel's
@@ -449,6 +471,38 @@ void fc_k_gray_to_grayalpha_sse2(const uint8_t *src, uint8_t *dst, size_t count)
     fc_k_gray_to_grayalpha_scalar(src + i, dst + 2u * i, count - i);
 }
 
+/* Luma goes through cvt_luma4_sse2 into a stack block, then each
+ * (luma, alpha) pair is packed scalar-wise from the same source bytes
+ * the permutation read. The packed bytes are exactly the scalar
+ * kernel's. */
+FC_K_SSE2_FN
+void fc_k_rgba4_to_grayalpha_sse2(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    size_t i = 0;
+    while (i + 4u <= count) {
+        uint8_t luma[4];
+        size_t j;
+        cvt_luma4_sse2(cvt_perm_rgba4_planar(cvt_load_part(src + 4u * i, 16u)), bgr_order, luma);
+        for (j = 0; j < 4u; ++j) {
+            dst[2u * (i + j) + 0u] = luma[j];
+            dst[2u * (i + j) + 1u] = src[4u * (i + j) + 3u];
+        }
+        i += 4u;
+    }
+    fc_k_rgba4_to_grayalpha_scalar(src + 4u * i, dst + 2u * i, count - i, bgr_order);
+}
+
+FC_K_SSE2_FN
+void fc_k_grayalpha_to_rgba_sse2(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    size_t i = 0;
+    while (i + 4u <= count) {
+        cvt_store_part(dst + 4u * i, cvt_perm_grayalpha_to_rgba(cvt_load_part(src + 2u * i, 8u)), 16u);
+        i += 4u;
+    }
+    fc_k_grayalpha_to_rgba_scalar(src + 2u * i, dst + 4u * i, count - i);
+}
+
 FC_K_SSE2_FN
 void fc_k_fill_pixels_sse2(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {
@@ -554,6 +608,14 @@ void fc_k_grayalpha_to_gray_sse2(const uint8_t *src, uint8_t *dst, size_t count)
 void fc_k_gray_to_grayalpha_sse2(const uint8_t *src, uint8_t *dst, size_t count)
 {
     fc_k_gray_to_grayalpha_scalar(src, dst, count);
+}
+void fc_k_rgba4_to_grayalpha_sse2(const uint8_t *src, uint8_t *dst, size_t count, int bgr_order)
+{
+    fc_k_rgba4_to_grayalpha_scalar(src, dst, count, bgr_order);
+}
+void fc_k_grayalpha_to_rgba_sse2(const uint8_t *src, uint8_t *dst, size_t count)
+{
+    fc_k_grayalpha_to_rgba_scalar(src, dst, count);
 }
 void fc_k_fill_pixels_sse2(uint8_t *dst, size_t count, size_t channels, const uint8_t pixel[4])
 {
